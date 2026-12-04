@@ -1,6 +1,7 @@
 package host
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -334,14 +336,40 @@ type CoreSettings struct {
 	WorkstationMaxCPU                 float64
 	WorkstationMinFreeMemMB           uint64
 	CodexArgs                         []string
+	Agents                            map[string]config.AgentConfig
 }
 
 func SettingsFrom(cfg config.Config) CoreSettings {
-	return CoreSettings{
-		NodeName: cfg.NodeName, WorkspaceRoot: cfg.WorkspaceRoot, CodexBin: cfg.CodexBin,
-		MaxConcurrentJobs: cfg.MaxConcurrentJobs, WorkstationMaxCPU: cfg.WorkstationMaxCPU,
-		WorkstationMinFreeMemMB: cfg.WorkstationMinFreeMemMB, CodexArgs: slices.Clone(cfg.CodexArgs),
+	codex := cfg.Agents["codex"]
+	args := codex.Args
+	if args == nil {
+		args = cfg.CodexArgs
 	}
+	return CoreSettings{
+		NodeName: cfg.NodeName, WorkspaceRoot: cfg.WorkspaceRoot, CodexBin: cmp.Or(codex.Bin, cfg.CodexBin),
+		MaxConcurrentJobs: cfg.MaxConcurrentJobs, WorkstationMaxCPU: cfg.WorkstationMaxCPU,
+		WorkstationMinFreeMemMB: cfg.WorkstationMinFreeMemMB, CodexArgs: args, Agents: cfg.Agents,
+	}.Clone()
+}
+
+func (settings CoreSettings) Clone() CoreSettings {
+	settings.CodexArgs = slices.Clone(settings.CodexArgs)
+	settings.Agents = maps.Clone(settings.Agents)
+	for name, entry := range settings.Agents {
+		entry.Args = slices.Clone(entry.Args)
+		entry.Env = maps.Clone(entry.Env)
+		entry.HealthArgs = slices.Clone(entry.HealthArgs)
+		entry.SandboxArgs = maps.Clone(entry.SandboxArgs)
+		for mode, args := range entry.SandboxArgs {
+			entry.SandboxArgs[mode] = slices.Clone(args)
+		}
+		if entry.Enabled != nil {
+			enabled := *entry.Enabled
+			entry.Enabled = &enabled
+		}
+		settings.Agents[name] = entry
+	}
+	return settings
 }
 
 func (settings CoreSettings) Apply(cfg config.Config) (config.Config, error) {
@@ -361,7 +389,33 @@ func (settings CoreSettings) Apply(cfg config.Config) (config.Config, error) {
 	}
 	cfg.MaxConcurrentJobs, cfg.WorkstationMaxCPU = settings.MaxConcurrentJobs, settings.WorkstationMaxCPU
 	cfg.WorkstationMinFreeMemMB = settings.WorkstationMinFreeMemMB
-	cfg.CodexBin, cfg.CodexArgs = strings.TrimSpace(settings.CodexBin), slices.Clone(settings.CodexArgs)
+	previousCodex := cfg.Agents["codex"]
+	// Legacy settings callers omit Agents. An explicit empty map clears the overrides.
+	if settings.Agents == nil {
+		settings.Agents = cfg.Agents
+	}
+	settings = settings.Clone()
+	cfg.Agents = settings.Agents
+	cfg.CodexBin, cfg.CodexArgs = strings.TrimSpace(settings.CodexBin), settings.CodexArgs
+	if codex, ok := cfg.Agents["codex"]; ok {
+		// An edited override takes precedence. Otherwise the legacy editor can
+		// still change a value that had been supplied by the override.
+		if codex.Bin != "" {
+			if codex.Bin == previousCodex.Bin && cfg.CodexBin != strings.TrimSpace(previousCodex.Bin) {
+				codex.Bin = cfg.CodexBin
+			} else {
+				cfg.CodexBin = codex.Bin
+			}
+		}
+		if codex.Args != nil {
+			if reflect.DeepEqual(codex.Args, previousCodex.Args) && !reflect.DeepEqual(cfg.CodexArgs, previousCodex.Args) {
+				codex.Args = slices.Clone(cfg.CodexArgs)
+			} else {
+				cfg.CodexArgs = slices.Clone(codex.Args)
+			}
+		}
+		cfg.Agents["codex"] = codex
+	}
 	return cfg, nil
 }
 
@@ -372,12 +426,11 @@ func (r *Runtime) UpdateSettings(ctx context.Context, settings CoreSettings, sav
 	if err != nil {
 		return err
 	}
-	before, after := SettingsFrom(r.cfg), SettingsFrom(next)
-	argsChanged := !slices.Equal(before.CodexArgs, after.CodexArgs)
-	before.CodexArgs, after.CodexArgs = nil, nil
-	reload := argsChanged || before.NodeName != after.NodeName || before.WorkspaceRoot != after.WorkspaceRoot ||
-		before.CodexBin != after.CodexBin || before.MaxConcurrentJobs != after.MaxConcurrentJobs ||
-		before.WorkstationMaxCPU != after.WorkstationMaxCPU || before.WorkstationMinFreeMemMB != after.WorkstationMinFreeMemMB
+	before := r.cfg
+	reload := !slices.Equal(before.CodexArgs, next.CodexArgs) || !reflect.DeepEqual(before.Agents, next.Agents) ||
+		before.NodeName != next.NodeName || before.WorkspaceRoot != next.WorkspaceRoot ||
+		before.CodexBin != next.CodexBin || before.MaxConcurrentJobs != next.MaxConcurrentJobs ||
+		before.WorkstationMaxCPU != next.WorkstationMaxCPU || before.WorkstationMinFreeMemMB != next.WorkstationMinFreeMemMB
 	return r.applyConfigLocked(ctx, next, reload, save)
 }
 

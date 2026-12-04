@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +20,7 @@ import (
 )
 
 func TestMCPWriteNewOrMerge(t *testing.T) {
-	const antigravityInput = `{"preferences":{"keep":3},"mcpServers":{"other":{"command":"tool","meta":{"preserve":true}},"banyan":{"command":"old","env":{"BANYAN_TOKEN":"stale-token"}}}}`
+	const jsonInput = `{"preferences":{"keep":3},"projects":{"/repo":{"trusted":true}},"theme":"dark","mcpServers":{"other":{"command":"tool","meta":{"preserve":true}},"banyan":{"command":"old","env":{"BANYAN_TOKEN":"stale-token"}}}}`
 	const codexInput = "# 保留注释\r\nmodel = 'example'\r\ntext = '''\r\n[mcp_servers.banyan]\r\n'''\r\n" +
 		"[[other.rules]]\r\nkey = { keep = [1, 2] }\r\n[[other.rules]]\r\nkey = { keep = [] }\r\n" +
 		"[mcp_servers.'banyan'] # 已有配置\r\ncommand = 'old' # 保留命令注释\r\n" +
@@ -29,7 +31,11 @@ func TestMCPWriteNewOrMerge(t *testing.T) {
 		client      MCPClient
 		path, input string
 	}{
-		{Antigravity, "mcp_config.json", antigravityInput}, {Codex, "config.toml", codexInput},
+		{Antigravity, "mcp_config.json", jsonInput},
+		{Codex, "config.toml", codexInput},
+		{ClaudeCode, ".claude.json", jsonInput},
+		{GeminiCLI, "settings.json", jsonInput},
+		{Cursor, "mcp.json", jsonInput},
 	} {
 		t.Run(string(tc.client), func(t *testing.T) {
 			dir := t.TempDir()
@@ -57,7 +63,7 @@ func TestMCPWriteNewOrMerge(t *testing.T) {
 			if err != nil || strings.Contains(string(content), "stale-token") {
 				t.Fatalf("credential leaked in file: %s, %v", content, err)
 			}
-			require := []string{"\"preferences\"", "\"other\"", "\"preserve\": true"}
+			require := []string{`"preferences"`, `"projects"`, `"trusted": true`, `"theme": "dark"`, `"other"`, `"preserve": true`}
 			if tc.client == Codex {
 				require = []string{"# 保留注释\r\n", "model = 'example'\r\n", "enabled = true\r\n",
 					"tool_timeout_sec = 900\r\n", "[mcp_servers.other]\r\ncommand = 'tool'\r\n", "# 保留命令注释\r\n",
@@ -73,6 +79,77 @@ func TestMCPWriteNewOrMerge(t *testing.T) {
 			}
 			if status := InspectMCP(tc.client, target, core+"-elsewhere", exe); status.Matches || !status.Configured {
 				t.Errorf("misdetected different config path: %+v", status)
+			}
+			snippet, err := MCPConfigSnippet(tc.client, core, exe)
+			if err != nil {
+				t.Fatal(err)
+			}
+			snippetPath := filepath.Join(dir, "snippet")
+			if err := os.WriteFile(snippetPath, []byte(snippet), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if status := InspectMCP(tc.client, snippetPath, core, exe); !status.Matches || status.Error != "" {
+				t.Errorf("snippet did not round-trip: %+v", status)
+			}
+		})
+	}
+}
+
+func TestDetectMCPClientDefaultPaths(t *testing.T) {
+	home := t.TempDir()
+	homeVariable := "HOME"
+	if runtime.GOOS == "windows" {
+		homeVariable = "USERPROFILE"
+	}
+	t.Setenv(homeVariable, home)
+	clients := []MCPClient{Antigravity, Codex, ClaudeCode, GeminiCLI, Cursor}
+	if !slices.Equal(AllMCPClients(), clients) {
+		t.Fatalf("unexpected clients: %v", AllMCPClients())
+	}
+	paths := []string{".gemini/antigravity/mcp_config.json", ".codex/config.toml", ".claude.json",
+		".gemini/settings.json", ".cursor/mcp.json"}
+	core, exe := filepath.Join(home, "banyan.json"), filepath.Join(home, "banyan.exe")
+	for i, client := range clients {
+		result, err := InstallMCP(client, "", core, exe)
+		if err != nil || result.Path != filepath.Join(home, filepath.FromSlash(paths[i])) {
+			t.Fatalf("%s default install: %+v, %v", client, result, err)
+		}
+	}
+	statuses := DetectMCPClients(core, exe)
+	if len(statuses) != len(clients) {
+		t.Fatalf("unexpected detection results: %+v", statuses)
+	}
+	for i, status := range statuses {
+		if status.Client != clients[i] || status.Path != filepath.Join(home, filepath.FromSlash(paths[i])) || !status.Matches {
+			t.Errorf("unexpected detection: %+v", status)
+		}
+	}
+}
+
+func TestJSONMCPRejectsInvalidConfig(t *testing.T) {
+	for _, client := range []MCPClient{ClaudeCode, GeminiCLI, Cursor} {
+		t.Run(string(client), func(t *testing.T) {
+			target := filepath.Join(t.TempDir(), "mcp.json")
+			for _, damaged := range []string{
+				`{"theme":`, `[]`, `{"mcpServers":null}`, `{"mcpServers":[]}`,
+				`{"theme":"dark","theme":"light"}`, `{"mcpServers":{"banyan":{},"banyan":{}}}`,
+				`{"mcpServers":{"banyan":{"command":"one","command":"two"}}}`,
+			} {
+				if err := os.WriteFile(target, []byte(damaged), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if status := InspectMCP(client, target, "banyan.json", "banyan.exe"); status.Error == "" || !status.Exists {
+					t.Errorf("inspection accepted %s: %+v", damaged, status)
+				}
+				if _, err := InstallMCP(client, target, "banyan.json", "banyan.exe"); err == nil {
+					t.Errorf("installation accepted %s", damaged)
+				}
+				if raw, err := os.ReadFile(target); err != nil || string(raw) != damaged {
+					t.Fatalf("invalid config changed: %q, %v", raw, err)
+				}
+				if _, err := os.Stat(target + ".banyan.bak"); !os.IsNotExist(err) {
+					t.Fatalf("unexpected backup: %v", err)
+				}
 			}
 		})
 	}

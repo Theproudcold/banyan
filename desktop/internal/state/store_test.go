@@ -2,6 +2,7 @@ package state
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -157,8 +158,10 @@ func TestPhase2ReloadPluginsAndSaveSettings(t *testing.T) {
 	settings.NodeName, settings.WorkspaceRoot = "已改名设备", filepath.Join(filepath.Dir(paths.Core), "new work")
 	settings.MaxConcurrentJobs, settings.WorkstationMaxCPU, settings.WorkstationMinFreeMemMB = 2, 62.5, 2048
 	settings.CodexBin, settings.CodexArgs = "codex-custom", []string{"--flag", "with space"}
+	settings.Agents = map[string]config.AgentConfig{"claude": {Bin: "claude-custom", Env: map[string]string{"KEEP": "original"}}}
 	var login bool
 	s.SaveSettings(settings, func(value bool) error { login = value; return nil })
+	settings.Agents["claude"].Env["KEEP"] = "changed after save"
 	updated := waitSnapshot(t, s, func(s AppSnapshot) bool {
 		node, _ := s.LocalNode()
 		return !s.Busy && node.Online && node.Name == "已改名设备"
@@ -169,6 +172,7 @@ func TestPhase2ReloadPluginsAndSaveSettings(t *testing.T) {
 	core, prefs, err := paths.Load()
 	if err != nil || core.WorkspaceRoot != settings.WorkspaceRoot || core.CodexBin != "codex-custom" ||
 		len(core.CodexArgs) != 2 || core.CodexArgs[1] != "with space" ||
+		core.Agents["claude"].Bin != "claude-custom" || core.Agents["claude"].Env["KEEP"] != "original" ||
 		core.WorkstationMaxCPU != 62.5 || core.WorkstationMinFreeMemMB != 2048 || core.MaxConcurrentJobs != 2 ||
 		!prefs.StartOnLogin || !prefs.StartMinimized || prefs.CloseToTray {
 		t.Fatalf("configured settings not persisted: %+v, %+v, %v", host.SettingsFrom(core), prefs, err)
@@ -184,13 +188,20 @@ func TestSnapshotIsolationAndStalePoll(t *testing.T) {
 		t.Fatal("outdated poll overwrote current state")
 	}
 	latest := hub.Status{GlobalPaused: true, Nodes: []protocol.NodeInfo{
-		{NodeID: "one", Online: true, Metrics: protocol.NodeMetrics{ActiveJobs: 2}, Plugins: []protocol.PluginSummary{{Name: "plugin"}}},
+		{NodeID: "one", Online: true, Metrics: protocol.NodeMetrics{ActiveJobs: 2}, Plugins: []protocol.PluginSummary{{Name: "plugin"}},
+			Capabilities: []string{"agent:claude"}, CapabilityRev: 11,
+			Agents: []protocol.AgentStatus{{Name: "claude", Models: []string{"sonnet"}}},
+			Env:    &protocol.NodeEnvironment{Devices: &protocol.DeviceCapabilities{GPUs: []string{"test gpu"}}}},
 	}}
 	job := protocol.JobRecord{
 		JobResult: protocol.JobResult{JobID: "job-1"},
 		Request:   protocol.JobRequest{Kind: protocol.Command, Command: "cmd", Args: []string{"/c", "echo task"}},
 	}
-	s.applyPoll(4, latest, nil, client.JobPage{Items: []protocol.JobRecord{job}, Total: 1},
+	agentJob := protocol.JobRecord{JobResult: protocol.JobResult{JobID: "job-2", Agent: "claude", Model: "sonnet"},
+		Request: protocol.JobRequest{Kind: protocol.RemoteAgent}}
+	s.snap.Doctor.Agents = []protocol.AgentStatus{{Name: "claude", Models: []string{"sonnet"}}}
+	s.snap.Settings.Agents = map[string]config.AgentConfig{"claude": {Args: []string{"--safe"}}}
+	s.applyPoll(4, latest, nil, client.JobPage{Items: []protocol.JobRecord{job, agentJob}, Total: 2},
 		nil, host.LocalRuntimeStatus{Addresses: []string{"http://127.0.0.1:7788"}})
 	snap := s.Snapshot()
 	if online, jobs := snap.OnlineAndRunning(); online != 1 || jobs != 2 {
@@ -199,14 +210,133 @@ func TestSnapshotIsolationAndStalePoll(t *testing.T) {
 	if got := snap.Jobs[0].CommandSummary; got != "cmd /c echo task" {
 		t.Fatalf("polled command summary = %q", got)
 	}
+	if got := snap.Jobs[1]; got.Agent != "claude" || got.Model != "sonnet" || got.CommandSummary != "claude · sonnet" {
+		t.Fatalf("polled agent job = %+v", got)
+	}
+	agentJob.Model = ""
+	if got := JobCommandSummary(agentJob); got != "claude" {
+		t.Fatalf("model-less agent summary = %q", got)
+	}
+	if snap.Nodes[0].CapabilityRev != 11 {
+		t.Fatalf("polled capability revision = %d", snap.Nodes[0].CapabilityRev)
+	}
 	snap.Nodes[0].Plugins[0] = "changed"
+	snap.Nodes[0].Capabilities[0] = "changed"
+	snap.Nodes[0].Agents[0].Models[0] = "changed"
+	snap.Nodes[0].Agents[0].Name = "changed"
+	snap.Nodes[0].Devices.GPUs[0] = "changed"
+	snap.Nodes[0].Devices.DockerReady = true
+	snap.Doctor.Agents[0].Models[0] = "changed"
+	snap.Settings.Agents["claude"].Args[0] = "changed"
 	snap.Nodes[0].ID = "changed"
 	snap.Jobs[0].ID = "changed"
 	snap.Runtime.Addresses[0] = "changed"
 	next := s.Snapshot()
 	if !next.Paused || next.Nodes[0].Plugins[0] != "plugin" || next.Nodes[0].ID != "one" ||
+		next.Nodes[0].Capabilities[0] != "agent:claude" || next.Nodes[0].Agents[0].Name != "claude" ||
+		next.Nodes[0].Agents[0].Models[0] != "sonnet" || next.Nodes[0].Devices.GPUs[0] != "test gpu" ||
+		next.Nodes[0].Devices.DockerReady || next.Doctor.Agents[0].Models[0] != "sonnet" ||
+		next.Settings.Agents["claude"].Args[0] != "--safe" ||
 		next.Jobs[0].ID != "job-1" || next.Runtime.Addresses[0] == "changed" {
 		t.Fatalf("published state was mutable: %+v", next)
+	}
+}
+
+func TestSubmitAgentAndRefreshNodeCapabilities(t *testing.T) {
+	const nodeID = "worker/一号"
+	const jobID = "30000000000000000000000000000001"
+	refreshStarted, completeRefresh := make(chan struct{}), make(chan struct{})
+	var refreshCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/jobs/agent", func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.RemoteAgentRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Agent != "claude" || req.Model != "sonnet" ||
+			req.Snapshot != nil || len(req.ExtraArgs) != 1 || req.ExtraArgs[0] != "--safe" ||
+			len(req.Selector.RequireCaps) != 1 || req.Selector.RequireCaps[0] != "agent:claude" {
+			t.Errorf("unexpected agent request: %+v, %v", req, err)
+		}
+		_ = json.NewEncoder(w).Encode(protocol.JobRecord{
+			JobResult: protocol.JobResult{JobID: jobID, Status: protocol.Succeeded, Agent: "claude", Model: "sonnet"},
+			NodeID:    nodeID, Request: protocol.JobRequest{Kind: protocol.RemoteAgent},
+		})
+	})
+	mux.HandleFunc("POST /api/nodes/{id}/refresh", func(w http.ResponseWriter, r *http.Request) {
+		if id := r.PathValue("id"); id != nodeID {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "设备离线"})
+			return
+		}
+		var req protocol.RefreshNodeRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.Deep {
+			t.Errorf("expected deep refresh: %+v, %v", req, err)
+		}
+		if refreshCalls.Add(1) == 1 {
+			close(refreshStarted)
+		}
+		select {
+		case <-completeRefresh:
+		case <-r.Context().Done():
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.NodeInfo{NodeID: nodeID, Online: true, Capabilities: []string{"agent:claude"},
+			CapabilityRev: 2, Agents: []protocol.AgentStatus{{Name: "claude", Status: protocol.AgentReady}},
+			Env: &protocol.NodeEnvironment{Devices: &protocol.DeviceCapabilities{DockerReady: true}}})
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	api, _ := client.New(server.URL, "test")
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &AppStore{ctx: ctx, cancel: cancel, api: api, changes: make(chan struct{}, 1), wake: make(chan struct{}, 1),
+		snap: AppSnapshot{Nodes: []Node{{ID: nodeID, CapabilityRev: 1}, {ID: "offline"}}}}
+	defer s.Close()
+
+	req := protocol.RemoteAgentRequest{Agent: "claude", Model: "sonnet", ExtraArgs: []string{"--safe"},
+		Selector: protocol.ScheduleSelector{RequireCaps: []string{"agent:claude"}}, Snapshot: &protocol.SyncPayload{}}
+	s.SubmitAgent(req)
+	req.ExtraArgs[0], req.Selector.RequireCaps[0] = "changed", "changed"
+	submitted := waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Submitting && s.Submission.JobID == jobID })
+	if submitted.SelectedJob == nil || submitted.SelectedJob.Agent != "claude" {
+		t.Fatalf("agent job was not selected: %+v", submitted.SelectedJob)
+	}
+	<-s.wake
+	revision := s.responseRevision
+
+	s.RefreshNodeCapabilities(nodeID)
+	select {
+	case <-refreshStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh request did not start")
+	}
+	busy := s.Snapshot()
+	if !busy.RefreshingNodes[nodeID] || busy.RefreshingNodes["offline"] || busy.Nodes[0].CapabilityRev != 1 {
+		t.Fatalf("unexpected refresh state: %+v", busy)
+	}
+	delete(busy.RefreshingNodes, nodeID)
+	if !s.Snapshot().RefreshingNodes[nodeID] {
+		t.Fatal("snapshot shared the refreshing map")
+	}
+	s.RefreshNodeCapabilities(nodeID)
+	close(completeRefresh)
+	refreshed := waitSnapshot(t, s, func(s AppSnapshot) bool {
+		return !s.RefreshingNodes[nodeID] && s.Notice.Message == "设备能力已刷新"
+	})
+	s.applyPoll(revision, hub.Status{Nodes: []protocol.NodeInfo{{NodeID: nodeID, CapabilityRev: 1}}}, nil,
+		client.JobPage{}, nil, host.LocalRuntimeStatus{})
+	got := s.Snapshot().Nodes
+	if refreshCalls.Load() != 1 || len(got) != 2 || got[0].CapabilityRev != 2 || got[1].ID != "offline" ||
+		got[0].Capabilities[0] != "agent:claude" || got[0].Agents[0].Status != protocol.AgentReady ||
+		!got[0].Devices.DockerReady || refreshed.Notice.Error {
+		t.Fatalf("refresh results were not applied: %+v", got)
+	}
+	select {
+	case <-s.wake:
+	default:
+		t.Fatal("refresh did not wake polling")
+	}
+	s.RefreshNodeCapabilities("offline")
+	failed := waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.RefreshingNodes["offline"] && s.Notice.Error })
+	if !strings.Contains(failed.Notice.Message, "无法刷新设备能力") || len(failed.Nodes) != 2 {
+		t.Fatalf("unexpected failure state: %+v", failed)
 	}
 }
 

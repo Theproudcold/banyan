@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -16,7 +17,81 @@ import (
 	"banyan/internal/config"
 	"banyan/internal/hub"
 	"banyan/internal/protocol"
+	"banyan/internal/sshconn"
+	"banyan/internal/sshhost"
 )
+
+func TestSSHHostEndpoints(t *testing.T) {
+	cfg := config.SSHHostConfig{ID: "cloud-1", Host: "cloud.example", Mode: "stdio"}
+	host := sshhost.HostView{Config: cfg, State: sshhost.Disconnected}
+	settings := sshhost.Settings{DefaultBinaryMirrorURL: "https://mirror.example/banyan", SecretBackend: "test"}
+	entries := []sshconn.SSHConfigEntry{{Alias: "cloud", HostName: cfg.Host}}
+	probe := sshhost.TestResult{HostKeyStatus: "untrusted", HostKeyFingerprint: "SHA256:sample"}
+	mutation := sshhost.HostMutationRequest{SSHHostConfig: cfg, Password: "test-password", SkipConnect: true}
+	probeRequest := sshhost.TestRequest{SSHHostConfig: cfg, Password: "test-password"}
+	ctx := t.Context()
+	tests := []struct {
+		method, path, query  string
+		payload, reply, want any
+		status               int
+		call                 func(*API) (any, error)
+	}{
+		{"GET", "", "", nil, SSHHostsResponse{[]sshhost.HostView{host}, settings}, SSHHostsResponse{[]sshhost.HostView{host}, settings}, 200,
+			func(api *API) (any, error) { return api.SSHHosts(ctx) }},
+		{"PUT", "/settings", "", map[string]string{"default_binary_mirror_url": settings.DefaultBinaryMirrorURL}, settings, settings, 200,
+			func(api *API) (any, error) { return api.UpdateSSHSettings(ctx, settings.DefaultBinaryMirrorURL) }},
+		{"GET", "/ssh-config", "", nil, map[string]any{"entries": entries}, entries, 200,
+			func(api *API) (any, error) { return api.SSHConfigEntries(ctx) }},
+		{"POST", "/test", "", probeRequest, probe, probe, 200,
+			func(api *API) (any, error) { return api.TestSSHHost(ctx, probeRequest) }},
+		{"POST", "", "", mutation, host, host, 201,
+			func(api *API) (any, error) { return api.CreateSSHHost(ctx, mutation) }},
+		{"PUT", "/cloud-1", "", mutation, host, host, 200,
+			func(api *API) (any, error) { return api.UpdateSSHHost(ctx, cfg.ID, mutation) }},
+		{"DELETE", "/cloud-1", "cleanup_remote=true", nil, nil, nil, 204,
+			func(api *API) (any, error) { return nil, api.DeleteSSHHost(ctx, cfg.ID, true) }},
+		{"DELETE", "/cloud-1", "cleanup_remote=false", nil, nil, nil, 204,
+			func(api *API) (any, error) { return nil, api.DeleteSSHHost(ctx, cfg.ID, false) }},
+		{"POST", "/cloud-1/connect", "", nil, nil, nil, 202,
+			func(api *API) (any, error) { return nil, api.ConnectSSHHost(ctx, cfg.ID) }},
+		{"POST", "/cloud-1/disconnect", "", nil, nil, nil, 204,
+			func(api *API) (any, error) { return nil, api.DisconnectSSHHost(ctx, cfg.ID) }},
+		{"POST", "/cloud-1/redeploy", "", nil, nil, nil, 202,
+			func(api *API) (any, error) { return nil, api.RedeploySSHHost(ctx, cfg.ID) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.method+tc.path+tc.query, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != tc.method || r.URL.Path != "/hub/api/ssh-hosts"+tc.path || r.URL.RawQuery != tc.query ||
+					r.Header.Get("Authorization") != "Bearer admin" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+				if tc.payload != nil {
+					raw, _ := json.Marshal(tc.payload)
+					var got, want any
+					_ = json.Unmarshal(raw, &want)
+					if err := json.NewDecoder(r.Body).Decode(&got); err != nil || !reflect.DeepEqual(got, want) ||
+						r.Header.Get("Content-Type") != "application/json" {
+						t.Errorf("unexpected JSON payload: decode error %v", err)
+					}
+				}
+				w.WriteHeader(tc.status)
+				if tc.reply != nil {
+					_ = json.NewEncoder(w).Encode(tc.reply)
+				}
+			}))
+			defer server.Close()
+			api, err := New(server.URL+"/hub", "admin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := tc.call(api)
+			if err != nil || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("response = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
 
 func TestProxyUnlessLocal(t *testing.T) {
 	const (
@@ -83,6 +158,45 @@ func TestNewUsesSharedProxyTransport(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, address+"/api/status", nil)
 	if got, err := transport.Proxy(req); got != nil || err != nil {
 		t.Fatalf("client proxy for %s = %v, %v, want direct connection", address, got, err)
+	}
+}
+
+func TestRefreshNode(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /mesh/api/nodes/{id}/refresh", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if r.Header.Get("Authorization") != "Bearer credential" || r.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("missing auth or JSON content type for %q", id)
+		}
+		var body struct {
+			Deep *bool `json:"deep"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Deep == nil || *body.Deep != (id != "..") {
+			t.Errorf("unexpected refresh payload for %q: %+v, %v", id, body, err)
+		}
+		if id == "offline" {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "设备离线"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.NodeInfo{NodeID: id, CapabilityRev: 3,
+			Agents: []protocol.AgentStatus{{Name: "claude", Status: protocol.AgentReady}}})
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	api, _ := New(server.URL+"/mesh", "credential")
+	for _, id := range []string{"上海 / 一号?#%", ".."} {
+		node, err := api.RefreshNode(t.Context(), id, id != "..")
+		if err != nil || node.NodeID != id || node.CapabilityRev != 3 || len(node.Agents) != 1 || node.Agents[0].Name != "claude" {
+			t.Fatalf("refresh %q returned %+v, %v", id, node, err)
+		}
+	}
+	if _, err := api.RefreshNode(t.Context(), " \t", true); err == nil || err.Error() != "请输入设备编号" {
+		t.Fatalf("invalid ID error = %v", err)
+	}
+	var httpErr *HTTPError
+	if _, err := api.RefreshNode(t.Context(), "offline", true); !errors.As(err, &httpErr) || httpErr.Status != http.StatusConflict {
+		t.Fatalf("offline refresh error = %v", err)
 	}
 }
 
@@ -185,6 +299,12 @@ func TestPhase2JobsAndArtifacts(t *testing.T) {
 			if err := decode.Decode(&req); err != nil || req.Prompt != "修复测试\n保留原有行为" || req.TimeoutSec != 600 || req.Sandbox != "read-only" {
 				t.Errorf("codex = %+v, %v", req, err)
 			}
+		case "agent":
+			var req protocol.RemoteAgentRequest
+			if err := decode.Decode(&req); err != nil || req.Agent != "claude" || req.Model != "sonnet" ||
+				req.Prompt != "执行测试" || req.Selector.TargetNode != node {
+				t.Errorf("agent = %+v, %v", req, err)
+			}
 		default:
 			t.Errorf("unexpected submission %s", r.URL.Path)
 		}
@@ -243,6 +363,8 @@ func TestPhase2JobsAndArtifacts(t *testing.T) {
 	checkJob(api.RunPipeline(ctx, protocol.PipelineRequest{RepoPath: "C:\\repo", IncludeOverlay: true,
 		Steps: []protocol.PipelineStep{{Command: "go"}, {Command: "git"}}}))
 	checkJob(api.RunCodex(ctx, protocol.RemoteCodexRequest{Prompt: "修复测试\n保留原有行为", Sandbox: "read-only", TimeoutSec: 600}))
+	checkJob(api.RunAgent(ctx, protocol.RemoteAgentRequest{Agent: "claude", Model: "sonnet", Prompt: "执行测试",
+		Selector: protocol.ScheduleSelector{TargetNode: node}}))
 	for artifact, pattern := range map[string]string{"log": grep, "diff": ""} {
 		result, err := api.ReadArtifact(ctx, node, protocol.ReadArtifactRequest{
 			ArtifactID: artifact, OffsetLine: 11, LimitLines: 2, Grep: pattern,

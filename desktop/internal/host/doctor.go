@@ -5,14 +5,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"banyan/internal/agent"
 	"banyan/internal/config"
 	"banyan/internal/procutil"
+	"banyan/internal/protocol"
 )
 
 type PluginState struct {
@@ -96,10 +99,17 @@ type ToolState struct {
 }
 
 type DoctorReport struct {
-	Tools []ToolState
+	Tools  []ToolState
+	Agents []protocol.AgentStatus
 }
 
 type probeCommand func(context.Context, string, ...string) (string, error)
+
+type agentProbes struct {
+	resolve func(string) (string, bool)
+	auth    func(string, map[string]string) (string, string)
+	version func(context.Context, string, []string) (string, error)
+}
 
 func CheckEnvironment(ctx context.Context) DoctorReport {
 	return checkEnvironment(ctx, runProbe)
@@ -118,15 +128,60 @@ func runProbe(ctx context.Context, name string, args ...string) (string, error) 
 	return output.String(), err
 }
 
-func checkEnvironment(ctx context.Context, run probeCommand) DoctorReport {
+func checkEnvironment(ctx context.Context, run probeCommand, probes ...agentProbes) DoctorReport {
 	names := []string{"npx", "uvx", "adb", "docker", "codex"}
-	report := DoctorReport{Tools: make([]ToolState, len(names))}
+	agents := []string{"codex", "claude", "gemini", "opencode", "aider", "qwen", "kimi"}
+	probe := agentProbes{agent.ResolveBin, agent.ProbeAuth, agent.ProbeVersion}
+	if len(probes) > 0 {
+		probe = probes[0]
+	}
+	report := DoctorReport{Tools: make([]ToolState, len(names)), Agents: make([]protocol.AgentStatus, len(agents))}
 	var wg sync.WaitGroup
 	for i, name := range names {
 		wg.Go(func() { report.Tools[i] = checkTool(ctx, run, name) })
 	}
+	for i, name := range agents {
+		wg.Go(func() { report.Agents[i] = checkAgent(ctx, probe, name) })
+	}
 	wg.Wait()
 	return report
+}
+
+func checkAgent(ctx context.Context, probe agentProbes, name string) protocol.AgentStatus {
+	status := protocol.AgentStatus{Name: name, Adapter: name, Status: protocol.AgentUnavailable,
+		AuthStatus: protocol.AuthUnknown, CheckedAt: time.Now().UTC()}
+	if ctx.Err() != nil {
+		status.Detail = "检查已取消"
+		return status
+	}
+	adapter, _ := agent.Lookup(name)
+	path, found := probe.resolve(adapter.DefaultBin())
+	status.AuthStatus, _ = probe.auth(name, nil)
+	if !found {
+		status.Detail = "找不到可执行程序"
+		return status
+	}
+	status.Enabled, status.Status, status.BinPath = true, protocol.AgentReady, path
+	switch status.AuthStatus {
+	case protocol.AuthAuthenticated:
+		status.Detail = "已检测到凭据"
+	case protocol.AuthUnauthenticated:
+		status.Detail = "尚未认证"
+	default:
+		status.Detail = "未能确认认证状态"
+	}
+	version, err := probe.version(ctx, path, nil)
+	switch {
+	case err == nil:
+		status.Version = version
+	case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist), errors.Is(err, os.ErrPermission):
+		status.Status, status.Detail = protocol.AgentUnavailable, "无法启动可执行程序"
+	case errors.Is(err, context.DeadlineExceeded):
+		status.Status, status.Detail = protocol.AgentDegraded, "版本检查超时"
+	case errors.Is(err, context.Canceled):
+		status.Status, status.Detail = protocol.AgentDegraded, "检查已取消"
+	}
+	return status
 }
 
 func checkTool(ctx context.Context, run probeCommand, name string) ToolState {

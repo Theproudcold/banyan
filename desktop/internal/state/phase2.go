@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -59,7 +60,9 @@ type FullSettings struct {
 }
 
 func (s *AppStore) clonePhase2(snap *AppSnapshot) {
-	snap.Settings.CodexArgs = copySlice(snap.Settings.CodexArgs)
+	snap.Settings = snap.Settings.Clone()
+	snap.Doctor.Tools = copySlice(snap.Doctor.Tools)
+	snap.Doctor.Agents = cloneAgentStatuses(snap.Doctor.Agents)
 	snap.MCP = maps.Clone(snap.MCP)
 	snap.Sessions = copySlice(snap.Sessions)
 	for i := range snap.Sessions {
@@ -365,6 +368,61 @@ func (s *AppStore) SubmitCodex(req protocol.RemoteCodexRequest) {
 	req.ExtraArgs, req.Selector.RequireCaps = copySlice(req.ExtraArgs), copySlice(req.Selector.RequireCaps)
 	req.Snapshot = nil
 	s.submit(func(ctx context.Context, api *client.API) (protocol.JobRecord, error) { return api.RunCodex(ctx, req) })
+}
+
+func (s *AppStore) SubmitAgent(req protocol.RemoteAgentRequest) {
+	req.ExtraArgs, req.Selector.RequireCaps = copySlice(req.ExtraArgs), copySlice(req.Selector.RequireCaps)
+	req.Snapshot = nil
+	s.submit(func(ctx context.Context, api *client.API) (protocol.JobRecord, error) { return api.RunAgent(ctx, req) })
+}
+
+func (s *AppStore) RefreshNodeCapabilities(nodeID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.snap.RefreshingNodes[nodeID] {
+		return
+	}
+	if s.api == nil {
+		s.snap.Notice = Notice{Message: "请先连接主机", Error: true}
+		s.changedLocked()
+		return
+	}
+	api, session := s.api, s.sessionRevision
+	refreshing := maps.Clone(s.snap.RefreshingNodes)
+	if refreshing == nil {
+		refreshing = make(map[string]bool)
+	}
+	refreshing[nodeID] = true
+	s.snap.RefreshingNodes = refreshing
+	s.changedLocked()
+	s.wg.Go(func() {
+		node, err := api.RefreshNode(s.ctx, nodeID, true)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closing || session != s.sessionRevision {
+			return
+		}
+		refreshing := maps.Clone(s.snap.RefreshingNodes)
+		delete(refreshing, nodeID)
+		s.snap.RefreshingNodes = refreshing
+		if err != nil {
+			s.snap.Notice = Notice{Message: fmt.Sprintf("无法刷新设备能力：%v", err), Error: true}
+		} else {
+			index := slices.IndexFunc(s.snap.Nodes, func(entry Node) bool { return entry.ID == nodeID })
+			next := copySlice(s.snap.Nodes)
+			if index < 0 {
+				next = append(next, nodeFromInfo(node))
+			} else {
+				next[index] = nodeFromInfo(node)
+			}
+			s.snap.Nodes = next
+			s.snap.Notice = Notice{Message: "设备能力已刷新"}
+			// A poll started before the refresh completed may still have the old capabilities.
+			s.invalidatePollLocked()
+		}
+		s.changedLocked()
+		s.refresh()
+	})
 }
 
 func (s *AppStore) submit(run func(context.Context, *client.API) (protocol.JobRecord, error)) {
@@ -694,7 +752,7 @@ func (s *AppStore) SaveDesktopPrefs(startOnLogin, startMinimized, closeToTray bo
 }
 
 func (s *AppStore) SaveSettings(settings FullSettings, login ...func(bool) error) {
-	settings.CodexArgs = copySlice(settings.CodexArgs)
+	settings.CoreSettings = settings.CoreSettings.Clone()
 	s.run(func() error {
 		snap := s.Snapshot()
 		prefs := snap.Prefs
@@ -770,8 +828,9 @@ func (s *AppStore) TestHubConnection() {
 }
 
 func (s *AppStore) RefreshMCP() {
-	s.ChooseMCPPath(host.Antigravity, "")
-	s.ChooseMCPPath(host.Codex, "")
+	for _, client := range host.AllMCPClients() {
+		s.ChooseMCPPath(client, "")
+	}
 }
 
 func (s *AppStore) ChooseMCPPath(client host.MCPClient, path string) {

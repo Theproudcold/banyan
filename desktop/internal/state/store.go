@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +21,8 @@ import (
 	"banyan/internal/config"
 	"banyan/internal/hub"
 	"banyan/internal/protocol"
+	"banyan/internal/sshconn"
+	"banyan/internal/sshhost"
 )
 
 const JobsPerPage = 30
@@ -51,22 +54,28 @@ type Notice struct {
 
 type Job struct {
 	ID, NodeID, Kind, Status, Command string
+	Agent, Model                      string
 	CommandSummary                    string
 	CreatedAt                         time.Time
 	Terminal                          bool
 }
 
-// JobCommandSummary formats a compact, single-line title for a command or plugin call.
+// JobCommandSummary formats a compact, single-line title for a job.
 func JobCommandSummary(job protocol.JobRecord) string {
 	const limit = 80
 	var summary string
 	switch {
-	case job.Request.Kind == protocol.Command && strings.TrimSpace(job.Request.Command) != "":
+	case (job.Request.Kind == protocol.Command || job.Request.Kind == protocol.RemoteAgent) && strings.TrimSpace(job.Request.Command) != "":
 		summary = job.Request.Command + " " + strings.Join(job.Request.Args, " ")
 	case job.Plugin != nil && job.Plugin.Tool != "":
 		summary = job.Plugin.Tool
 		if job.Plugin.Plugin != "" {
 			summary = job.Plugin.Plugin + " · " + summary
+		}
+	case job.Request.Kind == protocol.RemoteAgent && strings.TrimSpace(job.Agent) != "":
+		summary = job.Agent
+		if model := strings.TrimSpace(job.Model); model != "" {
+			summary += " · " + model
 		}
 	}
 	runes := []rune(protocol.CleanSessionText(strings.Join(strings.Fields(summary), " "), limit+1))
@@ -81,6 +90,23 @@ type Node struct {
 	Online, Paused           bool
 	Metrics                  protocol.NodeMetrics
 	Plugins                  []string
+	Capabilities             []string
+	Agents                   []protocol.AgentStatus
+	Devices                  *protocol.DeviceCapabilities
+	CapabilityRev            uint64
+}
+
+func nodeFromInfo(node protocol.NodeInfo) Node {
+	entry := Node{ID: node.NodeID, Name: node.Name, OS: node.OS, Arch: node.Arch, Role: node.Role,
+		Online: node.Online, Paused: node.Paused, Metrics: node.Metrics,
+		Capabilities: node.Capabilities, Agents: node.Agents, CapabilityRev: node.CapabilityRev}
+	if node.Env != nil {
+		entry.Devices = node.Env.Devices
+	}
+	for _, plugin := range node.Plugins {
+		entry.Plugins = append(entry.Plugins, plugin.Name)
+	}
+	return entry
 }
 
 type AppSnapshot struct {
@@ -94,6 +120,7 @@ type AppSnapshot struct {
 	LastSuccess                      time.Time
 	Runtime                          host.LocalRuntimeStatus
 	Nodes                            []Node
+	RefreshingNodes                  map[string]bool
 	Paused                           bool
 	SavedBytes, ReturnedBytes        uint64
 	TaskViewMode                     string
@@ -124,6 +151,13 @@ type AppSnapshot struct {
 	Discovered                       []hub.DiscoveredHub
 	DiscoveryError                   string
 	Pair                             hub.PairCode
+	SSHHosts                         []sshhost.HostView
+	SSHSettings                      sshhost.Settings
+	SSHConfigEntries                 []sshconn.SSHConfigEntry
+	SSHConfigError                   string
+	SSHBusy, SSHTestBusy             bool
+	SSHTestResult                    *sshhost.TestResult
+	SSHTestError                     string
 	Notice                           Notice
 }
 
@@ -159,6 +193,10 @@ type AppStore struct {
 	cancelArtifact    [3]context.CancelFunc
 	doctorRevision    uint64
 	cancelDoctor      context.CancelFunc
+	sshRevision       uint64
+	sshConfigRevision uint64
+	sshTestRevision   uint64
+	cancelSSHTest     context.CancelFunc
 
 	// configMu 串行处理窗口偏好写入与其他配置操作。
 	configMu sync.Mutex
@@ -193,9 +231,18 @@ func (s *AppStore) Snapshot() AppSnapshot {
 	s.mu.RUnlock()
 	snap.Runtime.Addresses = copySlice(snap.Runtime.Addresses)
 	snap.Nodes = copySlice(snap.Nodes)
-	for i := range snap.Nodes {
-		snap.Nodes[i].Plugins = copySlice(snap.Nodes[i].Plugins)
+	for i, node := range snap.Nodes {
+		node.Plugins = copySlice(node.Plugins)
+		node.Capabilities = copySlice(node.Capabilities)
+		node.Agents = cloneAgentStatuses(node.Agents)
+		if node.Devices != nil {
+			devices := *node.Devices
+			devices.GPUs = copySlice(devices.GPUs)
+			node.Devices = &devices
+		}
+		snap.Nodes[i] = node
 	}
+	snap.RefreshingNodes = maps.Clone(snap.RefreshingNodes)
 	snap.Jobs = copySlice(snap.Jobs)
 	snap.Plugins = copySlice(snap.Plugins)
 	for i := range snap.Plugins {
@@ -203,11 +250,19 @@ func (s *AppStore) Snapshot() AppSnapshot {
 	}
 	s.clonePhase2(&snap)
 	snap.Discovered = copySlice(snap.Discovered)
-	snap.Doctor.Tools = copySlice(snap.Doctor.Tools)
+	cloneSSH(&snap)
 	return snap
 }
 
 func copySlice[T any](items []T) []T { return append([]T(nil), items...) }
+
+func cloneAgentStatuses(items []protocol.AgentStatus) []protocol.AgentStatus {
+	items = copySlice(items)
+	for i := range items {
+		items[i].Models = copySlice(items[i].Models)
+	}
+	return items
+}
 
 func (s *AppStore) changedLocked() {
 	s.snap.Revision++
@@ -558,6 +613,9 @@ func (s *AppStore) publish(core config.Config, prefs host.DesktopConfig, runtime
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.api, s.runtime = api, runtime
+	s.clearSSHTestLocked()
+	s.sshRevision++
+	s.sshConfigRevision++
 	s.stopDiscoveryLocked()
 	s.sessionRevision++
 	s.clearSelectionLocked()
@@ -932,6 +990,7 @@ func (s *AppStore) poll() {
 	id, selected := s.snap.SelectedJobID, s.snap.SelectedJob
 	sessionMode, sessionFilter := s.snap.TaskViewMode == TaskViewSessions, s.snap.SessionFilter
 	sessionID, session := s.snap.SelectedSessionID, s.snap.SelectedSession
+	sshRevision := s.sshRevision
 	s.mu.Unlock()
 	defer cancel()
 	var status hub.Status
@@ -949,7 +1008,12 @@ func (s *AppStore) poll() {
 		}
 	}
 	var wg sync.WaitGroup
-	wg.Go(func() { status, err = api.FetchStatus(ctx) })
+	wg.Go(func() {
+		status, err = api.FetchStatus(ctx)
+		if err == nil {
+			s.pollSSHHosts(ctx, api, revision, sshRevision)
+		}
+	})
 	if sessionMode {
 		wg.Go(func() { sessions, sessionsErr = api.FetchSessions(ctx, sessionFilter) })
 	} else {
@@ -1006,6 +1070,7 @@ func (s *AppStore) applyPollResult(revision uint64, status hub.Status, err error
 			for _, job := range page.Items {
 				s.snap.Jobs = append(s.snap.Jobs, Job{
 					ID: job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Status: job.Status,
+					Agent: job.Agent, Model: job.Model,
 					Command: job.Request.Command, CommandSummary: JobCommandSummary(job),
 					CreatedAt: job.CreatedAt, Terminal: job.Terminal(),
 				})
@@ -1042,12 +1107,7 @@ func (s *AppStore) applyStatusLocked(status hub.Status, err error, health host.L
 	s.snap.ReturnedBytes = status.Stats.TotalReturnedBytes
 	s.snap.Nodes = make([]Node, 0, len(status.Nodes))
 	for _, node := range status.Nodes {
-		entry := Node{ID: node.NodeID, Name: node.Name, OS: node.OS, Arch: node.Arch, Role: node.Role,
-			Online: node.Online, Paused: node.Paused, Metrics: node.Metrics}
-		for _, plugin := range node.Plugins {
-			entry.Plugins = append(entry.Plugins, plugin.Name)
-		}
-		s.snap.Nodes = append(s.snap.Nodes, entry)
+		s.snap.Nodes = append(s.snap.Nodes, nodeFromInfo(node))
 	}
 	return true
 }

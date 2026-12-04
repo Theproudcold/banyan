@@ -18,6 +18,8 @@ import (
 	"banyan/internal/hub"
 	"banyan/internal/logclean"
 	"banyan/internal/protocol"
+	"banyan/internal/sshconn"
+	"banyan/internal/sshhost"
 )
 
 var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
@@ -222,6 +224,80 @@ func (a *API) FetchStatus(ctx context.Context) (hub.Status, error) {
 	return status, err
 }
 
+type SSHHostsResponse struct {
+	Hosts    []sshhost.HostView `json:"hosts"`
+	Settings sshhost.Settings   `json:"settings"`
+}
+
+const sshHostsPath = "api/ssh-hosts"
+const sshOperationTimeout = 30 * time.Second
+
+func (a *API) SSHHosts(ctx context.Context) (SSHHostsResponse, error) {
+	var result SSHHostsResponse
+	_, err := a.request(ctx, http.MethodGet, sshHostsPath, nil, nil, &result, false)
+	return result, err
+}
+
+func (a *API) UpdateSSHSettings(ctx context.Context, defaultMirrorURL string) (sshhost.Settings, error) {
+	payload := struct {
+		URL string `json:"default_binary_mirror_url"`
+	}{defaultMirrorURL}
+	var result sshhost.Settings
+	_, err := a.request(ctx, http.MethodPut, sshHostsPath+"/settings", nil, payload, &result, false)
+	return result, err
+}
+
+func (a *API) SSHConfigEntries(ctx context.Context) ([]sshconn.SSHConfigEntry, error) {
+	var result struct {
+		Entries []sshconn.SSHConfigEntry `json:"entries"`
+	}
+	_, err := a.request(ctx, http.MethodGet, sshHostsPath+"/ssh-config", nil, nil, &result, false)
+	return result.Entries, err
+}
+
+func (a *API) TestSSHHost(ctx context.Context, req sshhost.TestRequest) (sshhost.TestResult, error) {
+	var result sshhost.TestResult
+	_, err := a.requestWithin(ctx, sshOperationTimeout, http.MethodPost, sshHostsPath+"/test", nil, req, &result, false)
+	return result, err
+}
+
+func (a *API) CreateSSHHost(ctx context.Context, req sshhost.HostMutationRequest) (sshhost.HostView, error) {
+	var result sshhost.HostView
+	_, err := a.requestWithin(ctx, sshOperationTimeout, http.MethodPost, sshHostsPath, nil, req, &result, false)
+	return result, err
+}
+
+func (a *API) UpdateSSHHost(ctx context.Context, id string, req sshhost.HostMutationRequest) (sshhost.HostView, error) {
+	var result sshhost.HostView
+	_, err := a.requestWithin(ctx, sshOperationTimeout, http.MethodPut, sshHostPath(id), nil, req, &result, false)
+	return result, err
+}
+
+func (a *API) DeleteSSHHost(ctx context.Context, id string, cleanupRemote bool) error {
+	query := url.Values{"cleanup_remote": {strconv.FormatBool(cleanupRemote)}}
+	_, err := a.requestWithin(ctx, sshOperationTimeout, http.MethodDelete, sshHostPath(id), query, nil, nil, false)
+	return err
+}
+
+func (a *API) ConnectSSHHost(ctx context.Context, id string) error {
+	_, err := a.request(ctx, http.MethodPost, sshHostPath(id)+"/connect", nil, nil, nil, false)
+	return err
+}
+
+func (a *API) DisconnectSSHHost(ctx context.Context, id string) error {
+	_, err := a.requestWithin(ctx, 20*time.Second, http.MethodPost, sshHostPath(id)+"/disconnect", nil, nil, nil, false)
+	return err
+}
+
+func (a *API) RedeploySSHHost(ctx context.Context, id string) error {
+	_, err := a.request(ctx, http.MethodPost, sshHostPath(id)+"/redeploy", nil, nil, nil, false)
+	return err
+}
+
+func sshHostPath(id string) string {
+	return sshHostsPath + "/" + url.PathEscape(id)
+}
+
 // IsBanyanHub checks the status endpoint without sending any credentials.
 func IsBanyanHub(ctx context.Context, address string) bool {
 	api, err := New(address, "")
@@ -347,6 +423,10 @@ func (a *API) RunCodex(ctx context.Context, req protocol.RemoteCodexRequest) (pr
 	return a.submit(ctx, 120*time.Second, "codex", req)
 }
 
+func (a *API) RunAgent(ctx context.Context, req protocol.RemoteAgentRequest) (protocol.JobRecord, error) {
+	return a.submit(ctx, 120*time.Second, "agent", req)
+}
+
 func (a *API) submit(ctx context.Context, timeout time.Duration, endpoint string, req any) (protocol.JobRecord, error) {
 	var job protocol.JobRecord
 	_, err := a.requestWithin(ctx, timeout, http.MethodPost, "api/jobs/"+endpoint, nil, req, &job, false, http.Header{
@@ -411,6 +491,27 @@ func (a *API) SetPause(ctx context.Context, nodeID string, paused bool) error {
 	}{nodeID, paused}
 	_, err := a.request(ctx, http.MethodPost, "api/kill-switch", nil, request, nil, false)
 	return err
+}
+
+func (a *API) RefreshNode(ctx context.Context, nodeID string, deep bool) (protocol.NodeInfo, error) {
+	var node protocol.NodeInfo
+	if strings.TrimSpace(nodeID) == "" {
+		return node, errors.New("请输入设备编号")
+	}
+	segment := url.PathEscape(nodeID)
+	// JoinPath cleans literal dot segments. Keep them as node IDs.
+	if nodeID == "." || nodeID == ".." {
+		segment = strings.ReplaceAll(segment, ".", "%2E")
+	}
+	path := "api/nodes/" + segment + "/refresh"
+	body := struct {
+		Deep bool `json:"deep"`
+	}{Deep: deep}
+	_, err := a.requestWithin(ctx, 30*time.Second, http.MethodPost, path, nil, body, &node, false)
+	if err == nil && node.NodeID != nodeID {
+		err = errors.New("主机返回的设备编号不匹配")
+	}
+	return node, err
 }
 
 func (a *API) CreatePairCode(ctx context.Context) (hub.PairCode, error) {

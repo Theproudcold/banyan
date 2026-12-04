@@ -152,13 +152,24 @@ func TestExportDiagnosticsRedactsLogsAndSnapshot(t *testing.T) {
 	s.logs.rememberConfig(config.Config{Token: token, WorkerTokens: map[string]string{"worker": workerToken}})
 	s.logs.remember(oldToken, pairCode)
 	s.logger = log.New(diagnosticWriter{&s.logs, log.New(&original, "", 0)}, "", 0)
+	claudeConfig := filepath.Join(filepath.Dir(s.paths.Core), ".claude.json")
+	if err := os.WriteFile(claudeConfig, []byte(`{"mcpServers":{"banyan":{"command":"tool","args":[]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	s.snap = AppSnapshot{
 		Prefs: host.DesktopConfig{Mode: host.Worker}, Connection: Connected,
 		Nodes:   []Node{{Online: true, Metrics: protocol.NodeMetrics{ActiveJobs: 2}}},
 		Runtime: host.LocalRuntimeStatus{WorkerRunning: true, DesktopWarning: "提示 " + token},
-		Doctor:  host.DoctorReport{Tools: []host.ToolState{{Name: "codex", Status: host.ToolReady, Detail: "third-party-output"}}},
-		MCP: map[host.MCPClient]MCPState{host.Codex: {Test: host.MCPTestResult{Stage: host.MCPReady, OnlineNodes: 1},
-			Snippet: "third-party-output", TestError: "third-party-output"}},
+		Doctor: host.DoctorReport{
+			Tools: []host.ToolState{{Name: "codex", Status: host.ToolReady, Detail: "third-party-output"}},
+			Agents: []protocol.AgentStatus{{Name: "claude", Status: protocol.AgentReady, AuthStatus: protocol.AuthAuthenticated,
+				BinPath: "private-agent-path", Version: "private-agent-version-output", Detail: "private-agent-detail"}},
+		},
+		MCP: map[host.MCPClient]MCPState{
+			host.Codex: {Test: host.MCPTestResult{Stage: host.MCPReady, OnlineNodes: 1},
+				Snippet: "third-party-output", TestError: "third-party-output"},
+			host.ClaudeCode: {MCPClientStatus: host.MCPClientStatus{Path: claudeConfig}},
+		},
 	}
 	for i := range diagnosticLogLimit + 7 {
 		s.logger.Printf("记录 %03d 结束", i)
@@ -171,23 +182,34 @@ func TestExportDiagnosticsRedactsLogsAndSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, value := range []string{token, fmt.Sprintf("%q", token), url.QueryEscape(token), oldToken, workerToken, pairCode, generated,
-		"unregistered header", "unregistered key", "unregistered CLI", "third-party-output"} {
+		"unregistered header", "unregistered key", "unregistered CLI", "third-party-output",
+		"private-agent-path", "private-agent-version-output", "private-agent-detail"} {
 		if bytes.Contains(raw, []byte(value)) || strings.Contains(original.String(), value) {
 			t.Fatalf("export or upstream contains a secret: %q", value)
 		}
 	}
 	var report struct {
-		Logs []diagnosticEntry `json:"运行日志"`
-		Mode string            `json:"模式"`
-		MCP  []diagnosticMCP   `json:"MCP 检测"`
+		Logs   []diagnosticEntry   `json:"运行日志"`
+		Mode   string              `json:"模式"`
+		MCP    []diagnosticMCP     `json:"MCP 检测"`
+		Agents []map[string]string `json:"Agent 检测"`
 	}
 	if err := json.Unmarshal(raw, &report); err != nil {
 		t.Fatal(err)
 	}
 	if len(report.Logs) != diagnosticLogLimit || report.Logs[0].Text != "记录 009 结束" ||
 		!strings.Contains(report.Logs[diagnosticLogLimit-1].Text, redacted) || report.Mode != "作为副机" ||
-		len(report.MCP) != 2 || report.MCP[1].Test != host.MCPReady {
+		len(report.MCP) != 5 || report.MCP[1].Test != host.MCPReady {
 		t.Fatalf("diagnostic summary or log order is incorrect: %s", raw)
+	}
+	for i, client := range host.AllMCPClients() {
+		if report.MCP[i].Client != string(client) {
+			t.Errorf("unexpected MCP diagnostic at %d: %+v", i, report.MCP[i])
+		}
+	}
+	if !report.MCP[2].Configured || len(report.Agents) != 1 || report.Agents[0]["工具"] != "claude" ||
+		report.Agents[0]["状态"] != "可用" || report.Agents[0]["认证"] != "检测到凭据" {
+		t.Fatalf("missing Claude Code diagnostics: %+v, %+v", report.MCP[2], report.Agents)
 	}
 	for _, field := range []string{"版本", "配置路径", "节点摘要", "本机健康", "环境体检"} {
 		if !bytes.Contains(raw, []byte(field)) {

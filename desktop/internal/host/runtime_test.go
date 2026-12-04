@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -25,6 +26,81 @@ func testCore(t *testing.T) config.Config {
 	cfg := config.Defaults()
 	cfg.DataDir, cfg.WorkspaceRoot = filepath.Join(dir, "data"), filepath.Join(dir, "work")
 	return cfg
+}
+
+func TestAgentSettingsRoundTrip(t *testing.T) {
+	cfg := testCore(t)
+	enabled := true
+	cfg.CodexArgs = []string{"--legacy"}
+	cfg.Agents = map[string]config.AgentConfig{
+		"claude": {Enabled: &enabled, Bin: "claude-tool", Args: []string{"--before"}, Env: map[string]string{"KEEP": "original"},
+			SandboxArgs: map[string][]string{"read-only": {"--safe"}}, HealthArgs: []string{"version"}},
+		"codex": {Adapter: "codex"},
+	}
+	settings := SettingsFrom(cfg)
+	claude := settings.Agents["claude"]
+	*claude.Enabled = false
+	claude.Args[0], claude.Env["KEEP"], claude.SandboxArgs["read-only"][0], claude.HealthArgs[0] = "--changed", "changed", "--other", "--version"
+	if original := cfg.Agents["claude"]; !*original.Enabled || original.Bin != "claude-tool" || original.Args[0] != "--before" ||
+		original.Env["KEEP"] != "original" || original.SandboxArgs["read-only"][0] != "--safe" || original.HealthArgs[0] != "version" {
+		t.Fatalf("settings aliased the original configuration: %+v", original)
+	}
+	if inherited, err := settings.Apply(cfg); err != nil ||
+		inherited.EffectiveAgents()["codex"].Bin != cfg.CodexBin || !slices.Equal(inherited.EffectiveAgents()["codex"].Args, cfg.CodexArgs) {
+		t.Fatalf("legacy Codex settings were not inherited: %+v, %v", inherited.Agents["codex"], err)
+	}
+	settings.Agents["codex"] = config.AgentConfig{Bin: "codex-override", Args: []string{}}
+	next, err := settings.Apply(cfg)
+	if err != nil || next.CodexBin != "codex-override" || next.CodexArgs == nil || len(next.CodexArgs) != 0 {
+		t.Fatalf("explicit override did not sync to Codex settings: %q %v, %v", next.CodexBin, next.CodexArgs, err)
+	}
+	paths, _ := ConfigPaths(filepath.Join(t.TempDir(), "banyan.json"))
+	if err := paths.SaveCore(next); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(paths.Core)
+	if err != nil || !reflect.DeepEqual(next.Agents, loaded.Agents) {
+		t.Fatalf("agents did not round-trip: %+v, %v", loaded.Agents, err)
+	}
+	*claude.Enabled = true
+	claude.Args[0], claude.Env["KEEP"], claude.SandboxArgs["read-only"][0], claude.HealthArgs[0] = "later", "later", "later", "later"
+	if !reflect.DeepEqual(next.Agents, loaded.Agents) {
+		t.Fatal("applied configuration aliased the input")
+	}
+
+	legacy := SettingsFrom(next)
+	legacy.Agents = nil
+	legacy.CodexBin, legacy.CodexArgs = "codex-legacy-editor", []string{"--updated"}
+	updated, err := legacy.Apply(next)
+	if effective := updated.EffectiveAgents()["codex"]; err != nil || effective.Bin != legacy.CodexBin ||
+		!slices.Equal(effective.Args, legacy.CodexArgs) || !reflect.DeepEqual(updated.Agents["claude"], next.Agents["claude"]) {
+		t.Fatalf("legacy settings edit lost agent overrides: %+v, %v", updated.Agents, err)
+	}
+	legacy.Agents = map[string]config.AgentConfig{}
+	if cleared, err := legacy.Apply(updated); err != nil || len(cleared.Agents) != 0 {
+		t.Fatalf("explicit empty settings did not clear agents: %+v, %v", cleared.Agents, err)
+	}
+}
+
+func TestChangingAgentSettingsReloadsWorker(t *testing.T) {
+	cfg := testCore(t)
+	cfg.Agents = map[string]config.AgentConfig{"claude": {Args: []string{"--before"}}}
+	rt := NewRuntime(cfg, log.New(io.Discard, "", 0))
+	t.Cleanup(rt.StopLocalServices)
+	if err := rt.StartAsHub(t.Context(), cfg.NodeName, "127.0.0.1:0", true); err != nil {
+		t.Fatal(err)
+	}
+	done := rt.workerDone
+	save := func(config.Config) error { return nil }
+	settings := SettingsFrom(rt.Config())
+	if err := rt.UpdateSettings(t.Context(), settings, save); err != nil || rt.workerDone != done {
+		t.Fatalf("unchanged agent settings reloaded the worker: %v", err)
+	}
+	settings.Agents["claude"].Args[0] = "--after"
+	if err := rt.UpdateSettings(t.Context(), settings, save); err != nil || rt.workerDone == done ||
+		rt.Config().Agents["claude"].Args[0] != "--after" {
+		t.Fatalf("changed agent settings did not reload the worker: %v", err)
+	}
 }
 
 func TestHostLifecycleAndWorkerControls(t *testing.T) {

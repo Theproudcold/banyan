@@ -23,7 +23,29 @@ type MCPClient string
 const (
 	Antigravity MCPClient = "antigravity"
 	Codex       MCPClient = "codex"
+	ClaudeCode  MCPClient = "claude"
+	GeminiCLI   MCPClient = "gemini"
+	Cursor      MCPClient = "cursor"
 )
+
+func AllMCPClients() []MCPClient {
+	return []MCPClient{Antigravity, Codex, ClaudeCode, GeminiCLI, Cursor}
+}
+
+func jsonMCPLabel(client MCPClient) string {
+	switch client {
+	case Antigravity:
+		return "Antigravity"
+	case ClaudeCode:
+		return "Claude Code"
+	case GeminiCLI:
+		return "Gemini CLI"
+	case Cursor:
+		return "Cursor"
+	default:
+		return ""
+	}
+}
 
 type MCPClientStatus struct {
 	Client                         MCPClient
@@ -66,16 +88,24 @@ func defaultMCPPath(client MCPClient) string {
 		return filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")
 	case Codex:
 		return filepath.Join(home, ".codex", "config.toml")
+	case ClaudeCode:
+		return filepath.Join(home, ".claude.json")
+	case GeminiCLI:
+		return filepath.Join(home, ".gemini", "settings.json")
+	case Cursor:
+		return filepath.Join(home, ".cursor", "mcp.json")
 	default:
 		return ""
 	}
 }
 
 func DetectMCPClients(coreConfigPath, exePath string) []MCPClientStatus {
-	return []MCPClientStatus{
-		InspectMCP(Antigravity, "", coreConfigPath, exePath),
-		InspectMCP(Codex, "", coreConfigPath, exePath),
+	clients := AllMCPClients()
+	statuses := make([]MCPClientStatus, 0, len(clients))
+	for _, client := range clients {
+		statuses = append(statuses, InspectMCP(client, "", coreConfigPath, exePath))
 	}
+	return statuses
 }
 
 func InspectMCP(client MCPClient, path, core, exe string) MCPClientStatus {
@@ -116,16 +146,15 @@ func equalPath(a, b string) bool {
 	return a == b || runtime.GOOS == "windows" && strings.EqualFold(a, b) || sameFile(a, b)
 }
 
-func parseAntigravity(raw []byte) (map[string]json.RawMessage, map[string]json.RawMessage, error) {
+func parseJSONMCPServers(label string, raw []byte) (map[string]json.RawMessage, map[string]json.RawMessage, error) {
 	root, err := jsonObject(raw)
 	if err != nil {
-		return nil, nil, errors.New("Antigravity 配置必须是有效的 JSON 对象")
+		return nil, nil, fmt.Errorf("%s 配置必须是有效的 JSON 对象：%w", label, err)
 	}
 	servers := make(map[string]json.RawMessage)
 	if value, ok := root["mcpServers"]; ok {
-		servers, err = jsonObject(value)
-		if err != nil {
-			return nil, nil, errors.New("Antigravity 的 mcpServers 必须是 JSON 对象")
+		if err := json.Unmarshal(value, &servers); err != nil || servers == nil {
+			return nil, nil, fmt.Errorf("%s 的 mcpServers 必须是 JSON 对象", label)
 		}
 	}
 	return root, servers, nil
@@ -136,42 +165,58 @@ func jsonObject(raw []byte) (map[string]json.RawMessage, error) {
 		return nil, errors.New("JSON 格式有误")
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
-	start, err := decoder.Token()
-	if err != nil || start != json.Delim('{') {
+	decoder.UseNumber()
+	if start, _ := decoder.Token(); start != json.Delim('{') {
 		return nil, errors.New("需要 JSON 对象")
 	}
-	result := make(map[string]json.RawMessage)
-	for decoder.More() {
-		token, err := decoder.Token()
-		if err != nil {
-			return nil, err
-		}
-		key := token.(string)
-		if _, exists := result[key]; exists {
-			return nil, errors.New("JSON 对象含有重复键")
-		}
-		var value json.RawMessage
-		if err := decoder.Decode(&value); err != nil {
-			return nil, err
-		}
-		result[key] = value
+	if err := rejectDuplicateJSONKeys(decoder, '{'); err != nil {
+		return nil, err
 	}
-	return result, nil
+	var result map[string]json.RawMessage
+	err := json.Unmarshal(raw, &result)
+	return result, err
+}
+
+// The caller has already verified the JSON syntax and consumed the opener.
+func rejectDuplicateJSONKeys(decoder *json.Decoder, opener json.Delim) error {
+	var keys map[string]struct{}
+	if opener == '{' {
+		keys = make(map[string]struct{})
+	}
+	for decoder.More() {
+		if opener == '{' {
+			token, _ := decoder.Token()
+			key := token.(string)
+			if _, exists := keys[key]; exists {
+				return errors.New("JSON 对象含有重复键")
+			}
+			keys[key] = struct{}{}
+		}
+		token, _ := decoder.Token()
+		if token == json.Delim('{') || token == json.Delim('[') {
+			if err := rejectDuplicateJSONKeys(decoder, token.(json.Delim)); err != nil {
+				return err
+			}
+		}
+	}
+	_, _ = decoder.Token()
+	return nil
 }
 
 func inspectEntry(client MCPClient, raw []byte) (entry mcpEntry, configured bool, err error) {
 	switch client {
-	case Antigravity:
-		_, servers, err := parseAntigravity(raw)
+	case Antigravity, ClaudeCode, GeminiCLI, Cursor:
+		label := jsonMCPLabel(client)
+		_, servers, err := parseJSONMCPServers(label, raw)
 		if err != nil {
 			return entry, false, err
 		}
 		if value, ok := servers["banyan"]; ok {
-			err := json.Unmarshal(value, &entry)
-			if err != nil {
-				err = errors.New("Antigravity 的 Banyan 条目格式有误")
+			var decoded *mcpEntry
+			if err := json.Unmarshal(value, &decoded); err != nil || decoded == nil {
+				return entry, true, fmt.Errorf("%s 的 Banyan 条目格式有误", label)
 			}
-			return entry, true, err
+			return *decoded, true, nil
 		}
 		return entry, false, nil
 	case Codex:
@@ -188,7 +233,7 @@ func inspectEntry(client MCPClient, raw []byte) (entry mcpEntry, configured bool
 func MCPConfigSnippet(client MCPClient, core, exe string) (string, error) {
 	entry := entryFor(core, exe)
 	switch client {
-	case Antigravity:
+	case Antigravity, ClaudeCode, GeminiCLI, Cursor:
 		raw, err := json.MarshalIndent(map[string]any{"mcpServers": map[string]mcpEntry{"banyan": entry}}, "", "  ")
 		return string(raw) + "\n", err
 	case Codex:
@@ -212,7 +257,8 @@ func InstallMCP(client MCPClient, targetPath, coreConfigPath, exePath string) (M
 
 func installMCP(client MCPClient, target, core, exe string) (MCPInstallResult, error) {
 	var result MCPInstallResult
-	if client != Antigravity && client != Codex {
+	label := jsonMCPLabel(client)
+	if label == "" && client != Codex {
 		return result, errors.New("无法识别接入工具")
 	}
 	if target == "" {
@@ -253,14 +299,14 @@ func installMCP(client MCPClient, target, core, exe string) (MCPInstallResult, e
 		return result, err
 	}
 	input := old
-	if !exists && client == Antigravity {
+	if !exists && label != "" {
 		input = []byte("{}")
 	}
 	entry := entryFor(core, exe)
 	var updated []byte
 	switch client {
-	case Antigravity:
-		root, servers, err := parseAntigravity(input)
+	case Antigravity, ClaudeCode, GeminiCLI, Cursor:
+		root, servers, err := parseJSONMCPServers(label, input)
 		if err != nil {
 			return result, err
 		}

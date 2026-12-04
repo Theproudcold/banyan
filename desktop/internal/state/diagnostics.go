@@ -15,6 +15,7 @@ import (
 	"banyan/desktop/internal/host"
 	"banyan/internal/config"
 	"banyan/internal/logclean"
+	"banyan/internal/protocol"
 	"banyan/internal/version"
 )
 
@@ -172,9 +173,18 @@ func (s *AppStore) ExportDiagnostics() ([]byte, error) {
 		tools = append(tools, map[string]any{"工具": s.logs.redact(tool.Name), "状态": status,
 			"已授权设备": tool.Authorized, "未授权设备": tool.Unauthorized})
 	}
+	agents := make([]map[string]any, 0, len(doctor.Agents))
+	for _, agent := range doctor.Agents {
+		status := map[string]string{protocol.AgentReady: "可用", protocol.AgentDegraded: "运行异常",
+			protocol.AgentUnavailable: "不可用"}[agent.Status]
+		auth := map[string]string{protocol.AuthAuthenticated: "检测到凭据", protocol.AuthUnauthenticated: "尚未认证",
+			protocol.AuthUnknown: "未能确认"}[agent.AuthStatus]
+		agents = append(agents, map[string]any{"工具": s.logs.redact(agent.Name), "状态": status, "认证": auth})
+	}
 	exe, _ := os.Executable()
-	mcp := make([]diagnosticMCP, 0, 2)
-	for _, name := range []host.MCPClient{host.Antigravity, host.Codex} {
+	clients := host.AllMCPClients()
+	mcp := make([]diagnosticMCP, 0, len(clients))
+	for _, name := range clients {
 		cached := snap.MCP[name]
 		status := host.InspectMCP(name, cached.Path, s.paths.Core, exe)
 		test := cached.Test.Stage
@@ -194,7 +204,7 @@ func (s *AppStore) ExportDiagnostics() ([]byte, error) {
 		"节点摘要": map[string]any{"总数": len(snap.Nodes), "在线": online, "运行中任务": running, "全部暂停": snap.Paused},
 		"本机健康": map[string]any{"主机运行": snap.Runtime.HubRunning, "本机执行运行": snap.Runtime.WorkerRunning,
 			"图形桌面可用": snap.Runtime.DesktopOK, "图形桌面提示": s.logs.redact(snap.Runtime.DesktopWarning)},
-		"环境体检": tools, "MCP 检测": mcp, "运行日志": s.logs.recent(),
+		"环境体检": tools, "Agent 检测": agents, "MCP 检测": mcp, "运行日志": s.logs.recent(),
 	}
 	raw, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {

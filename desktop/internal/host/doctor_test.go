@@ -12,9 +12,29 @@ import (
 	"time"
 
 	"banyan/internal/config"
+	"banyan/internal/protocol"
 )
 
 func TestDoctorHealthAndCancellation(t *testing.T) {
+	probes := agentProbes{
+		resolve: func(name string) (string, bool) { return name, name != "kimi" },
+		auth: func(name string, _ map[string]string) (string, string) {
+			if name == "claude" {
+				return protocol.AuthAuthenticated, "credential details"
+			}
+			return protocol.AuthUnknown, ""
+		},
+		version: func(_ context.Context, path string, _ []string) (string, error) {
+			switch path {
+			case "aider":
+				return "", context.DeadlineExceeded
+			case "qwen":
+				return "", exec.ErrNotFound
+			default:
+				return "1.2.3", nil
+			}
+		},
+	}
 	run := func(ctx context.Context, name string, args ...string) (string, error) {
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > 5*time.Second {
@@ -33,13 +53,30 @@ func TestDoctorHealthAndCancellation(t *testing.T) {
 			return "ok", nil
 		}
 	}
-	report := checkEnvironment(t.Context(), run)
+	report := checkEnvironment(t.Context(), run, probes)
 	if got := report.Tools; len(got) != 5 ||
 		got[0].Status != ToolReady || got[1].Status != ToolMissing ||
 		got[2].Status != ToolReady || got[2].Authorized != 1 || got[2].Unauthorized != 1 ||
 		got[3].Status != ToolError || !strings.Contains(got[3].Detail, "守护进程") ||
 		got[4].Status != ToolError {
 		t.Fatalf("unexpected health: %+v", got)
+	}
+	var names []string
+	for _, status := range report.Agents {
+		names = append(names, status.Name)
+		if status.Adapter != status.Name || status.CheckedAt.IsZero() {
+			t.Errorf("agent metadata missing: %+v", status)
+		}
+	}
+	if !slices.Equal(names, []string{"codex", "claude", "gemini", "opencode", "aider", "qwen", "kimi"}) {
+		t.Fatalf("unexpected agents: %v", names)
+	}
+	claude, aider, qwen, kimi := report.Agents[1], report.Agents[4], report.Agents[5], report.Agents[6]
+	if !claude.Enabled || claude.Status != protocol.AgentReady || claude.AuthStatus != protocol.AuthAuthenticated ||
+		claude.Version != "1.2.3" || claude.BinPath != "claude" || claude.Detail != "已检测到凭据" ||
+		aider.Status != protocol.AgentDegraded || qwen.Status != protocol.AgentUnavailable ||
+		kimi.Status != protocol.AgentUnavailable || kimi.BinPath != "" {
+		t.Fatalf("unexpected agent health: %+v", report.Agents)
 	}
 	ready := func(_ context.Context, name string, args ...string) (string, error) {
 		if name == "adb" && args[0] == "devices" {
@@ -59,10 +96,15 @@ func TestDoctorHealthAndCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	report = checkEnvironment(ctx, func(ctx context.Context, _ string, _ ...string) (string, error) { return "", ctx.Err() })
+	report = checkEnvironment(ctx, func(ctx context.Context, _ string, _ ...string) (string, error) { return "", ctx.Err() }, probes)
 	for _, tool := range report.Tools {
 		if tool.Status != ToolError || !strings.Contains(tool.Detail, "取消") {
 			t.Errorf("cancelled probe: %+v", tool)
+		}
+	}
+	for _, status := range report.Agents {
+		if status.Status != protocol.AgentUnavailable || !strings.Contains(status.Detail, "取消") {
+			t.Errorf("cancelled agent probe: %+v", status)
 		}
 	}
 }
