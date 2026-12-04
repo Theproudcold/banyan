@@ -100,7 +100,7 @@ func taskAgentChoices(nodes []state.Node, target string) (options []choice, defa
 func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 	form := &a.tasks.form
 	width, height := c.Size()
-	native.Modal(c.Key("new-task"), &form.open, func() {
+	modalDialog(c, "new-task", &form.open, func() {
 		native.Column(c).Width(min(640, width-64)).Gap(theme.Space3).Children(func() {
 			subheading(c, "新建任务")
 			kind := max(0, slices.Index(taskKinds, form.kind))

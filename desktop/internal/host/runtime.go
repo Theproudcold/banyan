@@ -39,6 +39,7 @@ type LocalRuntimeStatus struct {
 	Mode                      Mode
 	NodeID, NodeName          string
 	HubRunning, WorkerRunning bool
+	ExternalHub               bool
 	ListenAddr, HubURL        string
 	DesktopOK                 bool
 	DesktopWarning            string
@@ -143,6 +144,73 @@ func (r *Runtime) StartAsHub(ctx context.Context, nodeName, listenAddr string, e
 		}
 	}
 	return nil
+}
+
+// AttachExternalHub uses an existing Hub without taking ownership of its lifecycle.
+func (r *Runtime) AttachExternalHub(ctx context.Context, hubURL, token, nodeName, listenAddr string, enableLocalWorker bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopLocked()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.cfg.HubURL, r.cfg.Token, r.cfg.NodeName = hubURL, token, nodeName
+	r.cfg.ListenAddr = cmp.Or(strings.TrimSpace(listenAddr), r.cfg.ListenAddr)
+	r.status = LocalRuntimeStatus{Mode: Host, NodeID: r.cfg.NodeID, NodeName: nodeName,
+		HubRunning: true, ExternalHub: true, ListenAddr: r.cfg.ListenAddr, HubURL: hubURL}
+	if u, err := url.Parse(hubURL); err == nil && u.Hostname() != "" {
+		port := u.Port()
+		if port == "" {
+			switch u.Scheme {
+			case "http":
+				port = "80"
+			case "https":
+				port = "443"
+			default:
+				port = "7788"
+			}
+		}
+		scheme := cmp.Or(u.Scheme, "http")
+		for _, address := range ListLocalAddresses() {
+			r.status.Addresses = append(r.status.Addresses, scheme+"://"+net.JoinHostPort(address, port))
+		}
+	}
+	if len(r.status.Addresses) == 0 {
+		r.status.Addresses = []string{hubURL}
+	}
+	if enableLocalWorker {
+		if err := r.startWorkerLocked(ctx); err != nil {
+			r.stopLocked()
+			return err
+		}
+	}
+	return nil
+}
+
+// IsLocalHubURL reports whether the URL addresses loopback or a local interface.
+func IsLocalHubURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(u.Hostname(), "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil {
+		return false
+	}
+	ip = ip.WithZone("").Unmap()
+	if ip.IsLoopback() {
+		return true
+	}
+	addresses, _ := net.InterfaceAddrs()
+	for _, address := range addresses {
+		if prefix, err := netip.ParsePrefix(address.String()); err == nil && prefix.Addr().Unmap() == ip {
+			return true
+		}
+	}
+	return false
 }
 
 // LoopbackHubURL turns a listen address into a URL usable by a local client.

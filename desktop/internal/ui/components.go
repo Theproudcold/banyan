@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"banyan/desktop/internal/host"
+	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
 	"banyan/internal/protocol"
 	native "github.com/egoist/mygo/ui"
@@ -17,7 +18,7 @@ func text(c *native.Context, label string) native.Element {
 }
 
 func muted(c *native.Context, label string) native.Element {
-	return text(c, label).FontSize(theme.Small).TextColor(theme.Muted)
+	return text(c, label).FontSize(theme.Small).TextColor(paletteOf(c).Muted)
 }
 
 func heading(c *native.Context, label string) native.Element {
@@ -30,8 +31,16 @@ func subheading(c *native.Context, label string) native.Element {
 
 func card(c *native.Context) native.Element {
 	return native.Column(c).Gap(theme.Space3).Padding(theme.Space4).
-		Background(theme.Surface).Border(1, theme.Line).Radius(theme.Card).
-		Shadow(0, 1, 2, 0, theme.Shadow)
+		Background(paletteOf(c).Surface).Border(1, paletteOf(c).Line).Radius(theme.Card).
+		Shadow(0, 1, 2, 0, paletteOf(c).Shadow)
+}
+
+func modalDialog(c *native.Context, key string, open *bool, content func()) {
+	panel := native.Modal(c.Key(key), open, content)
+	if c.Theme().Dark {
+		p := paletteOf(c)
+		panel.Background(p.ModalBg).Border(1, p.Line)
+	}
 }
 
 func primary(c *native.Context, label string, disabled bool) bool {
@@ -41,7 +50,7 @@ func primary(c *native.Context, label string, disabled bool) bool {
 func secondary(c *native.Context, label string, disabled bool) bool {
 	button := native.Button(c, label).MinHeight(34).PaddingX(theme.Space3).Disabled(disabled)
 	if button.Hovered() && !disabled {
-		button.Border(1, theme.BorderHover).Cursor(native.CursorPointer)
+		button.Border(1, paletteOf(c).BorderHover).Cursor(native.CursorPointer)
 	}
 	return button.Clicked()
 }
@@ -59,12 +68,12 @@ var tabContentTransition = native.ElementTransition{
 
 func smoothSegmented(c *native.Context, key string, selected *int, label string, disabled bool, labels ...string) native.Element {
 	parts := native.SegmentedBase(c.Key(key), selected, len(labels))
-	return parts.Track.Background(theme.Inset).Radius(theme.Control).Padding(3).
+	return parts.Track.Background(paletteOf(c).Inset).Radius(theme.Control).Padding(3).
 		Gap(2).AlignItems(native.Stretch).Label(label).Disabled(disabled).Children(func() {
 		for i, label := range labels {
 			on := i == *selected
 			segment := parts.Segment(i).Label(label).Padding(5, 11).MinHeight(28).Radius(theme.Control - 2)
-			styleTabLabel(segment, on)
+			styleTabLabel(c, segment, on)
 			if on {
 				// Keep the moving slider behind the other segments' labels too.
 				segment.ZIndex(-1)
@@ -72,7 +81,7 @@ func smoothSegmented(c *native.Context, key string, selected *int, label string,
 			segment.Children(func() {
 				if on {
 					native.Box(c).Absolute().Left(0).Right(0).Top(0).Bottom(0).ZIndex(-1).
-						Background(theme.Surface).Radius(theme.Control-2).Shadow(0, 1, 2, 0, theme.Shadow).
+						Background(paletteOf(c).Surface).Radius(theme.Control-2).Shadow(0, 1, 2, 0, paletteOf(c).Shadow).
 						Transition(native.ElementTransition{Match: segmentIndicatorMatch{key}, Animation: &native.Snappy})
 				}
 				native.Text(c, label).FontSize(theme.Small).SingleLine()
@@ -84,16 +93,16 @@ func smoothSegmented(c *native.Context, key string, selected *int, label string,
 func smoothTabs(c *native.Context, key string, selected *int, labels ...string) native.Element {
 	parts := native.TabsBase(c.Key(key), selected, len(labels))
 	return parts.List.Gap(theme.Space1).Draw(func(p *native.Painter, r native.Rect) {
-		p.Fill(native.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, theme.Line, 0)
+		p.Fill(native.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, paletteOf(c).Line, 0)
 	}).Children(func() {
 		for i, label := range labels {
 			on := i == *selected
 			tab := parts.Tab(i).Label(label).Padding(6, theme.Space3).Radius(theme.Control).FocusRingOffset(-2)
-			styleTabLabel(tab, on)
+			styleTabLabel(c, tab, on)
 			tab.Children(func() {
 				if on {
 					native.Box(c).Absolute().Left(6).Right(6).Bottom(0).Height(2).
-						Radius(1).Background(theme.Forest).
+						Radius(1).Background(paletteOf(c).Forest).
 						Transition(native.ElementTransition{Match: tabIndicatorMatch{key}, Animation: &native.Snappy})
 				}
 				native.Text(c, label).FontSize(theme.Small).SingleLine()
@@ -102,27 +111,27 @@ func smoothTabs(c *native.Context, key string, selected *int, labels ...string) 
 	})
 }
 
-func styleTabLabel(el native.Element, selected bool) {
-	color := theme.Muted
+func styleTabLabel(c *native.Context, el native.Element, selected bool) {
+	color := paletteOf(c).Muted
 	if !el.IsDisabled() {
 		el.Cursor(native.CursorPointer)
 		if el.Hovered() {
-			color = theme.Ink
+			color = paletteOf(c).Ink
 		}
 	}
 	if selected {
 		el.FontWeight(600)
-		color = theme.Trunk
+		color = paletteOf(c).Trunk
 	}
 	el.TextColor(el.AnimateColor("text", color, interaction))
 }
 
-func ghostHover(button native.Element) {
+func ghostHover(c *native.Context, button native.Element) {
 	background := native.Color{}
 	if !button.IsDisabled() {
 		button.Cursor(native.CursorPointer)
 		if button.Hovered() || button.Pressed() {
-			background = theme.Inset
+			background = paletteOf(c).Inset
 		}
 	}
 	button.Background(button.AnimateColor("background", background, interaction))
@@ -130,9 +139,9 @@ func ghostHover(button native.Element) {
 
 func ghostAction(c *native.Context, label string) bool {
 	button := native.ButtonBase(c).Label(label).MinHeight(32).Padding(5, theme.Space2).Radius(theme.Control)
-	ghostHover(button)
+	ghostHover(c, button)
 	button.Children(func() {
-		native.Text(c, label).SingleLine().FontSize(theme.Small).FontWeight(550).TextColor(theme.Trunk)
+		native.Text(c, label).SingleLine().FontSize(theme.Small).FontWeight(550).TextColor(paletteOf(c).Trunk)
 	})
 	return button.Clicked()
 }
@@ -144,29 +153,29 @@ func metaStrip(c *native.Context, fields ...metaField) {
 		for _, field := range fields {
 			native.Column(c.Key(field.label)).MinWidth(0).Gap(2).Children(func() {
 				muted(c, field.label).FontSize(13)
-				text(c, field.value).FontSize(theme.Small).TextColor(theme.Ink).FontWeight(600).Selectable()
+				text(c, field.value).FontSize(theme.Small).TextColor(paletteOf(c).Ink).FontWeight(600).Selectable()
 			})
 		}
 	})
-	native.Divider(c).Background(theme.Line)
+	native.Divider(c).Background(paletteOf(c).Line)
 }
 
-func rowTitleColor(selected bool) native.Color {
+func rowTitleColor(c *native.Context, selected bool) native.Color {
 	if selected {
-		return theme.Trunk
+		return paletteOf(c).Trunk
 	}
-	return theme.Ink
+	return paletteOf(c).Ink
 }
 
-func hoverSurface(el native.Element, background, border native.Color, selected, disabled bool) {
+func hoverSurface(c *native.Context, el native.Element, background, border native.Color, selected, disabled bool) {
 	switch {
 	case selected:
-		background, border = theme.SageTint, theme.Forest
+		background, border = paletteOf(c).SageTint, paletteOf(c).Forest
 	case el.Hovered() && !disabled:
-		background, border = theme.SurfaceHover, theme.BorderHover
+		background, border = paletteOf(c).SurfaceHover, paletteOf(c).BorderHover
 	}
 	el.Background(el.AnimateColor("background", background, interaction)).
-		Border(1, el.AnimateColor("border", border, interaction)).TextColor(rowTitleColor(selected))
+		Border(1, el.AnimateColor("border", border, interaction)).TextColor(rowTitleColor(c, selected))
 }
 
 func rowButton(c *native.Context, label string, disabled bool) native.Element {
@@ -184,14 +193,14 @@ func taskListEntry(c *native.Context, label string, selected bool) native.Elemen
 	background := native.Color{}
 	switch {
 	case selected:
-		background = theme.SageTint
+		background = paletteOf(c).SageTint
 		entry.DrawOver(func(p *native.Painter, r native.Rect) {
-			p.Fill(native.Rect{X: r.X + 2, Y: r.Y + 12, W: 3, H: r.H - 24}, theme.Forest, 1.5)
+			p.Fill(native.Rect{X: r.X + 2, Y: r.Y + 12, W: 3, H: r.H - 24}, paletteOf(c).Forest, 1.5)
 		})
 	case entry.Hovered():
-		background = theme.Inset
+		background = paletteOf(c).Inset
 	}
-	return entry.Background(entry.AnimateColor("background", background, interaction)).TextColor(rowTitleColor(selected))
+	return entry.Background(entry.AnimateColor("background", background, interaction)).TextColor(rowTitleColor(c, selected))
 }
 
 func taskListRows(c *native.Context, key any, scroll bool, build func()) {
@@ -205,21 +214,22 @@ func taskListRows(c *native.Context, key any, scroll bool, build func()) {
 }
 
 func action(c *native.Context, label string, icon *native.SVG, prominent, disabled bool) bool {
+	p := paletteOf(c)
 	button := native.ButtonBase(c).Role(native.RoleButton).Label(label).Disabled(disabled).
 		Shrink(0).MinHeight(34).Padding(5, theme.Space3).Gap(6).Radius(theme.Control)
-	bg, fg, border := theme.Inset, theme.Ink, theme.Line
+	bg, fg, border := p.Inset, p.Ink, p.Line
 	if prominent {
-		bg, fg, border = theme.Forest, theme.Surface, theme.Forest
+		bg, fg, border = p.Forest, p.ActionInk, p.Forest
 		if button.Hovered() {
-			bg, border = theme.ForestHover, theme.ForestHover
+			bg, border = p.ForestHover, p.ForestHover
 		}
 	} else if button.Hovered() {
-		bg, border = theme.SurfaceHover, theme.BorderHover
+		bg, border = p.SurfaceHover, p.BorderHover
 	}
 	if !disabled {
 		button.Cursor(native.CursorPointer)
 	} else {
-		bg, fg, border = theme.Inset, theme.Muted, theme.Line
+		bg, fg, border = p.Inset, p.Muted, p.Line
 	}
 	button.Background(button.AnimateColor("background", bg, interaction)).Border(1, border).
 		TextColor(fg).Children(func() {
@@ -231,14 +241,14 @@ func action(c *native.Context, label string, icon *native.SVG, prominent, disabl
 
 func busyLine(c *native.Context, label string) {
 	native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Children(func() {
-		native.Spinner(c).Size(16, 16).TextColor(theme.Forest).Label(label)
+		native.Spinner(c).Size(16, 16).TextColor(paletteOf(c).Forest).Label(label)
 		muted(c, label)
 	})
 }
 
 func danger(c *native.Context, label string, disabled bool) bool {
-	return native.Button(c, label).MinHeight(34).PaddingX(theme.Space3).TextColor(theme.Red).
-		Background(theme.RedSurface).Border(1, theme.RedLine).Disabled(disabled).Clicked()
+	return native.Button(c, label).MinHeight(34).PaddingX(theme.Space3).TextColor(paletteOf(c).Red).
+		Background(paletteOf(c).RedSurface).Border(1, paletteOf(c).RedLine).Disabled(disabled).Clicked()
 }
 
 func field(c *native.Context, label, placeholder string, value *string, password bool) {
@@ -251,29 +261,46 @@ func field(c *native.Context, label, placeholder string, value *string, password
 	})
 }
 
-type tone struct{ foreground, background native.Color }
+type tone uint8
 
-var (
-	good    = tone{theme.Forest, theme.SageTint}
-	caution = tone{theme.Amber, theme.AmberSurface}
-	bad     = tone{theme.Red, theme.RedSurface}
-	neutral = tone{theme.Muted, theme.Inset}
+const (
+	neutral tone = iota
+	good
+	caution
+	bad
 )
 
+func (t tone) colors(c *native.Context) (foreground, background native.Color) {
+	p := paletteOf(c)
+	switch t {
+	case good:
+		return p.GoodInk, p.SageTint
+	case caution:
+		return p.Amber, p.AmberSurface
+	case bad:
+		return p.Red, p.RedSurface
+	default:
+		return p.Muted, p.Inset
+	}
+}
+
 func badge(c *native.Context, label string, colors tone) {
-	native.Text(c, label).FontSize(13).FontWeight(550).TextColor(colors.foreground).
-		Background(colors.background).Padding(3, 8).Radius(theme.Badge)
+	ink, background := colors.colors(c)
+	native.Text(c, label).FontSize(13).FontWeight(550).TextColor(ink).
+		Background(background).Padding(3, 8).Radius(theme.Badge)
 }
 
 func statusDot(c *native.Context, label string, colors tone) native.Element {
+	ink, _ := colors.colors(c)
 	return native.Row(c).Gap(6).AlignItems(native.Center).Shrink(0).Children(func() {
-		native.Box(c).Size(6, 6).Shrink(0).Radius(3).Background(colors.foreground)
-		native.Text(c, label).FontSize(13).FontWeight(550).TextColor(colors.foreground)
+		native.Box(c).Size(6, 6).Shrink(0).Radius(3).Background(ink)
+		native.Text(c, label).FontSize(13).FontWeight(550).TextColor(ink)
 	})
 }
 
 func statusPill(c *native.Context, label string, colors tone) {
-	statusDot(c, label, colors).Padding(3, 8).Background(colors.background).Radius(theme.Badge)
+	_, background := colors.colors(c)
+	statusDot(c, label, colors).Padding(3, 8).Background(background).Radius(theme.Badge)
 }
 
 func taskPager(c *native.Context, offset, total, size int, connected bool, page func(int)) {
@@ -297,12 +324,13 @@ func banner(c *native.Context, message string, colors tone) {
 	if message == "" {
 		return
 	}
+	ink, background := colors.colors(c)
 	native.Row(c).Gap(theme.Space2).AlignItems(native.Center).FillWidth().Padding(theme.Space2, theme.Space3).
-		Background(colors.background).Radius(theme.Control).Children(func() {
+		Background(background).Radius(theme.Control).Children(func() {
 		if colors == bad || colors == caution {
-			native.Icon(c, iconWarning).Size(16, 16).Shrink(0).TextColor(colors.foreground)
+			native.Icon(c, iconWarning).Size(16, 16).Shrink(0).TextColor(ink)
 		}
-		text(c, message).Grow(1).MinWidth(0).TextColor(colors.foreground)
+		text(c, message).Grow(1).MinWidth(0).TextColor(ink)
 	})
 }
 
@@ -314,31 +342,35 @@ func progress(c *native.Context, label, value string, percent float64, available
 	if !available {
 		percent, value = 0, "—"
 	}
-	color := theme.Leaf
+	color := paletteOf(c).Leaf
 	if percent > 85 {
-		color = theme.Red
+		color = paletteOf(c).Red
 	} else if percent >= 65 {
-		color = theme.Amber
+		color = paletteOf(c).Amber
 	}
 	native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Children(func() {
 		muted(c, label).Width(34).Shrink(0)
 		native.Progress(c, percent/100).Grow(1).MinWidth(20).Height(6).TextColor(color).
-			Background(theme.Raised).Radius(theme.Meter).Label(label + " " + value)
-		native.Text(c, value).Font(theme.Mono).FontSize(12).TextColor(theme.Muted).Shrink(0)
+			Background(paletteOf(c).Raised).Radius(theme.Meter).Label(label + " " + value)
+		native.Text(c, value).Font(theme.Mono).FontSize(12).TextColor(paletteOf(c).Muted).Shrink(0)
 	})
 }
 
 func modeLabel(mode host.Mode) string {
 	switch mode {
 	case host.Host:
-		return "作为主机"
+		return "主机模式"
 	case host.Worker:
-		return "作为副机"
+		return "副机模式"
 	case host.Control:
-		return "仅连接控制"
+		return "远程控制"
 	default:
 		return "尚未配置"
 	}
+}
+
+func activeModeLabel(snap state.AppSnapshot) string {
+	return modeLabel(snap.Prefs.Mode)
 }
 
 func desktopState(ok bool, warning string) (string, tone) {

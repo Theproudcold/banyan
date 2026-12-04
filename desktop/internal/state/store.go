@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -87,6 +88,7 @@ func JobCommandSummary(job protocol.JobRecord) string {
 
 type Node struct {
 	ID, Name, OS, Arch, Role string
+	RemoteAddr               string
 	Online, Paused           bool
 	Metrics                  protocol.NodeMetrics
 	Plugins                  []string
@@ -98,7 +100,7 @@ type Node struct {
 
 func nodeFromInfo(node protocol.NodeInfo) Node {
 	entry := Node{ID: node.NodeID, Name: node.Name, OS: node.OS, Arch: node.Arch, Role: node.Role,
-		Online: node.Online, Paused: node.Paused, Metrics: node.Metrics,
+		RemoteAddr: node.RemoteAddr, Online: node.Online, Paused: node.Paused, Metrics: node.Metrics,
 		Capabilities: node.Capabilities, Agents: node.Agents, CapabilityRev: node.CapabilityRev}
 	if node.Env != nil {
 		entry.Devices = node.Env.Devices
@@ -145,6 +147,7 @@ type AppSnapshot struct {
 	Doctor                           host.DoctorReport
 	DoctorBusy                       bool
 	MCP                              map[host.MCPClient]MCPState
+	MCPChannel                       MCPChannelState
 	Settings                         host.CoreSettings
 	HubTest                          Notice
 	Discovering                      bool
@@ -185,6 +188,7 @@ type AppStore struct {
 	visibilityChanged chan struct{}
 	windowVisible     bool
 	pendingWindow     *host.WindowBounds
+	pendingTheme      bool
 	api               *client.API
 	sessionRevision   uint64
 	selectionContext  context.Context
@@ -329,12 +333,59 @@ func (s *AppStore) saveWindowBounds() {
 	s.mu.Unlock()
 }
 
+// SetTheme publishes the appearance immediately, independently of Hub operations.
+func (s *AppStore) SetTheme(mode host.ThemeMode) {
+	mode = host.NormalizeTheme(mode)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.snap.Prefs.Theme == mode {
+		return
+	}
+	s.snap.Prefs.Theme = mode
+	s.pendingTheme = true
+	s.changedLocked()
+	if s.paths.Desktop != "" {
+		s.wg.Go(s.saveTheme)
+	}
+}
+
+func (s *AppStore) saveTheme() {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	s.mu.RLock()
+	prefs := s.snap.Prefs
+	canSave := s.pendingTheme && s.snap.Ready && !s.snap.LoadFailed
+	s.mu.RUnlock()
+	if !canSave {
+		return
+	}
+	if err := s.paths.SaveDesktop(prefs); err != nil {
+		s.logger.Printf("无法保存外观主题：%v", err)
+		return
+	}
+	s.mu.Lock()
+	if s.snap.Prefs.Theme == prefs.Theme {
+		s.pendingTheme = false
+	}
+	s.mu.Unlock()
+}
+
+// Config operations can publish preferences captured before an appearance change.
+// Call with mu held when replacing the preferences snapshot.
+func (s *AppStore) preservePendingTheme(prefs host.DesktopConfig) host.DesktopConfig {
+	if s.pendingTheme {
+		prefs.Theme = s.snap.Prefs.Theme
+	}
+	return prefs
+}
+
 func (s *AppStore) run(operation func() error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing || s.snap.Busy {
 		return
 	}
+	wasReady := s.snap.Ready
 	s.responseRevision++
 	if s.cancelPoll != nil {
 		s.cancelPoll()
@@ -352,6 +403,9 @@ func (s *AppStore) run(operation func() error) {
 		if err != nil && !s.closing {
 			s.snap.Notice = Notice{Message: err.Error(), Error: true}
 			s.logger.Print(err)
+		}
+		if !wasReady && s.snap.Ready && s.pendingTheme && !s.closing && s.paths.Desktop != "" {
+			s.wg.Go(s.saveTheme)
 		}
 		s.changedLocked()
 		s.mu.Unlock()
@@ -382,7 +436,7 @@ func (s *AppStore) load() error {
 	if err != nil {
 		if !firstLaunch {
 			s.mu.Lock()
-			s.snap.Ready, s.snap.LoadFailed, s.snap.Prefs = true, true, prefs
+			s.snap.Ready, s.snap.LoadFailed, s.snap.Prefs = true, true, s.preservePendingTheme(prefs)
 			s.mu.Unlock()
 			return err
 		}
@@ -400,19 +454,6 @@ func (s *AppStore) load() error {
 		return nil
 	}
 	runtime, api, err := s.start(core, prefs)
-	var portErr *host.PortInUseError
-	if prefs.Mode == host.Host && errors.As(err, &portErr) {
-		if attached, address, ok := s.findExistingHubOnAddr(core.ListenAddr, &core); ok {
-			attached.HubURL = address
-			attachedPrefs := attachedPreferences(prefs)
-			runtime, api, err = s.start(attached, attachedPrefs)
-			if err == nil {
-				s.core = runtime.Config()
-				s.publish(s.core, attachedPrefs, runtime, api, "")
-				return nil
-			}
-		}
-	}
 	if err == nil {
 		active := runtime.Config()
 		if prefs.Mode == host.Host && (active.HubURL != core.HubURL || active.Token != core.Token) {
@@ -438,19 +479,33 @@ func (s *AppStore) load() error {
 }
 
 func (s *AppStore) connectOnFirstLaunch(prefs host.DesktopConfig) bool {
-	prefs.Mode, prefs.Onboarded, prefs.LocalWorker = host.Control, true, false
+	prefs.Onboarded, prefs.LocalWorker = true, false
 	for cfg, sourcePath := range s.hubConfigs {
 		address := s.probeHub(cfg.Token, cfg.HubURL, host.LoopbackHubURL(cfg.ListenAddr))
 		if address == "" {
 			continue
 		}
 		cfg.HubURL = address
-		runtime, api, err := s.start(cfg, prefs)
+		var runtime *host.Runtime
+		var api *client.API
+		var err error
+		if host.IsLocalHubURL(address) {
+			prefs.Mode = host.Host
+			listenURL := host.LoopbackHubURL(cfg.ListenAddr)
+			if !host.IsLocalHubURL(listenURL) || hubURLPort(listenURL) != hubURLPort(address) {
+				base, _ := url.Parse(address)
+				cfg.ListenAddr = net.JoinHostPort(base.Hostname(), strconv.Itoa(hubURLPort(address)))
+			}
+			runtime, api, err = s.startExternalHub(cfg, prefs)
+		} else {
+			prefs.Mode = host.Control
+			runtime, api, err = s.start(cfg, prefs)
+		}
 		if err != nil {
 			s.logger.Printf("无法连接检测到的主机：%v", err)
 			continue
 		}
-		if sourcePath == s.paths.Core && cfg.HubURL == s.core.HubURL {
+		if sourcePath == s.paths.Core && cfg.HubURL == s.core.HubURL && cfg.ListenAddr == s.core.ListenAddr {
 			err = s.paths.SaveDesktop(prefs)
 		} else {
 			err = s.paths.Save(cfg, prefs)
@@ -517,21 +572,23 @@ func (s *AppStore) probeHub(token string, addresses ...string) string {
 	return ""
 }
 
-func (s *AppStore) findExistingHubOnAddr(listenAddr string, extraCore *config.Config) (config.Config, string, bool) {
+func (s *AppStore) findExistingHubOnAddr(listenAddr string, cores ...*config.Config) (config.Config, string, bool) {
 	loopback := host.LoopbackHubURL(listenAddr)
-	if loopback == "" {
+	if !host.IsLocalHubURL(loopback) {
 		return config.Config{}, "", false
 	}
 	port := hubURLPort(loopback)
 	probe := func(cfg config.Config) string {
-		if api, err := client.New(cfg.HubURL, ""); err == nil && hubURLPort(api.Address()) == port {
+		if api, err := client.New(cfg.HubURL, ""); err == nil && host.IsLocalHubURL(api.Address()) && hubURLPort(api.Address()) == port {
 			return s.probeHub(cfg.Token, api.Address(), loopback)
 		}
 		return s.probeHub(cfg.Token, loopback)
 	}
-	if extraCore != nil && strings.TrimSpace(extraCore.Token) != "" {
-		if address := probe(*extraCore); address != "" {
-			return *extraCore, address, true
+	for _, core := range cores {
+		if strings.TrimSpace(core.Token) != "" {
+			if address := probe(*core); address != "" {
+				return *core, address, true
+			}
 		}
 	}
 	for cfg := range s.hubConfigs {
@@ -557,14 +614,6 @@ func hubURLPort(address string) int {
 	return 80
 }
 
-func attachedPreferences(prefs host.DesktopConfig) host.DesktopConfig {
-	prefs.Mode = host.Control
-	if prefs.LocalWorker {
-		prefs.Mode = host.Worker
-	}
-	return prefs
-}
-
 func (s *AppStore) start(core config.Config, prefs host.DesktopConfig) (*host.Runtime, *client.API, error) {
 	if prefs.Mode == host.Host && core.Token == "" {
 		core.Token = config.GenerateToken()
@@ -583,6 +632,10 @@ func (s *AppStore) start(core config.Config, prefs host.DesktopConfig) (*host.Ru
 	switch prefs.Mode {
 	case host.Host:
 		err = runtime.StartAsHub(s.ctx, core.NodeName, core.ListenAddr, prefs.LocalWorker)
+		var portErr *host.PortInUseError
+		if errors.As(err, &portErr) {
+			return s.attachExistingHub(core, prefs, portErr)
+		}
 	case host.Worker:
 		err = runtime.ConfigureWorker(s.ctx, core.HubURL, core.Token, core.NodeName, "", prefs.LocalWorker)
 	case host.Control:
@@ -623,7 +676,7 @@ func (s *AppStore) publish(core config.Config, prefs host.DesktopConfig, runtime
 		s.cancelDoctor()
 	}
 	snap := AppSnapshot{
-		Revision: s.snap.Revision, Ready: true, Busy: s.snap.Busy, Prefs: prefs,
+		Revision: s.snap.Revision, Ready: true, Busy: s.snap.Busy, Prefs: s.preservePendingTheme(prefs),
 		NodeName: core.NodeName, ListenAddr: core.ListenAddr,
 		Connection: connection, HubURL: core.HubURL, HubName: hubName,
 		Runtime: health, Plugins: host.ListLocalPlugins(core), Settings: host.SettingsFrom(core),
@@ -655,12 +708,7 @@ func (s *AppStore) Connect(input ConnectionInput) {
 		if prefs.Mode == host.Worker {
 			prefs.LocalWorker = true
 		}
-		err := s.reconfigure(core, prefs, hubName, true)
-		var portErr *host.PortInUseError
-		if input.Mode == host.Host && errors.As(err, &portErr) {
-			err = s.attachExistingHub(core.ListenAddr, input.NodeName, prefs, portErr)
-		}
-		if err != nil {
+		if err := s.reconfigure(core, prefs, hubName, true); err != nil {
 			return err
 		}
 		s.claimed.address, s.claimed.code, s.claimed.token, s.claimed.name = "", "", "", ""
@@ -668,18 +716,30 @@ func (s *AppStore) Connect(input ConnectionInput) {
 	})
 }
 
-func (s *AppStore) attachExistingHub(listenAddr, nodeName string, prefs host.DesktopConfig, portErr *host.PortInUseError) error {
-	if core, address, ok := s.findExistingHubOnAddr(listenAddr, &s.core); ok {
-		core.HubURL = address
-		core.NodeName = cmp.Or(strings.TrimSpace(nodeName), core.NodeName)
-		return s.reconfigure(core, attachedPreferences(prefs), "", true)
+func (s *AppStore) startExternalHub(core config.Config, prefs host.DesktopConfig) (*host.Runtime, *client.API, error) {
+	s.logs.rememberConfig(core)
+	api, err := client.New(core.HubURL, core.Token)
+	if err != nil {
+		return nil, nil, err
+	}
+	runtime := host.NewRuntime(core, s.logger)
+	if err := runtime.AttachExternalHub(s.ctx, core.HubURL, core.Token, core.NodeName, core.ListenAddr, prefs.LocalWorker); err != nil {
+		return nil, nil, err
+	}
+	return runtime, api, nil
+}
+
+func (s *AppStore) attachExistingHub(core config.Config, prefs host.DesktopConfig, portErr *host.PortInUseError) (*host.Runtime, *client.API, error) {
+	if found, address, ok := s.findExistingHubOnAddr(core.ListenAddr, &core, &s.core); ok {
+		core.HubURL, core.Token = address, found.Token
+		return s.startExternalHub(core, prefs)
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, hubProbeTimeout)
 	defer cancel()
-	if client.IsBanyanHub(ctx, host.LoopbackHubURL(listenAddr)) {
-		return fmt.Errorf("端口 %d 上已有运行中的 Banyan 主机，请改选「仅连接控制」或「作为副机」连接该主机，或更换端口", portErr.Port)
+	if address := host.LoopbackHubURL(core.ListenAddr); host.IsLocalHubURL(address) && client.IsBanyanHub(ctx, address) {
+		return nil, nil, fmt.Errorf("端口 %d 上已有运行中的 Banyan 主机，但未找到有效凭据。请检查本机 Banyan 配置，或使用配对码连接", portErr.Port)
 	}
-	return portErr
+	return nil, nil, portErr
 }
 
 func (s *AppStore) verify(input ConnectionInput) (address, token, name string, err error) {
@@ -729,7 +789,7 @@ func (s *AppStore) reconfigure(core config.Config, prefs host.DesktopConfig, nam
 	old := s.Snapshot()
 	oldCore := s.core
 	if s.runtime != nil {
-		if old.Prefs.Mode == host.Host && old.Runtime.HubRunning && !old.LastSuccess.IsZero() {
+		if old.Prefs.Mode == host.Host && old.Runtime.HubRunning && !old.Runtime.ExternalHub && !old.LastSuccess.IsZero() {
 			oldCore.GlobalPaused = old.Paused
 			if prefs.Mode == host.Host {
 				core.GlobalPaused = old.Paused
@@ -813,6 +873,9 @@ func (s *AppStore) Reset() {
 func (s *AppStore) RestartLocal() {
 	s.run(func() error {
 		snap := s.Snapshot()
+		if snap.Runtime.ExternalHub && s.runtime != nil {
+			return s.runtime.AttachExternalHub(s.ctx, s.core.HubURL, s.core.Token, s.core.NodeName, s.core.ListenAddr, snap.Prefs.LocalWorker)
+		}
 		if snap.Prefs.Mode == host.Worker && snap.Prefs.LocalWorker && s.runtime != nil {
 			return s.runtime.RestartWorker(s.ctx)
 		}
@@ -836,7 +899,7 @@ func (s *AppStore) SetLocalWorkerEnabled(enabled bool) {
 		}
 		health := s.runtime.LocalHealth()
 		s.mu.Lock()
-		s.snap.Prefs, s.snap.Runtime = prefs, health
+		s.snap.Prefs, s.snap.Runtime = s.preservePendingTheme(prefs), health
 		s.mu.Unlock()
 		return nil
 	})
@@ -1103,6 +1166,9 @@ func (s *AppStore) applyStatusLocked(status hub.Status, err error, health host.L
 	s.snap.Connection, s.snap.ConnectionError = Connected, ""
 	s.snap.AuthFailed = false
 	s.snap.LastSuccess = time.Now()
+	if status.HubName != "" {
+		s.snap.HubName = status.HubName
+	}
 	s.snap.Paused, s.snap.SavedBytes = status.GlobalPaused, status.Stats.TotalSavedBytes
 	s.snap.ReturnedBytes = status.Stats.TotalReturnedBytes
 	s.snap.Nodes = make([]Node, 0, len(status.Nodes))

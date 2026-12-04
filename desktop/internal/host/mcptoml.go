@@ -21,14 +21,16 @@ type tomlDocument struct {
 
 type tomlStatement struct {
 	key                              []string
+	comments                         []int
 	start, valueStart, valueEnd, end int
 	header, array                    bool
 	value                            any
 }
 
 type tomlParser struct {
-	raw []byte
-	pos int
+	raw      []byte
+	pos      int
+	comments []int
 }
 
 func parseTOML(raw []byte) (tomlDocument, error) {
@@ -60,6 +62,7 @@ func parseTOML(raw []byte) (tomlDocument, error) {
 	var base []string
 	for p.pos < len(raw) {
 		start := p.pos
+		p.comments = nil
 		p.space(false)
 		if p.peek() == '#' || p.peek() == '\r' || p.peek() == '\n' || p.pos == len(raw) {
 			if !p.endLine() {
@@ -131,6 +134,7 @@ func parseTOML(raw []byte) (tomlDocument, error) {
 			return doc, p.invalid()
 		}
 		st.end = p.pos
+		st.comments = p.comments
 		doc.statements = append(doc.statements, st)
 	}
 	return doc, nil
@@ -165,6 +169,7 @@ func (p *tomlParser) take(ch byte) bool {
 }
 
 func (p *tomlParser) comment() {
+	p.comments = append(p.comments, p.pos)
 	for p.pos < len(p.raw) && p.peek() != '\n' && p.peek() != '\r' {
 		p.pos++
 	}
@@ -425,7 +430,7 @@ func tomlEntry(entry mcpEntry, newline string) string {
 
 func (doc tomlDocument) entry() (entry mcpEntry, present bool, err error) {
 	for _, st := range doc.statements {
-		if len(st.key) < 2 || st.key[0] != "mcp_servers" || st.key[1] != "banyan" {
+		if !isBanyanTOML(st.key) {
 			continue
 		}
 		present = true
@@ -434,9 +439,16 @@ func (doc tomlDocument) entry() (entry mcpEntry, present bool, err error) {
 		}
 		switch st.key[2] {
 		case "command":
-			entry.Command, _ = st.value.(string)
+			command, ok := st.value.(string)
+			if !ok {
+				return entry, present, errors.New("Codex 的 Banyan 命令必须为字符串")
+			}
+			entry.Command = command
 		case "args":
-			values, _ := st.value.([]any)
+			values, ok := st.value.([]any)
+			if !ok {
+				return entry, present, errors.New("Codex 的 Banyan 参数必须为字符串列表")
+			}
 			for _, value := range values {
 				if arg, ok := value.(string); ok {
 					entry.Args = append(entry.Args, arg)
@@ -449,6 +461,57 @@ func (doc tomlDocument) entry() (entry mcpEntry, present bool, err error) {
 	return
 }
 
+func isBanyanTOML(key []string) bool {
+	return len(key) >= 2 && key[0] == "mcp_servers" && key[1] == "banyan"
+}
+
+func (doc tomlDocument) remove() ([]byte, error) {
+	var out bytes.Buffer
+	cursor := 0
+	for _, st := range doc.statements {
+		key := st.key
+		if len(key) == 1 && key[0] == "mcp_servers" && st.array {
+			return nil, errors.New("Codex 的接入表使用了不兼容的写法")
+		}
+		if len(key) == 1 && key[0] == "mcp_servers" && !st.header {
+			if fields, ok := st.value.(map[string]any); ok {
+				banyan := tomlKey([]string{"banyan"})
+				for field := range fields {
+					if field == banyan || strings.HasPrefix(field, banyan+"/") {
+						return nil, errors.New("请先将 Codex 的内联 Banyan 接入条目移到独立表")
+					}
+				}
+			} else {
+				return nil, errors.New("Codex 的接入表使用了不兼容的写法")
+			}
+		}
+		if !isBanyanTOML(key) {
+			continue
+		}
+		if len(key) == 2 && (st.array || !st.header) {
+			return nil, errors.New("Codex 的 Banyan 接入条目必须使用独立表")
+		}
+		out.Write(doc.raw[cursor:st.start])
+		for _, start := range st.comments {
+			lineStart := st.start + bytes.LastIndexByte(doc.raw[st.start:start], '\n') + 1
+			if prefix := doc.raw[lineStart:start]; len(bytes.Trim(prefix, " \t")) == 0 {
+				out.Write(prefix)
+			}
+			end := st.end
+			if newline := bytes.IndexByte(doc.raw[start:end], '\n'); newline != -1 {
+				end = start + newline + 1
+			}
+			out.Write(doc.raw[start:end])
+		}
+		cursor = st.end
+	}
+	if cursor == 0 {
+		return doc.raw, nil
+	}
+	out.Write(doc.raw[cursor:])
+	return out.Bytes(), nil
+}
+
 func (doc tomlDocument) merge(entry mcpEntry) ([]byte, error) {
 	newline := "\n"
 	if bytes.Contains(doc.raw, []byte("\r\n")) {
@@ -459,11 +522,8 @@ func (doc tomlDocument) merge(entry mcpEntry) ([]byte, error) {
 	managedEnv := func(key []string) bool {
 		return len(key) == 4 && key[2] == "env" && (key[3] == "BANYAN_TOKEN" || key[3] == "BANYAN_HUB_URL")
 	}
-	isBanyan := func(key []string) bool {
-		return len(key) >= 2 && key[0] == "mcp_servers" && key[1] == "banyan"
-	}
 	for _, st := range doc.statements {
-		if isBanyan(st.key) && len(st.key) > 3 && st.key[2] == "env" && !managedEnv(st.key) {
+		if isBanyanTOML(st.key) && len(st.key) > 3 && st.key[2] == "env" && !managedEnv(st.key) {
 			envRequired = true
 		}
 	}
@@ -472,10 +532,10 @@ func (doc tomlDocument) merge(entry mcpEntry) ([]byte, error) {
 	for _, st := range doc.statements {
 		key := st.key
 		if key[0] == "mcp_servers" && (len(key) == 1 && (!st.header || st.array) ||
-			isBanyan(key) && len(key) == 2 && (st.array || !st.header)) {
+			isBanyanTOML(key) && len(key) == 2 && (st.array || !st.header)) {
 			return nil, errors.New("Codex 的接入表使用了不兼容的写法")
 		}
-		if !isBanyan(key) {
+		if !isBanyanTOML(key) {
 			continue
 		}
 		switch {
@@ -533,7 +593,7 @@ func (doc tomlDocument) merge(entry mcpEntry) ([]byte, error) {
 		return nil, err
 	}
 	for _, st := range parsed.statements {
-		if st.header && len(st.key) == 2 && isBanyan(st.key) {
+		if st.header && len(st.key) == 2 && isBanyanTOML(st.key) {
 			insert = st.end
 			break
 		}

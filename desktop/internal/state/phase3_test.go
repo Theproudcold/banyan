@@ -8,10 +8,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -20,6 +23,7 @@ import (
 	"banyan/desktop/internal/host"
 	"banyan/internal/config"
 	"banyan/internal/hub"
+	"banyan/internal/mcp"
 	"banyan/internal/protocol"
 )
 
@@ -127,6 +131,57 @@ func TestWindowSaveAfterRunningConfigAction(t *testing.T) {
 	assertFileBytes(t, paths.Core, original)
 }
 
+func TestThemeSaveWhileDesktopPreferencesAreBusy(t *testing.T) {
+	paths := testConfigPaths(t)
+	original := writeCoreFixture(t, paths.Core, config.Defaults())
+	s := New(paths, nil)
+	t.Cleanup(s.Close)
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return s.Ready && !s.Busy })
+	started, release := make(chan struct{}), make(chan struct{})
+	s.SaveDesktopPrefs(true, true, false, func(bool) error {
+		close(started)
+		<-release
+		return nil
+	})
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+	<-started
+	s.mu.RLock()
+	response := s.responseRevision
+	s.mu.RUnlock()
+	s.SetTheme(host.ThemeLight)
+	s.SetTheme(host.ThemeDark)
+	s.mu.RLock()
+	unchangedResponse := s.responseRevision == response
+	s.mu.RUnlock()
+	if snap := s.Snapshot(); snap.Prefs.Theme != host.ThemeDark || !snap.Busy || !unchangedResponse {
+		t.Fatalf("theme should apply immediately without affecting the running operation: theme=%q, busy=%v, poll revision unchanged=%v",
+			snap.Prefs.Theme, snap.Busy, unchangedResponse)
+	}
+	revision := s.Snapshot().Revision
+	s.SetTheme(host.ThemeDark)
+	if s.Snapshot().Revision != revision {
+		t.Fatal("setting the current theme published a change")
+	}
+	bounds := host.WindowBounds{Width: 1160, Height: 820}
+	s.SetWindowBounds(bounds)
+	close(release)
+	released = true
+	s.Close()
+	if snap := s.Snapshot(); snap.Prefs.Theme != host.ThemeDark {
+		t.Fatalf("running operation replaced the chosen theme with %q", snap.Prefs.Theme)
+	}
+	if prefs, err := paths.LoadDesktop(); err != nil || prefs.Theme != host.ThemeDark || prefs.CloseToTray ||
+		!prefs.StartOnLogin || !prefs.StartMinimized || prefs.Window != bounds {
+		t.Fatalf("desktop settings did not survive shutdown: %+v, %v", prefs, err)
+	}
+	assertFileBytes(t, paths.Core, original)
+}
+
 func TestWindowSavePreservesBrokenPreferences(t *testing.T) {
 	paths := testConfigPaths(t)
 	raw := []byte(`{"window":{"width":1160}, invalid`)
@@ -170,6 +225,7 @@ func TestExportDiagnosticsRedactsLogsAndSnapshot(t *testing.T) {
 				Snippet: "third-party-output", TestError: "third-party-output"},
 			host.ClaudeCode: {MCPClientStatus: host.MCPClientStatus{Path: claudeConfig}},
 		},
+		MCPChannel: MCPChannelState{Test: host.MCPTestResult{Stage: host.MCPReady, OnlineNodes: 3}},
 	}
 	for i := range diagnosticLogLimit + 7 {
 		s.logger.Printf("记录 %03d 结束", i)
@@ -199,7 +255,8 @@ func TestExportDiagnosticsRedactsLogsAndSnapshot(t *testing.T) {
 	}
 	if len(report.Logs) != diagnosticLogLimit || report.Logs[0].Text != "记录 009 结束" ||
 		!strings.Contains(report.Logs[diagnosticLogLimit-1].Text, redacted) || report.Mode != "作为副机" ||
-		len(report.MCP) != 5 || report.MCP[1].Test != host.MCPReady {
+		len(report.MCP) != 5 || report.MCP[1].Test != host.MCPReady || report.MCP[1].Online != 1 ||
+		report.MCP[2].Test != host.MCPReady || report.MCP[2].Online != 3 {
 		t.Fatalf("diagnostic summary or log order is incorrect: %s", raw)
 	}
 	for i, client := range host.AllMCPClients() {
@@ -215,5 +272,133 @@ func TestExportDiagnosticsRedactsLogsAndSnapshot(t *testing.T) {
 		if !bytes.Contains(raw, []byte(field)) {
 			t.Fatalf("missing diagnostic field %s", field)
 		}
+	}
+}
+
+func TestMain(m *testing.M) {
+	if len(os.Args) == 4 && os.Args[1] == "--mcp" && os.Args[2] == "--config" {
+		cfg, err := config.Load(os.Args[3])
+		if err != nil {
+			os.Exit(1)
+		}
+		server, err := mcp.NewWithTLS(cfg.HubURL, cfg.Token, cfg.TLSCA, nil)
+		if err != nil || server.Serve(context.Background(), os.Stdin, os.Stdout) != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func TestMCPChannelAndLegacyClientTest(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/status" || r.Header.Get("Authorization") != "Bearer channel-test" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		requests.Add(1)
+		_, _ = io.WriteString(w, `{"nodes":[{"online":true},{"online":false},{"online":true}]}`)
+	}))
+	defer server.Close()
+	paths := testConfigPaths(t)
+	cfg := config.Defaults()
+	cfg.HubURL, cfg.Token = server.URL, "channel-test"
+	writeCoreFixture(t, paths.Core, cfg)
+	s := &AppStore{paths: paths, ctx: t.Context(), changes: make(chan struct{}, 1)}
+	defer s.wg.Wait()
+	s.TestMCPChannel()
+	snap := waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.MCPChannel.Busy && s.MCPChannel.Test.Stage != "" })
+	want := host.MCPTestResult{Stage: host.MCPReady, OnlineNodes: 2}
+	if snap.MCPChannel.Test != want || snap.MCPChannel.Error != "" || requests.Load() != 1 {
+		t.Fatalf("unexpected global test: %+v (%d requests)", snap.MCPChannel, requests.Load())
+	}
+	if snap.MCPChannel.Command == "" || snap.MCPChannel.Snippet == "" ||
+		!slices.Equal(snap.MCPChannel.Args, []string{"--mcp", "--config", paths.Core}) {
+		t.Fatalf("missing channel config: %+v", snap.MCPChannel)
+	}
+	snap.MCPChannel.Args[0] = "mutated"
+	if got := s.Snapshot().MCPChannel.Args[0]; got != "--mcp" {
+		t.Fatalf("channel args shared by snapshots: %q", got)
+	}
+	s.TestMCP(host.Codex, filepath.Join(filepath.Dir(paths.Core), "other.toml"))
+	snap = waitSnapshot(t, s, func(s AppSnapshot) bool { return s.MCP[host.Codex].Test.Stage != "" })
+	if client := snap.MCP[host.Codex]; client.Test != want || client.TestError != "" || client.CLI == "" ||
+		snap.MCPChannel.Test != client.Test || snap.MCPChannel.Error != client.TestError || requests.Load() != 2 {
+		t.Fatalf("client and channel test diverged: %+v / %+v", client, snap.MCPChannel)
+	}
+	cfg.Token = "wrong-token"
+	writeCoreFixture(t, paths.Core, cfg)
+	s.TestMCPChannel()
+	snap = waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.MCPChannel.Busy && s.MCPChannel.Error != "" })
+	if snap.MCPChannel.Test.Stage != host.MCPConnect || snap.MCPChannel.Test.OnlineNodes != 0 {
+		t.Fatalf("failed test retained stale result: %+v", snap.MCPChannel)
+	}
+}
+
+func TestMCPRefreshBatchUpdateAndUninstall(t *testing.T) {
+	paths := testConfigPaths(t)
+	s := &AppStore{paths: paths, ctx: t.Context(), changes: make(chan struct{}, 1)}
+	defer s.wg.Wait()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	custom := map[host.MCPClient]string{
+		host.Codex:      filepath.Join(filepath.Dir(paths.Core), "custom.toml"),
+		host.ClaudeCode: filepath.Join(filepath.Dir(paths.Core), "custom.json"),
+	}
+	for client, path := range custom {
+		if _, err := host.InstallMCP(client, path, paths.Core+"-old", exe); err != nil {
+			t.Fatal(err)
+		}
+		s.ChooseMCPPath(client, path)
+	}
+	waitSnapshot(t, s, func(s AppSnapshot) bool {
+		return len(s.MCP) == len(custom) && !s.MCP[host.Codex].Busy && !s.MCP[host.ClaudeCode].Busy
+	})
+	s.RefreshMCP()
+	snap := waitSnapshot(t, s, func(s AppSnapshot) bool {
+		for _, client := range host.AllMCPClients() {
+			if entry, ok := s.MCP[client]; !ok || entry.Busy {
+				return false
+			}
+		}
+		return true
+	})
+	for client, path := range custom {
+		if entry := snap.MCP[client]; entry.Path != path || !entry.Configured || entry.Matches || entry.CLI == "" {
+			t.Fatalf("refresh lost custom path or outdated status: %+v", entry)
+		}
+	}
+	if snap.MCPChannel.Command != exe || snap.MCPChannel.Snippet == "" {
+		t.Fatalf("refresh did not fill generic config: %+v", snap.MCPChannel)
+	}
+	s.InstallAllOutdatedMCP()
+	snap = waitSnapshot(t, s, func(s AppSnapshot) bool {
+		return s.MCP[host.Codex].Matches && s.MCP[host.ClaudeCode].Matches
+	})
+	for client, entry := range snap.MCP {
+		if _, ok := custom[client]; !ok && entry.Install.Path != "" {
+			t.Fatalf("batch updated unaffected client: %+v", entry)
+		}
+	}
+	path := custom[host.Codex]
+	installed, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.UninstallMCP(host.Codex, path)
+	snap = waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.MCP[host.Codex].Busy })
+	removed := snap.MCP[host.Codex]
+	if !removed.Removed || removed.InstallError != "" || removed.Configured || !removed.Exists ||
+		removed.Path != path || removed.Install.BackupPath != path+".banyan.bak" {
+		t.Fatalf("unexpected removal state: %+v", removed)
+	}
+	assertFileBytes(t, removed.Install.BackupPath, installed)
+	s.UninstallMCP(host.Codex, paths.Core)
+	snap = waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.MCP[host.Codex].Busy })
+	if entry := snap.MCP[host.Codex]; entry.Removed || entry.InstallError == "" || entry.Path != path || entry.Install.BackupPath != "" {
+		t.Fatalf("protected path changed client state: %+v", entry)
 	}
 }

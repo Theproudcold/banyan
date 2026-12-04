@@ -187,13 +187,16 @@ func (s *AppStore) ExportDiagnostics() ([]byte, error) {
 	for _, name := range clients {
 		cached := snap.MCP[name]
 		status := host.InspectMCP(name, cached.Path, s.paths.Core, exe)
-		test := cached.Test.Stage
-		if test == "" {
-			test = "尚未测试"
+		test := cached.Test
+		if test.Stage == "" {
+			test = snap.MCPChannel.Test
+		}
+		if test.Stage == "" {
+			test.Stage = "尚未测试"
 		}
 		mcp = append(mcp, diagnosticMCP{
 			Client: string(name), Path: s.logs.redact(status.Path), Exists: status.Exists, Configured: status.Configured,
-			Matches: status.Matches, ReadFailed: status.Error != "", Test: s.logs.redact(test), Online: cached.Test.OnlineNodes,
+			Matches: status.Matches, ReadFailed: status.Error != "", Test: s.logs.redact(test.Stage), Online: test.OnlineNodes,
 		})
 	}
 	info := version.Current()

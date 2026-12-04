@@ -104,7 +104,7 @@ func (a *App) sessionList(c *native.Context, snap state.AppSnapshot, scroll bool
 			entry.Children(func() {
 				native.Column(c).Grow(1).MinWidth(0).Children(func() {
 					native.Row(c).Gap(5).AlignItems(native.Center).Children(func() {
-						native.Text(c, title).TextColor(rowTitleColor(selected)).
+						native.Text(c, title).TextColor(rowTitleColor(c, selected)).
 							FontSize(theme.Small).FontWeight(650).Grow(1).MinWidth(0).MaxLines(1)
 						statusDot(c, label, colors)
 					})
@@ -241,7 +241,7 @@ func (a *App) sessionOverview(c *native.Context, snap state.AppSnapshot, session
 	if session.FailedCount > 0 {
 		subheading(c, "失败调用")
 		native.Column(c).FillWidth().MinWidth(0).Gap(theme.Space2).Padding(theme.Space2).
-			Background(theme.RedSurface).Radius(theme.Control).Children(func() {
+			Background(paletteOf(c).RedSurface).Radius(theme.Control).Children(func() {
 			for _, job := range session.Jobs {
 				if job.Status != protocol.Failed {
 					continue
@@ -255,19 +255,19 @@ func (a *App) sessionOverview(c *native.Context, snap state.AppSnapshot, session
 							c.Invalidate()
 						}
 					})
-					if len(job.ErrorHighlights) == 0 && job.Summary != "" {
-						text(c, job.Summary).TextColor(theme.Red).Selectable()
+					if len(session.Jobs) > 1 && len(job.ErrorHighlights) == 0 && job.Summary != "" {
+						text(c, job.Summary).TextColor(paletteOf(c).Red).Selectable()
 					}
 					for _, line := range job.ErrorHighlights {
-						text(c, line).TextColor(theme.Red).Selectable()
+						text(c, line).TextColor(paletteOf(c).Red).Selectable()
 					}
 				})
 			}
 		})
 	}
-	if len(session.Jobs) == 1 && session.Jobs[0].Request.Kind != protocol.Command {
+	if len(session.Jobs) == 1 {
 		jobSteps(c, session.Jobs[0])
-		jobOutput(c, session.Jobs[0])
+		a.jobOutput(c, session.Jobs[0])
 	}
 }
 
@@ -372,12 +372,12 @@ func (a *App) sessionExecution(c *native.Context, snap state.AppSnapshot, jobs [
 			label, colors := jobStatus(job.Status)
 			expanded := a.tasks.executionID == job.JobID
 			row := rowButton(c, title+"，"+label, false).Padding(theme.Space2).Gap(theme.Space2).Checked(expanded)
-			background, ink := native.Color{}, rowTitleColor(expanded)
+			background, ink := native.Color{}, rowTitleColor(c, expanded)
 			switch {
 			case expanded:
-				background = theme.SageTint
+				background = paletteOf(c).SageTint
 			case row.Hovered():
-				background = theme.SurfaceHover
+				background = paletteOf(c).SurfaceHover
 			}
 			row.Background(row.AnimateColor("background", background, interaction)).TextColor(ink)
 			row.Children(func() {
@@ -407,7 +407,7 @@ func (a *App) sessionExecution(c *native.Context, snap state.AppSnapshot, jobs [
 			if expanded && a.useSessionJob(c, snap, job) {
 				native.Column(c.Key("call-detail")).Gap(theme.Space2).FillWidth().MinWidth(0).
 					Padding(0, 0, theme.Space2, theme.Space3).Children(func() {
-					jobSummary(c, job)
+					a.jobSummary(c, job)
 					if canStopCall(job) && danger(c, "取消调用", snap.Busy || snap.Connection != state.Connected) {
 						a.confirm("取消调用", "将向执行设备发送取消请求。", "取消调用", func() { a.store.CancelJob(job.JobID) })
 					}
@@ -415,7 +415,7 @@ func (a *App) sessionExecution(c *native.Context, snap state.AppSnapshot, jobs [
 					a.jobLog(c, snap, job)
 				})
 			}
-			native.Divider(c).Background(theme.Line)
+			native.Divider(c).Background(paletteOf(c).Line)
 		})
 	}
 	if !shown {

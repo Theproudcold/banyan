@@ -22,6 +22,7 @@ import (
 	"banyan/internal/sshconn"
 	"banyan/internal/sshhost"
 	native "github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 )
 
 func TestBuiltInIconsRender(t *testing.T) {
@@ -34,7 +35,8 @@ func TestBuiltInIconsRender(t *testing.T) {
 		{"pause", iconPause}, {"play", iconPlay}, {"more", iconMore}, {"terminal", iconTerminal},
 		{"pipeline", iconPipeline}, {"codex", iconCodex}, {"desktop", iconDesktop}, {"warning", iconWarning},
 		{"search", iconSearch}, {"folder", iconFolder}, {"host", iconHost}, {"worker", iconWorker},
-		{"control", iconControl}, {"arrow", iconArrow},
+		{"control", iconControl}, {"arrow", iconArrow}, {"sun", iconSun}, {"moon", iconMoon},
+		{"orbit", iconOrbit}, {"sparkle", iconSparkle}, {"cursor", iconCursor},
 	}
 	const cell = 24
 	img := native.Render(func(c *native.Context) {
@@ -96,12 +98,139 @@ func desktopFixture() state.AppSnapshot {
 
 func shellTester(app *App, fixture state.AppSnapshot, width, height int) *native.Tester {
 	return native.NewTester(func(c *native.Context) {
-		c.SetTheme(app.colors)
 		snap := fixture
 		current := app.store.Snapshot()
+		if current.Prefs.Theme != "" {
+			snap.Prefs.Theme = current.Prefs.Theme
+		}
+		c.SetTheme(app.nativeTheme(resolveDark(c, snap.Prefs.Theme)))
 		snap.JobFilter, snap.SessionFilter = current.JobFilter, current.SessionFilter
 		app.shell(c, snap)
 	}, width, height)
+}
+
+func TestAppearanceThemeControls(t *testing.T) {
+	store := &state.AppStore{}
+	app := New(store, nil, nil)
+	app.page = settingsPage
+	tester := shellTester(app, desktopFixture(), 1200, 820)
+	assertAppearance := func(mode host.ThemeMode, dark bool) {
+		t.Helper()
+		label := "切换为深色主题"
+		if dark {
+			label = "切换为浅色主题"
+		}
+		if got := host.NormalizeTheme(store.Snapshot().Prefs.Theme); got != mode {
+			t.Fatalf("mode = %q, want %q", got, mode)
+		}
+		if shortcut, ok := tester.AccessByRole(native.RoleButton, label); !ok || shortcut.Bounds.W != 30 || shortcut.Bounds.H != 30 {
+			t.Fatalf("missing theme shortcut %q: %+v", label, shortcut)
+		}
+		assertThemePixel(t, tester, 215, 400, theme.For(dark).Page)
+		assertThemePixel(t, tester, 2, 400, theme.For(dark).SidebarBg)
+	}
+	assertAppearance(host.ThemeSystem, false)
+	tester.SetDark(true)
+	assertAppearance(host.ThemeSystem, true)
+	clickControl(t, tester, native.RoleRadio, "浅色")
+	assertAppearance(host.ThemeLight, false)
+	clickControl(t, tester, native.RoleRadio, "深色")
+	assertAppearance(host.ThemeDark, true)
+	tester.SetDark(false)
+	assertAppearance(host.ThemeDark, true)
+	clickControl(t, tester, native.RoleButton, "切换为浅色主题")
+	assertAppearance(host.ThemeLight, false)
+	clickControl(t, tester, native.RoleButton, "切换为深色主题")
+	assertAppearance(host.ThemeDark, true)
+	clickControl(t, tester, native.RoleRadio, "跟随系统")
+	assertAppearance(host.ThemeSystem, false)
+	tester.SetDark(true)
+	assertAppearance(host.ThemeSystem, true)
+}
+
+func assertThemePixel(t *testing.T, tester *native.Tester, x, y int, want native.Color) {
+	t.Helper()
+	got := tester.Image().RGBAAt(x, y)
+	if got.R != want.R || got.G != want.G || got.B != want.B || got.A != want.A {
+		t.Fatalf("pixel at (%d, %d) = %v, want %v", x, y, got, want)
+	}
+}
+
+func TestDarkSidebarBrandMarkIsTransparent(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := desktopFixture()
+	snap.Prefs.Theme = host.ThemeDark
+	tester := shellTester(app, snap, 1080, 740)
+	const size = 34
+	for _, corner := range [][2]int{{0, 0}, {size - 3, 0}, {0, size - 3}, {size - 3, size - 3}} {
+		for dx := range 3 {
+			for dy := range 3 {
+				assertThemePixel(t, tester, theme.Space3+corner[0]+dx, theme.Gap+corner[1]+dy, theme.Dark.SidebarBg)
+			}
+		}
+	}
+	img := tester.Image()
+	greenPixels := 0
+	for y := theme.Gap; y < theme.Gap+size; y++ {
+		for x := theme.Space3; x < theme.Space3+size; x++ {
+			pixel := img.RGBAAt(x, y)
+			if pixel.R >= 225 && pixel.G >= 225 && pixel.B >= 225 {
+				t.Fatalf("opaque light tile pixel at (%d, %d): %v", x, y, pixel)
+			}
+			if pixel.G > 90 && pixel.G > pixel.R && pixel.G > pixel.B {
+				greenPixels++
+			}
+		}
+	}
+	if greenPixels < 150 {
+		t.Fatalf("brand mark did not draw enough visible green pixels: %d", greenPixels)
+	}
+}
+
+func TestModalDialogTheme(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dark=%t", dark), func(t *testing.T) {
+			open := true
+			colors := theme.NativeFor(dark)
+			tester := native.NewTester(func(c *native.Context) {
+				c.SetTheme(colors)
+				modalDialog(c, "theme-dialog", &open, func() {
+					native.Box(c).Size(300, 100)
+				})
+			}, 640, 440)
+			panel, ok := tester.AccessByRole(native.RoleDialog, "")
+			if !ok {
+				t.Fatal("modal panel is missing")
+			}
+			p := theme.For(dark)
+			x, y := int(panel.Bounds.X+panel.Bounds.W/2), int(panel.Bounds.Y)
+			assertThemePixel(t, tester, x, y+theme.Space2, p.ModalBg)
+			edge := p.ModalBg
+			if dark {
+				edge = p.Line
+			}
+			assertThemePixel(t, tester, x, y, edge)
+			tester.Key(0, native.KeyEscape)
+			if open {
+				t.Fatal("Escape should dismiss the styled modal")
+			}
+		})
+	}
+}
+
+func TestAppViewFollowsSystemAppearance(t *testing.T) {
+	store := &state.AppStore{}
+	app := New(store, nil, nil)
+	tester := native.NewTester(app.View, 860, 640)
+	assertThemePixel(t, tester, 0, 0, theme.Light.Page)
+	tester.SetDark(true)
+	assertThemePixel(t, tester, 0, 0, theme.Dark.Page)
+	store.SetTheme(host.ThemeLight)
+	tester.Frame()
+	assertThemePixel(t, tester, 0, 0, theme.Light.Page)
+	store.SetTheme(host.ThemeSystem)
+	tester.Frame()
+	assertThemePixel(t, tester, 0, 0, theme.Dark.Page)
 }
 
 func click(t *testing.T, tester *native.Tester, label string) {
@@ -138,7 +267,7 @@ func TestAddDeviceSSHForm(t *testing.T) {
 	snap.SSHSettings = sshhost.Settings{EffectiveBinaryMirrorURL: "https://mirror.example/banyan", SecretBackend: "test-store"}
 	app.pairOpen = true
 	tester := native.NewTester(func(c *native.Context) {
-		c.SetTheme(app.colors)
+		c.SetTheme(app.nativeTheme(false))
 		app.pairDialog(c, snap)
 	}, 1080, 950)
 	requireText(t, tester, "局域网配对")
@@ -172,7 +301,7 @@ func TestSSHTestHostKeyFeedback(t *testing.T) {
 	}
 	app.pairOpen, app.deviceTab, app.sshForm = true, 1, form
 	tester := native.NewTester(func(c *native.Context) {
-		c.SetTheme(app.colors)
+		c.SetTheme(app.nativeTheme(false))
 		app.pairDialog(c, snap)
 	}, 1080, 900)
 	requireText(t, tester, "首次连接，请核对主机指纹")
@@ -231,6 +360,12 @@ func TestSSHDeviceCardsAndDialogs(t *testing.T) {
 	click(t, tester, "移除")
 	requireText(t, tester, "移除 SSH 云主机")
 	requireText(t, tester, "同时卸载远端服务并清理远端配置/二进制")
+	click(t, tester, "取消")
+	click(t, tester, "编辑")
+	requireText(t, tester, "编辑 SSH 云主机")
+	if id, ok := tester.AccessByRole(native.RoleTextField, "节点 ID"); !ok || !id.Disabled {
+		t.Fatal("the node ID must be locked when editing an SSH host")
+	}
 }
 
 func TestSmoothSegmented(t *testing.T) {
@@ -375,7 +510,7 @@ func TestUnifiedTitleBarClearance(t *testing.T) {
 	}
 
 	onboarding := native.NewTester(func(c *native.Context) {
-		c.SetTheme(app.colors)
+		c.SetTheme(app.nativeTheme(false))
 		app.onboarding(c, state.AppSnapshot{Ready: true})
 	}, 900, 740)
 	onboarding.SetTitleBar(windows)
@@ -394,12 +529,15 @@ func TestOnboardingRoleCard(t *testing.T) {
 	app.form.mode = host.Worker
 	snap := state.AppSnapshot{Ready: true, NodeName: "本地工作站", ListenAddr: "0.0.0.0:7788", Discovering: true}
 	tester := native.NewTester(func(c *native.Context) {
-		c.SetTheme(app.colors)
+		c.SetTheme(app.nativeTheme(false))
 		app.onboarding(c, snap)
 	}, 1280, 740)
 	requireText(t, tester, "正在查找局域网中的主机")
+	for _, role := range []string{"主机模式", "副机模式", "远程控制"} {
+		requireText(t, tester, role)
+	}
 	for _, description := range []string{
-		"在这台电脑调度并执行任务", "加入已有主机，分担任务执行", "查看设备与任务，远程控制主机",
+		"在这台电脑调度并执行任务", "加入已有主机，分担任务执行", "连接已有主机，管理设备与任务",
 	} {
 		if bounds, ok := tester.Find(description); !ok || bounds.H > 24 {
 			t.Errorf("role description %q: found = %t, height = %v, want one line", description, ok, bounds.H)
@@ -420,6 +558,57 @@ func TestOnboardingRoleCard(t *testing.T) {
 	}
 	click(t, tester, "高级：修改监听地址")
 	requireText(t, tester, "监听地址")
+}
+
+func TestDeviceIdentity(t *testing.T) {
+	snap := desktopFixture()
+	snap.Nodes[0].RemoteAddr = "192.0.2.10"
+	app := New(&state.AppStore{}, nil, nil)
+	tester := shellTester(app, snap, 1200, 820)
+	for _, label := range []string{"主机模式", "Hub 已连接", "调度主机 开发主机 · 127.0.0.1:7788", "本机", "副机", "runner · 192.0.2.10"} {
+		requireText(t, tester, label)
+	}
+}
+
+func TestControlRoleSwitch(t *testing.T) {
+	for _, address := range []string{"http://localhost:7788", "https://hub.example:7788"} {
+		t.Run(address, func(t *testing.T) {
+			snap := desktopFixture()
+			snap.Prefs.Mode, snap.HubURL = host.Control, address
+			app := New(&state.AppStore{}, nil, nil)
+			tester := shellTester(app, snap, 1200, 820)
+			requireText(t, tester, "远程控制")
+			requireText(t, tester, "Hub 已连接")
+			clickControl(t, tester, native.RoleButton, "远程控制")
+			if !app.editingRole || app.form.mode != host.Control || app.form.address != address {
+				t.Fatal("sidebar role button did not open the current connection for editing")
+			}
+		})
+	}
+}
+
+func TestHostOnlySidebarAndServices(t *testing.T) {
+	for _, external := range []bool{false, true} {
+		snap := desktopFixture()
+		snap.Prefs.LocalWorker = false
+		snap.Runtime.ExternalHub, snap.Runtime.WorkerRunning = external, false
+		app := New(&state.AppStore{}, nil, nil)
+		tester := shellTester(app, snap, 1200, 820)
+		requireText(t, tester, "主机模式")
+		requireText(t, tester, "切换")
+		requireText(t, tester, "仅调度 · 未启用本机接单")
+		if external {
+			requireText(t, tester, "已连本机 Hub")
+			requireText(t, tester, "本机 Hub 运行中（外部服务）")
+		} else {
+			requireText(t, tester, "Hub 已连接")
+			requireText(t, tester, "主机运行中")
+		}
+		clickControl(t, tester, native.RoleButton, "主机模式")
+		if !app.editingRole || app.form.mode != host.Host || app.form.localWorker {
+			t.Fatal("sidebar mode button did not open the current Host preferences")
+		}
+	}
 }
 
 func TestDeviceActions(t *testing.T) {
@@ -470,7 +659,7 @@ func TestNodeCapabilityBadgesAndRefresh(t *testing.T) {
 	}
 	node.Devices = &protocol.DeviceCapabilities{GPUAvailable: true, DockerReady: true, ADBAuthorized: 2}
 	tester := native.NewTester(func(c *native.Context) {
-		c.SetTheme(app.colors)
+		c.SetTheme(app.nativeTheme(false))
 		app.nodeCard(c, snap, *node, false, nil)
 	}, 600, 580)
 	for _, label := range []string{"claude", "gemini · 未就绪", "GPU", "Docker", "ADB · 2 台", "刷新能力"} {
@@ -531,7 +720,7 @@ func TestRemoteAgentTaskSubmission(t *testing.T) {
 	snap := store.Snapshot()
 	app.openTask(snap, "")
 	tester := native.NewTester(func(c *native.Context) {
-		c.SetTheme(app.colors)
+		c.SetTheme(app.nativeTheme(false))
 		app.newTaskDialog(c, snap)
 	}, 1100, 1000)
 	if app.tasks.form.kind != protocol.RemoteAgent || app.tasks.form.agent != "codex" {
@@ -576,6 +765,214 @@ func TestAgentJobTitles(t *testing.T) {
 	}
 	if got := jobKind(protocol.RemoteCodex); got != "远程 Codex" {
 		t.Fatalf("legacy Codex title = %q", got)
+	}
+}
+
+func TestCodeBlockCacheAndScrolling(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	var pane codePane
+	short := "echo ready"
+	content := short
+	opts := codeBlockOptions{Title: "终端", MaxHeight: 96, CopyID: "test-code", CopyText: "override"}
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.nativeTheme(false))
+		app.codeBlock(c, &pane, content, opts)
+	}, 420, 320)
+	first := pane.editor
+	if !first.FitContent || first.LineNumbers != editor.LineNumbersOff || first.ViewportHeight() >= 96 {
+		t.Fatalf("short block should fit its text: viewport %v", first.ViewportHeight())
+	}
+	tester.Frame()
+	if pane.editor != first {
+		t.Fatal("an unchanged code block rebuilt its editor")
+	}
+	clickControl(t, tester, native.RoleButton, "复制")
+	if tester.Clipboard() != opts.CopyText {
+		t.Fatalf("copy override = %q", tester.Clipboard())
+	}
+	tester.Advance(1500 * time.Millisecond)
+	var copied bool
+	opts.OnCopy = func() { copied = true }
+	clickControl(t, tester, native.RoleButton, "复制")
+	if !copied || tester.Clipboard() != "override" {
+		t.Fatal("custom copy did not take precedence")
+	}
+
+	opts.Language, opts.LineNumbers = editor.LanguageFor("sample.sh"), true
+	tester.Frame()
+	styled := pane.editor
+	if styled == first || styled.LineNumbers != editor.LineNumbersOn || styled.Buffer.Language() != opts.Language {
+		t.Fatal("editor did not adopt new language and line-number settings")
+	}
+	opts.Height = 72
+	tester.Frame()
+	fixed := pane.editor
+	if fixed == styled || fixed.FitContent || fixed.ViewportHeight() != 72 {
+		t.Fatal("explicit height did not select the fixed viewport")
+	}
+	content = strings.Repeat(strings.Repeat("x", 100)+"\n", 20) + "last line"
+	opts.Height = 0
+	tester.Frame()
+	preview := pane.editor
+	if preview == fixed || preview.FitContent || preview.ViewportHeight() != 96 {
+		t.Fatalf("long block should cap its viewport at 96, got %v", preview.ViewportHeight())
+	}
+	box, ok := tester.AccessByRole(native.RoleTextField, opts.Title)
+	if !ok {
+		t.Fatal("preview is missing its fallback title label")
+	}
+	tester.Wheel(box.Bounds.X+20, box.Bounds.Y+20, 0, 2000)
+	last, found := preview.Rect(len(content))
+	if preview.ScrollY() <= 0 || !found || float32(preview.ViewportHeight())-(last.Y+last.H) < codeTrackWidth-1 {
+		t.Fatalf("last row should scroll into view above the horizontal track: scroll=%v, row=%+v", preview.ScrollY(), last)
+	}
+}
+
+func jobCodeBlockFixture() state.AppSnapshot {
+	snap := desktopFixture()
+	snap.TaskViewMode = state.TaskViewJobs
+	job := snap.SelectedJob
+	job.CreatedAt = time.Date(2026, time.December, 4, 9, 42, 17, 0, time.Local)
+	job.StartedAt = job.CreatedAt
+	snap.Jobs[0].CreatedAt, snap.Jobs[1].CreatedAt = job.CreatedAt, job.CreatedAt.Add(time.Minute)
+	job.DurationMS = 2400
+	job.RawBytes, job.ReturnedBytes, job.SavedBytes = 2048, 128, 1920
+	job.Summary = "$ go test ./...\nok  \texample.org/banyan/worker\nok  \texample.org/banyan/config\nAll checks passed."
+	job.ArtifactID, job.DiffArtifactID = "fixture-log", "fixture-diff"
+	job.ChangedFiles = []string{"internal/worker/worker.go"}
+	snap.Diff = state.TextArtifact{ID: job.DiffArtifactID, Offset: 1, Limit: 200, Inline: true, Text: `diff --git a/internal/worker/worker.go b/internal/worker/worker.go
+--- a/internal/worker/worker.go
++++ b/internal/worker/worker.go
+@@ -44,5 +44,9 @@ func (w *Worker) Run() error {
+     if err := w.workspace.Prepare(); err != nil {
+         return err
+     }
+-    return w.connect()
++    w.logger.Info("starting worker")
++    if err := w.connectWithRetry(); err != nil {
++        return fmt.Errorf("connect worker: %w", err)
++    }
++    return nil
+ }`}
+	snap.Log = state.TextArtifact{ID: job.ArtifactID, Offset: 1, Limit: 80, Total: 13, Text: `09:42:17  Worker connected to development hub
+09:42:17  Workspace ready: /work/banyan
+09:42:17  Loaded job configuration
+09:42:18  Setting up command environment
+09:42:18  Running go test ./...
+09:42:18  Discovering test packages
+09:42:19  ok  example.org/banyan/worker
+09:42:19  ok  example.org/banyan/config
+09:42:19  ok  example.org/banyan/protocol
+09:42:19  stdout collection complete
+09:42:19  Task finished with exit code 0
+09:42:19  Output artifact saved
+09:42:19  Result sent to hub`}
+	return snap
+}
+
+func TestCodeBlockThemePixels(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	var pane codePane
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.nativeTheme(c.Theme().Dark))
+		app.codeBlock(c, &pane, "echo ready", codeBlockOptions{Title: "终端", CopyID: "theme-copy"})
+	}, 420, 320)
+	assertBackground := func(want native.Color) {
+		t.Helper()
+		preview, ok := tester.AccessByRole(native.RoleTextField, "终端")
+		if !ok {
+			t.Fatal("missing code preview")
+		}
+		assertThemePixel(t, tester, int(preview.Bounds.X+preview.Bounds.W-10), int(preview.Bounds.Y+8), want)
+		if pane.editor.Theme.Background != want {
+			t.Fatalf("editor background = %v, want %v", pane.editor.Theme.Background, want)
+		}
+	}
+	assertBackground(native.Hex("#F5F3EC"))
+	lightEditor := pane.editor
+	tester.SetDark(true)
+	assertBackground(native.Hex("#141719"))
+	if lightEditor == pane.editor {
+		t.Fatal("switching to dark did not rebuild the code editor")
+	}
+	tester.SetDark(false)
+	assertBackground(native.Hex("#F5F3EC"))
+}
+
+func TestJobDetailCodeBlocks(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	app.page = jobsPage
+	snap := jobCodeBlockFixture()
+	tester := shellTester(app, snap, 1200, 820)
+	for _, tc := range []struct {
+		tab, title, label, button, content string
+		pane                               *codePane
+		copyText                           bool
+	}{
+		{"摘要", "输出摘要", "输出摘要", "复制输出", snap.SelectedJob.Summary, &app.tasks.summaryEditor, true},
+		{"变更 Diff", "变更补丁", "补丁", "复制补丁", snap.Diff.Text, &app.tasks.diffEditor, false},
+		{"完整日志", "日志输出", "日志", "复制当前页", snap.Log.Text, &app.tasks.logEditor, true},
+	} {
+		clickControl(t, tester, native.RoleTab, tc.tab)
+		tester.Advance(150 * time.Millisecond)
+		requireText(t, tester, tc.title)
+		view, ok := tester.AccessByRole(native.RoleTextField, tc.label)
+		if !ok || !view.ReadOnly || tc.pane.editor == nil || tc.pane.editor.Buffer.String() != tc.content {
+			t.Fatalf("invalid %s code block: %+v", tc.tab, view)
+		}
+		foreground := tc.pane.editor.Theme
+		if foreground.Background != theme.Light.CodeBg || (tc.tab != "摘要") != (tc.pane.editor.LineNumbers == editor.LineNumbersOn) {
+			t.Fatalf("unexpected background or line numbers for %s", tc.tab)
+		}
+		copies := 0
+		for _, control := range tester.AccessAll() {
+			if control.Role == native.RoleButton && control.Name == tc.button && !control.Disabled && control.Bounds.Y < view.Bounds.Y {
+				copies++
+			}
+		}
+		if copies != 1 {
+			t.Fatalf("%s should have one copy action above its editor, got %d", tc.tab, copies)
+		}
+		if tc.copyText {
+			clickControl(t, tester, native.RoleButton, tc.button)
+			if got := tester.Clipboard(); got != tc.content {
+				t.Fatalf("%s copied %q", tc.tab, got)
+			}
+		}
+	}
+	patch := app.tasks.diffEditor.editor
+	if patch.Buffer.Language() != &patchLanguage || patch.Theme.Tokens[editor.TokenMeta].Color != theme.Light.CodeDiffMeta ||
+		patch.Theme.Tokens[editor.TokenInserted].Color != theme.Light.CodeInserted || patch.Theme.Tokens[editor.TokenDeleted].Color != theme.Light.CodeDeleted {
+		t.Fatal("diff code block has incorrect hunk, insertion or deletion highlighting")
+	}
+}
+
+func TestSessionOutputCodeBlock(t *testing.T) {
+	for _, expanded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("execution expanded %t", expanded), func(t *testing.T) {
+			app := New(&state.AppStore{}, nil, nil)
+			snap := jobCodeBlockFixture()
+			job := *snap.SelectedJob
+			session := &protocol.SessionDetail{Jobs: []protocol.JobRecord{job}}
+			app.tasks.executionID = job.JobID
+			tester := native.NewTester(func(c *native.Context) {
+				c.SetTheme(app.nativeTheme(false))
+				native.Column(c).FillWidth().Children(func() {
+					if expanded {
+						app.sessionExecution(c, snap, session.Jobs)
+					} else {
+						app.sessionOverview(c, snap, session)
+					}
+				})
+			}, 940, 1080)
+			clickControl(t, tester, native.RoleButton, "复制输出")
+			if got := tester.Clipboard(); got != job.Summary {
+				t.Fatalf("copied session output = %q", got)
+			}
+			if expanded {
+				requireText(t, tester, "完整日志")
+			}
+		})
 	}
 }
 
@@ -676,7 +1073,7 @@ func TestPairingDialogLayout(t *testing.T) {
 			snap.Pair = hub.PairCode{Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
 			app.pairOpen, app.pairTab = true, 1
 			tester := native.NewTester(func(c *native.Context) {
-				c.SetTheme(app.colors)
+				c.SetTheme(app.nativeTheme(false))
 				app.pairDialog(c, snap)
 			}, tc.width, 780)
 			title, hasTitle := tester.Find("添加设备")
@@ -704,8 +1101,9 @@ func TestPairingDialogLayout(t *testing.T) {
 				t.Fatalf("command copy should sit at the right of the heading: heading=%+v, button=%+v", heading, button)
 			}
 			barPixel := tester.Image().RGBAAt(int(button.X)-8, int(button.Y+button.H/2))
-			if barPixel.R != pairTerminalBar.R || barPixel.G != pairTerminalBar.G || barPixel.B != pairTerminalBar.B {
-				t.Fatalf("copy button should be inside the dark header: got %v", barPixel)
+			header := theme.Light.CodeHeader
+			if barPixel.R != header.R || barPixel.G != header.G || barPixel.B != header.B {
+				t.Fatalf("copy button should be inside the code header: got %v", barPixel)
 			}
 			command := linuxJoin(snap.HubURL, snap.Pair.Code)
 			pane := app.pairCommandPane.editor
@@ -713,8 +1111,8 @@ func TestPairingDialogLayout(t *testing.T) {
 				t.Fatal("terminal should use Shell syntax and show the full clipboard command")
 			}
 			last, visible := pane.Rect(len(command))
-			if !visible || preview.H-(last.Y+last.H) < pairTerminalTrackWidth-1 ||
-				preview.H-(last.Y+last.H) > pairTerminalTrackWidth+1 {
+			if !visible || preview.H-(last.Y+last.H) < codeTrackWidth-1 ||
+				preview.H-(last.Y+last.H) > codeTrackWidth+1 {
 				t.Fatalf("last line should sit immediately above the scrollbar area: last=%+v, preview=%+v", last, preview)
 			}
 			var end, widestEnd int
@@ -737,10 +1135,11 @@ func TestPairingDialogLayout(t *testing.T) {
 			// Check actual thumb pixels only inside the reserved track at the bottom.
 			hasThumb := func() bool {
 				img := tester.Image()
-				for y := int(preview.Y+preview.H) - pairTerminalTrackWidth + 1; y < int(preview.Y+preview.H)-1; y++ {
+				bg := theme.Light.CodeBg
+				for y := int(preview.Y+preview.H) - codeTrackWidth + 1; y < int(preview.Y+preview.H)-1; y++ {
 					for x := int(preview.X) + theme.Space3; x < int(preview.X+preview.W)-theme.Space3; x++ {
 						pixel := img.RGBAAt(x, y)
-						if pixel.R != pairTerminalBg.R || pixel.G != pairTerminalBg.G || pixel.B != pairTerminalBg.B {
+						if pixel.R != bg.R || pixel.G != bg.G || pixel.B != bg.B {
 							return true
 						}
 					}
@@ -811,7 +1210,7 @@ func TestPairingExpiredAndGenerating(t *testing.T) {
 	snap.Pair = hub.PairCode{Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
 	app.pairOpen = true
 	tester := native.NewTester(func(c *native.Context) {
-		c.SetTheme(app.colors)
+		c.SetTheme(app.nativeTheme(false))
 		app.pairDialog(c, snap)
 	}, 1080, 780)
 	warning := "当前监听地址不可从局域网访问，请检查主机的监听地址"
@@ -880,7 +1279,7 @@ func TestPairingRegeneratesExpiredCode(t *testing.T) {
 	app.openPair(store.Snapshot())
 	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.Pair.Code == expired.Code && !s.Busy })
 	tester := native.NewTester(func(c *native.Context) {
-		c.SetTheme(app.colors)
+		c.SetTheme(app.nativeTheme(false))
 		app.pairDialog(c, store.Snapshot())
 	}, 1080, 780)
 	if desktop, ok := tester.AccessByRole(native.RoleRadio, "桌面端配对"); !ok || !desktop.Checked {
@@ -1052,7 +1451,7 @@ func TestSelectedTaskTitlesRenderDark(t *testing.T) {
 	app.tasks.executionID = job.JobID
 	snap := state.AppSnapshot{SelectedJobID: job.JobID, SelectedJob: &job}
 	tester := native.NewTester(func(c *native.Context) {
-		c.SetTheme(app.colors)
+		c.SetTheme(app.nativeTheme(false))
 		native.Column(c).Fill().Background(theme.Page).Padding(10).Gap(8).Children(func() {
 			taskListEntry(c, listTitle+"，已完成", true).Children(func() {
 				text(c, listTitle).FontWeight(650)
@@ -1273,6 +1672,127 @@ func TestPluginPendingChanges(t *testing.T) {
 	}
 }
 
+func integrationSnippetFixture() state.AppSnapshot {
+	snap := desktopFixture()
+	snap.MCP = map[host.MCPClient]state.MCPState{
+		host.Codex: {
+			MCPClientStatus: host.MCPClientStatus{
+				Path:   "C:/Users/demo/.codex/really long custom configuration directory/another directory/config.toml",
+				Exists: true, Detected: true, Configured: true, Matches: true,
+			},
+			CLI: "codex mcp add banyan -- banyan --mcp --config banyan.json",
+			Snippet: `[mcp_servers.banyan]
+command = 'banyan'
+args = ['--mcp', '--config', 'banyan.json']`,
+		},
+		host.Antigravity: {
+			MCPClientStatus: host.MCPClientStatus{Path: "C:/Users/demo/.gemini/antigravity/mcp_config.json", Exists: true, Detected: true},
+			Snippet: `{
+  "mcpServers": {
+    "banyan": {
+      "command": "banyan",
+      "args": ["--mcp", "--config", "banyan.json"]
+    }
+  }
+}`,
+		},
+	}
+	return snap
+}
+
+func TestMCPConfigurationSnippetCodeBlocks(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := integrationSnippetFixture()
+	tester := mcpIntegrationTester(app, func() state.AppSnapshot { return snap }, 660, 1000)
+	for _, tc := range []struct {
+		client     host.MCPClient
+		label, ext string
+	}{
+		{host.Codex, "Codex", "toml"},
+		{host.Antigravity, "Antigravity", "json"},
+	} {
+		entry := snap.MCP[tc.client]
+		pathLabel := tc.label + " 配置文件路径"
+		if _, ok := tester.AccessByRole(native.RoleTextField, pathLabel); ok {
+			t.Fatalf("%s path editor opened before clicking", tc.label)
+		}
+		clickMCPDetail(t, tester, tc.label, "配置")
+		requireText(t, tester, tc.ext)
+		if view, ok := tester.AccessByRole(native.RoleTextField, pathLabel); !ok || view.Value != entry.Path {
+			t.Fatalf("missing complete path: %+v", view)
+		}
+		snippetLabel := tc.label + " 配置片段"
+		if view, ok := tester.AccessByRole(native.RoleTextField, snippetLabel); !ok || !view.ReadOnly {
+			t.Fatalf("missing read-only config preview: %+v", view)
+		}
+		assertLanguage := func(extension string) {
+			t.Helper()
+			pane := app.integrations.paths[tc.client].snippetPane.editor
+			if lang := editor.LanguageFor("config." + extension); pane == nil || lang == nil || pane.Buffer.Language() != lang {
+				t.Fatalf("missing %s highlighting", extension)
+			}
+		}
+		assertLanguage(tc.ext)
+		clickControl(t, tester, native.RoleButton, "复制配置")
+		if tester.Clipboard() != entry.Snippet || app.toast != "接入配置已复制" {
+			t.Fatal("copy did not preserve the full snippet")
+		}
+		if entry.CLI != "" {
+			click(t, tester, "CLI 命令")
+			requireText(t, tester, "sh")
+			if preview, ok := tester.AccessByRole(native.RoleTextField, "Codex CLI 命令"); !ok || !preview.ReadOnly {
+				t.Fatalf("CLI preview unavailable: %+v", preview)
+			}
+			assertLanguage("sh")
+			clickControl(t, tester, native.RoleButton, "复制命令")
+			if tester.Clipboard() != entry.CLI {
+				t.Fatal("clipboard differs from CLI command")
+			}
+			clickControl(t, tester, native.RoleTextField, pathLabel)
+			tester.Key(native.Cmd, native.KeyA)
+			tester.Type("C:/custom/config.toml")
+			requireText(t, tester, "路径已修改")
+			requireText(t, tester, "写入新路径")
+			click(t, tester, "还原")
+			if view, _ := tester.AccessByRole(native.RoleTextField, pathLabel); view.Value != entry.Path || tester.HasText("路径已修改") {
+				t.Fatalf("reset did not restore selected path: %+v", view)
+			}
+		}
+	}
+	if _, ok := tester.AccessByRole(native.RoleTextField, "Codex 配置文件路径"); ok {
+		t.Fatal("opening another client left the Codex editor visible")
+	}
+	clickMCPDetail(t, tester, "Antigravity", "收起")
+	if _, ok := tester.AccessByRole(native.RoleTextField, "Antigravity 配置片段"); ok {
+		t.Fatal("collapsing left the preview visible")
+	}
+}
+
+func mcpIntegrationTester(app *App, snapshot func() state.AppSnapshot, width, height int) *native.Tester {
+	return native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.nativeTheme(false))
+		app.mcpIntegrations(c, snapshot())
+		app.confirmDialog(c)
+	}, width, height)
+}
+
+func clickMCPDetail(t *testing.T, tester *native.Tester, tool, label string) {
+	t.Helper()
+	row, ok := tester.Find(tool)
+	if ok {
+		y := row.Y + row.H/2
+		for _, control := range tester.AccessAll() {
+			b := control.Bounds
+			if control.Role == native.RoleButton && control.Name == label && b.W > 0 && y >= b.Y && y <= b.Y+b.H {
+				tester.ClickAt(b.X+b.W/2, b.Y+b.H/2)
+				tester.Advance(180 * time.Millisecond)
+				return
+			}
+		}
+	}
+	t.Fatalf("missing %q for %s in %v", label, tool, tester.Texts())
+}
+
 func TestMCPIntegrationCardsAndAgentDoctor(t *testing.T) {
 	app := New(&state.AppStore{}, nil, nil)
 	app.page = pluginsPage
@@ -1282,6 +1802,11 @@ func TestMCPIntegrationCardsAndAgentDoctor(t *testing.T) {
 		{Name: "gemini", Status: protocol.AgentDegraded, Detail: "版本检查超时"},
 	}
 	tester := shellTester(app, snap, 1250, 1250)
+	requireText(t, tester, "AI 客户端接入")
+	requireText(t, tester, "尚未接入")
+	if tester.HasText("更多支持的工具") {
+		t.Fatal("all tools should be visible when none are detected")
+	}
 	for _, label := range []string{"Antigravity", "Codex", "Claude Code", "Gemini CLI", "Cursor"} {
 		requireText(t, tester, label)
 	}
@@ -1289,6 +1814,156 @@ func TestMCPIntegrationCardsAndAgentDoctor(t *testing.T) {
 	for _, label := range []string{"claude", "已检测到凭据", "gemini", "未就绪", "版本检查超时"} {
 		requireText(t, tester, label)
 	}
+}
+
+func TestMCPIntegrationSortingAndMoreTools(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := integrationSnippetFixture()
+	snap.MCP[host.ClaudeCode] = state.MCPState{MCPClientStatus: host.MCPClientStatus{Error: "配置损坏", Detected: true}}
+	snap.MCP[host.GeminiCLI] = state.MCPState{MCPClientStatus: host.MCPClientStatus{
+		Path: "settings.json", Configured: true, Detected: true, MismatchReason: "启动参数待更新",
+	}}
+	tester := mcpIntegrationTester(app, func() state.AppSnapshot { return snap }, 800, 800)
+	lastY := float32(-1)
+	for _, tool := range []string{"Gemini CLI", "Claude Code", "Codex", "Antigravity"} {
+		row, ok := tester.Find(tool)
+		if !ok || row.Y <= lastY {
+			t.Fatalf("unexpected position for %q: %+v, previous Y %v", tool, row, lastY)
+		}
+		lastY = row.Y
+	}
+	requireText(t, tester, "1 项需更新")
+	requireText(t, tester, "启动参数待更新 · settings.json")
+	requireText(t, tester, "配置异常")
+	if tester.HasText("Cursor") || tester.HasText("全部更新") {
+		t.Fatal("undetected row or batch button shown early")
+	}
+	click(t, tester, "更多支持的工具（1）")
+	requireText(t, tester, "Cursor")
+	click(t, tester, "更多支持的工具（1）")
+	if tester.HasText("Cursor") {
+		t.Fatal("undetected row remained after collapse")
+	}
+	entry := snap.MCP[host.Codex]
+	entry.Matches = false
+	snap.MCP[host.Codex] = entry
+	tester.Frame()
+	requireText(t, tester, "2 项需更新")
+	requireText(t, tester, "全部更新")
+}
+
+func TestMCPIntegrationCollapsedWriteFeedback(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := integrationSnippetFixture()
+	entry := snap.MCP[host.Codex]
+	entry.Install = host.MCPInstallResult{Path: entry.Path, BackupPath: entry.Path + ".banyan.bak"}
+	snap.MCP[host.Codex] = entry
+	tester := mcpIntegrationTester(app, func() state.AppSnapshot { return snap }, 800, 800)
+
+	const written = "已写入配置，重启 Codex 后生效"
+	requireText(t, tester, written)
+	if tester.HasText("已自动备份：" + host.ShortenHomePath(entry.Install.BackupPath)) {
+		t.Fatal("backup path shown in collapsed row")
+	}
+
+	entry.Busy = true
+	snap.MCP[host.Codex] = entry
+	tester.Frame()
+	if tester.HasText(written) {
+		t.Fatal("previous write result shown while the client is busy")
+	}
+	if button, ok := tester.AccessByRole(native.RoleButton, "刷新"); !ok || !button.Disabled {
+		t.Fatalf("refresh button should be disabled while a client is busy: %+v", button)
+	}
+
+	entry.Busy, entry.InstallError = false, "无法写入 Codex 配置"
+	snap.MCP[host.Codex] = entry
+	tester.Frame()
+	requireText(t, tester, entry.InstallError)
+	if tester.HasText(written) {
+		t.Fatal("success shown alongside the write error")
+	}
+	if button, ok := tester.AccessByRole(native.RoleButton, "刷新"); !ok || button.Disabled {
+		t.Fatalf("refresh button should be enabled when clients are idle: %+v", button)
+	}
+}
+
+func TestMCPGenericConfigAndChannelFeedback(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := integrationSnippetFixture()
+	config, err := host.BuildGenericMCPConfig("C:/Banyan Data/config.json", "C:/Banyan/banyan.exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap.MCPChannel = state.MCPChannelState{Command: config.Command, Args: config.Args, Snippet: config.Snippet}
+	tester := mcpIntegrationTester(app, func() state.AppSnapshot { return snap }, 520, 1100)
+	if tester.HasText("通用 MCP 配置") || tester.HasText("MCP 通道已连通") {
+		t.Fatal("generic panel or feedback shown before interaction")
+	}
+	click(t, tester, "通用配置")
+	tester.Advance(180 * time.Millisecond)
+	requireText(t, tester, "适用于 Windsurf、Cline、Cherry Studio 等支持 MCP Stdio 的客户端")
+	if preview, ok := tester.AccessByRole(native.RoleTextField, "通用 MCP 配置"); !ok || !preview.ReadOnly {
+		t.Fatalf("generic preview unavailable: %+v", preview)
+	}
+	clickControl(t, tester, native.RoleButton, "复制配置")
+	if tester.Clipboard() != config.Snippet {
+		t.Fatal("generic snippet was different from clipboard")
+	}
+	clickControl(t, tester, native.RoleButton, "复制 Command")
+	if tester.Clipboard() != config.Command {
+		t.Fatal("generic command was different from clipboard")
+	}
+	clickControl(t, tester, native.RoleButton, "复制 Args")
+	args, _ := json.Marshal(config.Args)
+	if tester.Clipboard() != string(args) {
+		t.Fatal("generic arguments were different from clipboard")
+	}
+	click(t, tester, "通用配置")
+	if tester.HasText("通用 MCP 配置") {
+		t.Fatal("generic panel stayed open")
+	}
+	snap.MCPChannel.Busy = true
+	tester.Frame()
+	if button, ok := tester.AccessByRole(native.RoleButton, "测试 MCP"); !ok || !button.Disabled {
+		t.Fatalf("global test did not disable while running: %+v", button)
+	}
+	snap.MCPChannel.Busy = false
+	snap.MCPChannel.Test = host.MCPTestResult{Stage: host.MCPReady, OnlineNodes: 3}
+	tester.Frame()
+	requireText(t, tester, "MCP 通道已连通 · 3 台设备在线")
+	snap.MCPChannel.Test = host.MCPTestResult{Stage: host.MCPConnect}
+	snap.MCPChannel.Error = "主机未响应"
+	tester.Frame()
+	requireText(t, tester, "主机连接失败：主机未响应")
+}
+
+func TestMCPIntegrationChannelActionAndUninstall(t *testing.T) {
+	store, paths := newUIStore(t)
+	app := New(store, nil, nil)
+	target := filepath.Join(filepath.Dir(paths.Core), "cursor.json")
+	store.InstallMCP(host.Cursor, target)
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.MCP[host.Cursor].Matches })
+	tester := mcpIntegrationTester(app, store.Snapshot, 760, 1000)
+	requireText(t, tester, "已接入 1/5")
+	clickControl(t, tester, native.RoleButton, "测试 MCP")
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.MCPChannel.Test.Stage != "" })
+	tester.Frame()
+	requireText(t, tester, store.Snapshot().MCPChannel.Test.Stage)
+	clickMCPDetail(t, tester, "Cursor", "配置")
+	requireText(t, tester, "已写入配置，重启 Cursor 后生效")
+	click(t, tester, "移除接入")
+	requireText(t, tester, "移除 Cursor 接入")
+	if !store.Snapshot().MCP[host.Cursor].Matches {
+		t.Fatal("removal ran before confirmation")
+	}
+	click(t, tester, "返回")
+	click(t, tester, "移除接入")
+	clickControl(t, tester, native.RoleButton, "移除接入")
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.MCP[host.Cursor].Removed })
+	tester.Frame()
+	requireText(t, tester, "已从配置文件移除 Banyan")
+	requireText(t, tester, "已自动备份："+host.ShortenHomePath(target+".banyan.bak"))
 }
 
 func newUIStore(t *testing.T) (*state.AppStore, host.Paths) {
@@ -1332,7 +2007,7 @@ func TestSettingsSaveDesktopPreferences(t *testing.T) {
 	app := New(store, nil, func(value bool) error { login <- value; return nil })
 	app.page, app.settings = settingsPage, newSettingsForm(store.Snapshot())
 	tester := native.NewTester(func(c *native.Context) {
-		c.SetTheme(app.colors)
+		c.SetTheme(app.nativeTheme(false))
 		app.shell(c, store.Snapshot())
 	}, 1040, 900)
 	requireText(t, tester, "保存执行设置")
@@ -1369,7 +2044,7 @@ func TestSettingsSaveMultipleAgents(t *testing.T) {
 	app := New(store, nil, nil)
 	app.page, app.settings = settingsPage, newSettingsForm(store.Snapshot())
 	tester := native.NewTester(func(c *native.Context) {
-		c.SetTheme(app.colors)
+		c.SetTheme(app.nativeTheme(false))
 		app.shell(c, store.Snapshot())
 	}, 1250, 1760)
 	click(t, tester, "高级执行设置")

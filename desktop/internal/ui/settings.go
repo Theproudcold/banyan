@@ -144,7 +144,7 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 	card(c.Key("connection-settings")).FillWidth().Children(func() {
 		native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
 			subheading(c, "角色与连接").Grow(1)
-			badge(c, modeLabel(snap.Prefs.Mode), neutral)
+			badge(c, activeModeLabel(snap), neutral)
 			status, colors := connectionStatus(snap)
 			statusPill(c, status, colors)
 		})
@@ -172,7 +172,8 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 		banner(c, snap.HubTest.Message, colors)
 	})
 	card(c.Key("system-settings")).FillWidth().Children(func() {
-		subheading(c, "系统与托盘")
+		subheading(c, "外观与系统")
+		a.themePreference(c, snap.Prefs.Theme)
 		prefs := snap.Prefs
 		changed := preferenceSwitch(c.Key("start-login"), "登录后启动", "登录系统后自动打开 Banyan",
 			&prefs.StartOnLogin, snap.Busy || a.setLogin == nil)
@@ -211,7 +212,7 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 				muted(c, "工作站的 CPU 和内存填 0 时分别使用 55% 和 4096 MB。")
 				formText(c, "Codex 可执行文件", &form.codex, snap.Busy)
 				formArea(c, "Codex 默认参数（每行一项）", &form.codexArgs, 88, snap.Busy)
-				native.Box(c).FillWidth().Height(1).Background(theme.Line)
+				native.Box(c).FillWidth().Height(1).Background(paletteOf(c).Line)
 				form.agentSettings(c.Key("agent-settings"), snap)
 			})
 		})
@@ -230,10 +231,31 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 	})
 }
 
+func (a *App) themePreference(c *native.Context, mode host.ThemeMode) {
+	modes := [...]host.ThemeMode{host.ThemeSystem, host.ThemeLight, host.ThemeDark}
+	selected := 0
+	for i, option := range modes {
+		if option == mode {
+			selected = i
+			break
+		}
+	}
+	native.Row(c).FillWidth().AlignItems(native.Center).Justify(native.SpaceBetween).Gap(theme.Space2).Wrap().Children(func() {
+		native.Column(c).Grow(1).MinWidth(200).Gap(theme.Space1).Children(func() {
+			text(c, "外观主题").FontWeight(600)
+			muted(c, "选择浅色、深色或跟随系统外观")
+		})
+		if smoothSegmented(c, "theme-mode", &selected, "外观主题", false, "跟随系统", "浅色", "深色").Changed() {
+			a.setTheme(modes[selected])
+			c.Invalidate()
+		}
+	})
+}
+
 func preferenceSwitch(c *native.Context, label, description string, value *bool, disabled bool) bool {
 	changed := false
 	native.Row(c).FillWidth().Gap(theme.Space3).AlignItems(native.Center).Padding(theme.Space2, theme.Space3).
-		Background(theme.SurfaceHover).Radius(theme.Control).Children(func() {
+		Background(paletteOf(c).SurfaceHover).Radius(theme.Control).Children(func() {
 		native.Column(c).Grow(1).MinWidth(0).Children(func() {
 			text(c, label).FontWeight(550)
 			muted(c, description)

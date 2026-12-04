@@ -16,7 +16,6 @@ import (
 	"banyan/internal/protocol"
 	"github.com/egoist/mygo"
 	native "github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/editor"
 	"golang.org/x/image/tiff"
 )
 
@@ -42,7 +41,7 @@ type tasksView struct {
 	image                                  native.ImageSource
 	imageRevision                          uint64
 	imageError                             string
-	diffEditor, logEditor                  codePane
+	summaryEditor, diffEditor, logEditor   codePane
 	patchBusy                              bool
 	pendingClipboard                       string
 	sessionID, viewMode                    string
@@ -85,7 +84,7 @@ func taskStatusControls(c *native.Context, status string, extra []choice, change
 			}
 		}
 	}).MinHeight(34).Padding(5, theme.Space2).Border(0, native.Color{})
-	ghostHover(more)
+	ghostHover(c, more)
 }
 
 func (a *App) jobs(c *native.Context, snap state.AppSnapshot) {
@@ -113,7 +112,7 @@ func (a *App) jobs(c *native.Context, snap state.AppSnapshot) {
 		tasks.logRegex, tasks.logHistory = false, nil
 		tasks.imageID, tasks.image, tasks.imageError, tasks.imageRevision = "", nil, "", 0
 		tasks.fullSize = false
-		tasks.diffEditor, tasks.logEditor = codePane{}, codePane{}
+		tasks.summaryEditor, tasks.diffEditor, tasks.logEditor = codePane{}, codePane{}, codePane{}
 		tasks.pendingClipboard, tasks.patchBusy = "", false
 	}
 	if tasks.pendingClipboard != "" {
@@ -242,7 +241,7 @@ func (a *App) jobList(c *native.Context, snap state.AppSnapshot, scroll bool) {
 			entry.Children(func() {
 				native.Column(c).Grow(1).MinWidth(0).Children(func() {
 					native.Row(c).Gap(5).AlignItems(native.Center).Children(func() {
-						native.Text(c, title).TextColor(rowTitleColor(selected)).
+						native.Text(c, title).TextColor(rowTitleColor(c, selected)).
 							FontSize(theme.Small).FontWeight(650).Grow(1).MinWidth(0).MaxLines(1)
 						statusDot(c, label, colors)
 					})
@@ -351,13 +350,13 @@ func (a *App) jobDetail(c *native.Context, snap state.AppSnapshot) {
 			case imageTab:
 				a.jobImages(c, snap, *job)
 			default:
-				jobSummary(c, *job)
+				a.jobSummary(c, *job)
 			}
 		})
 	})
 }
 
-func jobSummary(c *native.Context, job protocol.JobRecord) {
+func (a *App) jobSummary(c *native.Context, job protocol.JobRecord) {
 	label, _ := jobStatus(job.Status)
 	start, duration, exit := "—", "—", "—"
 	if !job.StartedAt.IsZero() {
@@ -381,7 +380,7 @@ func jobSummary(c *native.Context, job protocol.JobRecord) {
 			banner(c, line, bad)
 		}
 	}
-	jobOutput(c, job)
+	a.jobOutput(c, job)
 }
 
 func jobSteps(c *native.Context, job protocol.JobRecord) {
@@ -398,10 +397,12 @@ func jobSteps(c *native.Context, job protocol.JobRecord) {
 	}
 }
 
-func jobOutput(c *native.Context, job protocol.JobRecord) {
+func (a *App) jobOutput(c *native.Context, job protocol.JobRecord) {
 	if job.Summary != "" {
-		subheading(c, "输出摘要")
-		text(c, job.Summary).Font(theme.Mono).Selectable()
+		a.codeBlock(c, &a.tasks.summaryEditor, job.Summary, codeBlockOptions{
+			Title: "输出摘要", Badge: "output", MaxHeight: 240,
+			CopyID: "summary-copy-" + job.JobID, CopyLabel: "复制输出", CopyToast: "输出摘要已复制",
+		})
 	}
 }
 
@@ -420,6 +421,7 @@ func (a *App) jobDiff(c *native.Context, snap state.AppSnapshot, job protocol.Jo
 		return
 	}
 	banner(c, page.Error, caution)
+	copyDisabled := page.Busy || a.tasks.patchBusy || page.Error != ""
 	native.Row(c).Gap(theme.Space2).Wrap().Children(func() {
 		if page.Error != "" && secondary(c, "重新读取", page.Busy) {
 			a.store.LoadDiffArtifact(job.NodeID, job.DiffArtifactID, page.Offset, page.Limit)
@@ -432,7 +434,7 @@ func (a *App) jobDiff(c *native.Context, snap state.AppSnapshot, job protocol.Jo
 				a.store.LoadDiffArtifact(job.NodeID, job.DiffArtifactID, page.NextOffset, page.Limit)
 			}
 		}
-		if a.copyAction(c, "diff-copy", "复制补丁", page.Busy || a.tasks.patchBusy || page.Error != "") {
+		if page.Text == "" && a.copyAction(c, "diff-copy", "复制补丁", copyDisabled) {
 			a.readPatch(job.JobID, false)
 		}
 		if secondary(c, "导出 .patch", page.Busy || a.tasks.patchBusy || a.picking || page.Error != "") {
@@ -446,7 +448,11 @@ func (a *App) jobDiff(c *native.Context, snap state.AppSnapshot, job protocol.Jo
 		muted(c, fmt.Sprintf("从第 %d 行起 · 共 %d 行", page.Offset, page.Total))
 	}
 	if page.Text != "" {
-		a.tasks.diffEditor.show(c, page.Text, "补丁", true)
+		a.codeBlock(c, &a.tasks.diffEditor, page.Text, codeBlockOptions{
+			Title: "变更补丁", Badge: "diff", Icon: iconCodex, Label: "补丁", Language: &patchLanguage,
+			LineNumbers: true, Height: 340, CopyID: "diff-copy", CopyLabel: "复制补丁", CopyDisabled: copyDisabled,
+			OnCopy: func() { a.readPatch(job.JobID, false) },
+		})
 	}
 }
 
@@ -547,9 +553,6 @@ func (a *App) jobLog(c *native.Context, snap state.AppSnapshot, job protocol.Job
 			view.logHistory = append(view.logHistory, page.Offset)
 			pageTo(page.NextOffset)
 		}
-		if a.copyAction(c, "log-copy", "复制当前页", page.Busy || page.Text == "") {
-			a.copyText(c, "log-copy", page.Text, "当前页已复制")
-		}
 	})
 	switch {
 	case page.Busy:
@@ -569,50 +572,12 @@ func (a *App) jobLog(c *native.Context, snap state.AppSnapshot, job protocol.Job
 		if page.Text == "" {
 			muted(c, "当前页没有匹配的日志")
 		} else {
-			view.logEditor.show(c, page.Text, "日志", false)
+			a.codeBlock(c, &view.logEditor, page.Text, codeBlockOptions{
+				Title: "日志输出", Badge: "log", Label: "日志", LineNumbers: true, Height: 340,
+				CopyID: "log-copy-" + job.JobID, CopyLabel: "复制当前页", CopyToast: "当前页日志已复制",
+			})
 		}
 	}
-}
-
-type codePane struct {
-	text   string
-	editor *editor.State
-}
-
-var patchLanguage = editor.Language{Name: "Diff", Tokenizer: editor.TokenizerFunc(func(line string, _ uint64, tokens []editor.Token) ([]editor.Token, uint64) {
-	var kind editor.TokenKind
-	switch {
-	case strings.HasPrefix(line, "@@"):
-		kind = editor.TokenMeta
-	case strings.HasPrefix(line, "+"):
-		kind = editor.TokenInserted
-	case strings.HasPrefix(line, "-"):
-		kind = editor.TokenDeleted
-	default:
-		return tokens, 0
-	}
-	return append(tokens, editor.Token{End: len(line), Kind: kind}), 0
-})}
-
-func (pane *codePane) show(c *native.Context, content, label string, diff bool) {
-	if pane.editor == nil || pane.text != content {
-		pane.text = content
-		colors := editor.DefaultTheme(c.Theme())
-		colors.Background = theme.Inset
-		buffer := editor.NewBuffer(content)
-		if diff {
-			buffer.SetLanguage(&patchLanguage)
-			colors.Tokens[editor.TokenInserted].Color = theme.Forest
-			colors.Tokens[editor.TokenDeleted].Color = theme.Red
-			colors.Tokens[editor.TokenMeta].Color = theme.Amber
-		}
-		pane.editor = &editor.State{
-			Buffer: buffer, Theme: colors, Label: label, ReadOnly: true,
-			NoFolding: true, NoIndentGuides: true, NoActiveLine: true, NoScrollPastEnd: true, KeepScrollbars: true,
-			Font: native.Font{Family: theme.Mono, Size: 13},
-		}
-	}
-	editor.View(c, pane.editor).FillWidth().Height(340).Radius(theme.Code)
 }
 
 func (a *App) jobImages(c *native.Context, snap state.AppSnapshot, job protocol.JobRecord) {

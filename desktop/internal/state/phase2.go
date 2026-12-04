@@ -1,6 +1,7 @@
 package state
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -47,11 +48,22 @@ func (i ImageArtifact) Bytes() []byte { return []byte(i.data) }
 type MCPState struct {
 	host.MCPClientStatus
 	Snippet      string
+	CLI          string
 	Busy         bool
+	Removed      bool
 	Install      host.MCPInstallResult
 	InstallError string
 	Test         host.MCPTestResult
 	TestError    string
+}
+
+type MCPChannelState struct {
+	Busy    bool
+	Command string
+	Args    []string
+	Snippet string
+	Test    host.MCPTestResult
+	Error   string
 }
 
 type FullSettings struct {
@@ -64,6 +76,7 @@ func (s *AppStore) clonePhase2(snap *AppSnapshot) {
 	snap.Doctor.Tools = copySlice(snap.Doctor.Tools)
 	snap.Doctor.Agents = cloneAgentStatuses(snap.Doctor.Agents)
 	snap.MCP = maps.Clone(snap.MCP)
+	snap.MCPChannel.Args = copySlice(snap.MCPChannel.Args)
 	snap.Sessions = copySlice(snap.Sessions)
 	for i := range snap.Sessions {
 		snap.Sessions[i].NodeIDs = copySlice(snap.Sessions[i].NodeIDs)
@@ -705,7 +718,7 @@ func (s *AppStore) ApplyPlugins(enabled map[string]bool) {
 		}
 		snap := s.Snapshot()
 		save := func(cfg config.Config) error {
-			if snap.Runtime.HubRunning && !snap.LastSuccess.IsZero() {
+			if snap.Runtime.HubRunning && !snap.Runtime.ExternalHub && !snap.LastSuccess.IsZero() {
 				cfg.GlobalPaused = snap.Paused
 			}
 			return s.paths.SaveCore(cfg)
@@ -745,7 +758,7 @@ func (s *AppStore) SaveDesktopPrefs(startOnLogin, startMinimized, closeToTray bo
 			return err
 		}
 		s.mu.Lock()
-		s.snap.Prefs = prefs
+		s.snap.Prefs = s.preservePendingTheme(prefs)
 		s.mu.Unlock()
 		return nil
 	})
@@ -758,7 +771,7 @@ func (s *AppStore) SaveSettings(settings FullSettings, login ...func(bool) error
 		prefs := snap.Prefs
 		prefs.StartOnLogin, prefs.StartMinimized, prefs.CloseToTray = settings.StartOnLogin, settings.StartMinimized, settings.CloseToTray
 		save := func(core config.Config) error {
-			if snap.Runtime.HubRunning && !snap.LastSuccess.IsZero() {
+			if snap.Runtime.HubRunning && !snap.Runtime.ExternalHub && !snap.LastSuccess.IsZero() {
 				core.GlobalPaused = snap.Paused
 			}
 			loginChanged := len(login) > 0 && login[0] != nil && prefs.StartOnLogin != snap.Prefs.StartOnLogin
@@ -791,8 +804,8 @@ func (s *AppStore) SaveSettings(settings FullSettings, login ...func(bool) error
 			s.core = core
 		}
 		s.mu.Lock()
-		s.snap.NodeName, s.snap.Prefs, s.snap.Settings = s.core.NodeName, prefs, host.SettingsFrom(s.core)
-		if prefs.Mode == host.Host {
+		s.snap.NodeName, s.snap.Prefs, s.snap.Settings = s.core.NodeName, s.preservePendingTheme(prefs), host.SettingsFrom(s.core)
+		if prefs.Mode == host.Host && !snap.Runtime.ExternalHub {
 			s.snap.HubName = s.core.NodeName
 		}
 		s.snap.Notice = Notice{Message: "设置已保存"}
@@ -828,70 +841,177 @@ func (s *AppStore) TestHubConnection() {
 }
 
 func (s *AppStore) RefreshMCP() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing {
+		return
+	}
+	if exe, err := os.Executable(); err == nil {
+		s.setMCPChannelConfigLocked(exe)
+		s.changedLocked()
+	}
 	for _, client := range host.AllMCPClients() {
-		s.ChooseMCPPath(client, "")
+		s.mcpActionLocked(client, "", inspectMCPClient)
 	}
 }
 
 func (s *AppStore) ChooseMCPPath(client host.MCPClient, path string) {
-	s.mcpAction(client, path, func(_ context.Context, core, exe string, state MCPState) MCPState {
-		return MCPState{MCPClientStatus: host.InspectMCP(client, state.Path, core, exe)}
-	})
+	s.mcpAction(client, path, inspectMCPClient)
+}
+
+func inspectMCPClient(client host.MCPClient, target, core, exe string, current MCPState) MCPState {
+	status := host.InspectMCP(client, target, core, exe)
+	if current.Path != status.Path {
+		return MCPState{MCPClientStatus: status}
+	}
+	current.MCPClientStatus = status
+	return current
 }
 
 func (s *AppStore) InstallMCP(client host.MCPClient, path string) {
-	s.mcpAction(client, path, func(_ context.Context, core, exe string, state MCPState) MCPState {
-		result, err := host.InstallMCP(client, state.Path, core, exe)
-		state.Install, state.InstallError = result, ""
-		if err != nil {
-			state.InstallError = err.Error()
-		} else {
-			state.MCPClientStatus = host.InspectMCP(client, result.Path, core, exe)
+	s.mcpAction(client, path, installMCPClient)
+}
+
+func installMCPClient(client host.MCPClient, target, core, exe string, current MCPState) MCPState {
+	result, err := host.InstallMCP(client, target, core, exe)
+	current.Install, current.InstallError, current.Removed = result, "", false
+	if err != nil {
+		current.InstallError = err.Error()
+	} else {
+		current.MCPClientStatus = host.InspectMCP(client, cmp.Or(result.Path, target), core, exe)
+	}
+	return current
+}
+
+func (s *AppStore) InstallAllOutdatedMCP() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, client := range host.AllMCPClients() {
+		if current := s.snap.MCP[client]; current.Configured && !current.Matches && !current.Busy {
+			s.mcpActionLocked(client, "", installMCPClient)
 		}
-		return state
+	}
+}
+
+func (s *AppStore) UninstallMCP(client host.MCPClient, path string) {
+	s.mcpAction(client, path, func(client host.MCPClient, target, core, exe string, current MCPState) MCPState {
+		result, err := s.paths.UninstallMCP(client, target)
+		current.Install, current.InstallError, current.Removed = result, "", err == nil
+		if err != nil {
+			current.InstallError = err.Error()
+		} else {
+			current.MCPClientStatus = host.InspectMCP(client, cmp.Or(result.Path, target), core, exe)
+		}
+		return current
 	})
+}
+
+func (s *AppStore) TestMCPChannel() {
+	s.testMCPChannel("", "")
 }
 
 func (s *AppStore) TestMCP(client host.MCPClient, path string) {
-	s.mcpAction(client, path, func(ctx context.Context, core, exe string, state MCPState) MCPState {
-		result, err := host.TestMCPConnection(ctx, exe, core)
-		state.Test, state.TestError = result, ""
-		if err != nil {
-			state.TestError = err.Error()
+	s.testMCPChannel(client, path)
+}
+
+func (s *AppStore) testMCPChannel(client host.MCPClient, path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := s.snap.MCP[client]
+	if s.closing || s.snap.MCPChannel.Busy || current.Busy {
+		return
+	}
+	session := s.sessionRevision
+	channel := &s.snap.MCPChannel
+	channel.Busy, channel.Test, channel.Error = true, host.MCPTestResult{}, ""
+	if client != "" {
+		current.Busy = true
+		s.setMCPStateLocked(client, current)
+	} else {
+		s.changedLocked()
+	}
+	s.wg.Go(func() {
+		exe, err := os.Executable()
+		result := host.MCPTestResult{Stage: host.MCPStart}
+		if err == nil {
+			result, err = host.TestMCPConnection(s.ctx, exe, s.paths.Core)
+			if client != "" {
+				current = inspectMCPClient(client, cmp.Or(path, current.Path), s.paths.Core, exe, current)
+				setMCPClientConfig(client, s.paths.Core, exe, &current)
+			}
 		}
-		return state
+		message := ""
+		if err != nil {
+			message = err.Error()
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if session != s.sessionRevision || s.closing {
+			return
+		}
+		s.ensureMCPChannelConfigLocked(exe)
+		s.snap.MCPChannel.Busy, s.snap.MCPChannel.Test, s.snap.MCPChannel.Error = false, result, message
+		if client != "" {
+			current.Busy, current.Test, current.TestError = false, result, message
+			s.setMCPStateLocked(client, current)
+		} else {
+			s.changedLocked()
+		}
 	})
 }
 
-func (s *AppStore) mcpAction(client host.MCPClient, path string, action func(context.Context, string, string, MCPState) MCPState) {
+type mcpClientAction func(client host.MCPClient, target, core, exe string, current MCPState) MCPState
+
+func (s *AppStore) mcpAction(client host.MCPClient, path string, action mcpClientAction) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.mcpActionLocked(client, path, action)
+}
+
+func (s *AppStore) mcpActionLocked(client host.MCPClient, path string, action mcpClientAction) {
 	current := s.snap.MCP[client]
 	if s.closing || current.Busy {
 		return
 	}
 	session := s.sessionRevision
-	if path != "" && path != current.Path {
-		current = MCPState{MCPClientStatus: host.MCPClientStatus{Client: client, Path: path}}
-	}
+	target := cmp.Or(path, current.Path)
 	current.Busy = true
 	s.setMCPStateLocked(client, current)
 	s.wg.Go(func() {
 		exe, err := os.Executable()
 		result := current
 		if err == nil {
-			result = action(s.ctx, s.paths.Core, exe, current)
-			result.Snippet, _ = host.MCPConfigSnippet(client, s.paths.Core, exe)
+			result = action(client, target, s.paths.Core, exe, current)
+			setMCPClientConfig(client, s.paths.Core, exe, &result)
 		} else {
 			result.Error = "无法定位 Banyan 程序"
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if session == s.sessionRevision && !s.closing {
+			s.ensureMCPChannelConfigLocked(exe)
 			result.Busy = false
 			s.setMCPStateLocked(client, result)
 		}
 	})
+}
+
+func setMCPClientConfig(client host.MCPClient, core, exe string, result *MCPState) {
+	result.Snippet, _ = host.MCPConfigSnippet(client, core, exe)
+	result.CLI = host.MCPCLICommand(client, core, exe)
+}
+
+func (s *AppStore) ensureMCPChannelConfigLocked(exe string) {
+	channel := s.snap.MCPChannel
+	if channel.Command == "" || len(channel.Args) == 0 || channel.Snippet == "" {
+		s.setMCPChannelConfigLocked(exe)
+	}
+}
+
+func (s *AppStore) setMCPChannelConfigLocked(exe string) {
+	if config, err := host.BuildGenericMCPConfig(s.paths.Core, exe); err == nil {
+		s.snap.MCPChannel.Command, s.snap.MCPChannel.Args, s.snap.MCPChannel.Snippet = config.Command, config.Args, config.Snippet
+	}
 }
 
 func (s *AppStore) setMCPStateLocked(client host.MCPClient, value MCPState) {

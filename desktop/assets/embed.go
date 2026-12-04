@@ -13,3 +13,9 @@ var TrayPaused []byte
 
 //go:embed app.png
 var AppIcon []byte
+
+//go:embed brand-mark.svg
+var BrandMarkLight []byte
+
+//go:embed brand-mark-dark.svg
+var BrandMarkDark []byte

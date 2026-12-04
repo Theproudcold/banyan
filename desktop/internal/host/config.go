@@ -21,6 +21,23 @@ const (
 	Control Mode = "control"
 )
 
+type ThemeMode string
+
+const (
+	ThemeSystem ThemeMode = "system"
+	ThemeLight  ThemeMode = "light"
+	ThemeDark   ThemeMode = "dark"
+)
+
+func NormalizeTheme(mode ThemeMode) ThemeMode {
+	switch mode {
+	case ThemeLight, ThemeDark:
+		return mode
+	default:
+		return ThemeSystem
+	}
+}
+
 type DesktopConfig struct {
 	SchemaVersion  int          `json:"schema_version"`
 	Mode           Mode         `json:"mode"`
@@ -29,6 +46,7 @@ type DesktopConfig struct {
 	LocalWorker    bool         `json:"local_worker"`
 	StartOnLogin   bool         `json:"start_on_login"`
 	StartMinimized bool         `json:"start_minimized"`
+	Theme          ThemeMode    `json:"theme,omitempty"`
 	Window         WindowBounds `json:"window"`
 }
 
@@ -132,7 +150,7 @@ func (p Paths) Load() (config.Config, DesktopConfig, error) {
 }
 
 func (p Paths) LoadDesktop() (DesktopConfig, error) {
-	defaults := DesktopConfig{SchemaVersion: 1, CloseToTray: true, LocalWorker: true}
+	defaults := DesktopConfig{SchemaVersion: 1, CloseToTray: true, LocalWorker: true, Theme: ThemeSystem}
 	desktop := defaults
 	raw, err := os.ReadFile(p.Desktop)
 	if errors.Is(err, os.ErrNotExist) {
@@ -148,6 +166,7 @@ func (p Paths) LoadDesktop() (DesktopConfig, error) {
 	if err != nil {
 		return defaults, fmt.Errorf("无法读取桌面配置 %s：%w", p.Desktop, err)
 	}
+	desktop.Theme = NormalizeTheme(desktop.Theme)
 	return desktop, nil
 }
 

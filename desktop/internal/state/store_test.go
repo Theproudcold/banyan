@@ -141,6 +141,7 @@ func TestPhase2SubmissionSelectionAndArtifacts(t *testing.T) {
 }
 
 func TestPhase2ReloadPluginsAndSaveSettings(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
 	paths, _ := host.ConfigPaths(filepath.Join(t.TempDir(), "banyan.json"))
 	s := New(paths, nil)
 	defer s.Close()
@@ -340,6 +341,22 @@ func TestSubmitAgentAndRefreshNodeCapabilities(t *testing.T) {
 	}
 }
 
+func TestStatusAppliesHubAndNodeIdentity(t *testing.T) {
+	s := &AppStore{snap: AppSnapshot{Prefs: host.DesktopConfig{Mode: host.Control}}}
+	status := hub.Status{
+		HubName: "test-hub",
+		Nodes:   []protocol.NodeInfo{{NodeID: "runner", RemoteAddr: "192.0.2.10"}},
+	}
+	s.applyStatusLocked(status, nil, host.LocalRuntimeStatus{})
+	if s.snap.HubName != status.HubName || len(s.snap.Nodes) != 1 || s.snap.Nodes[0].RemoteAddr != status.Nodes[0].RemoteAddr {
+		t.Fatalf("snapshot identity: Hub %q, nodes %+v", s.snap.HubName, s.snap.Nodes)
+	}
+	s.applyStatusLocked(hub.Status{}, nil, host.LocalRuntimeStatus{})
+	if s.snap.HubName != status.HubName {
+		t.Fatalf("status without a Hub name cleared the known name: %q", s.snap.HubName)
+	}
+}
+
 func TestControlPairingAndReset(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Token, cfg.DataDir, cfg.NodeName = "test-credential", t.TempDir(), "测试主机"
@@ -405,10 +422,10 @@ func TestFirstLaunchFindsCLIConfigAndRespectsReset(t *testing.T) {
 	s := New(paths, nil)
 	t.Cleanup(s.Close)
 	snap := waitConnected(t, s)
-	if !snap.Prefs.Onboarded || snap.Prefs.Mode != host.Control || snap.Prefs.LocalWorker || snap.HubURL != address {
+	if !snap.Prefs.Onboarded || snap.Prefs.Mode != host.Host || snap.Prefs.LocalWorker || !snap.Runtime.ExternalHub || snap.HubURL != address {
 		t.Fatalf("unexpected auto-connected state: %+v", snap)
 	}
-	assertDesktopConfig(t, paths, address, cfg.Token, host.Control)
+	assertDesktopConfig(t, paths, address, cfg.Token, host.Host)
 	assertFileBytes(t, external, original)
 
 	s.Reset()
@@ -426,7 +443,7 @@ func TestFirstLaunchUsesExplicitConfigWithoutRewritingIt(t *testing.T) {
 	s := New(paths, nil)
 	t.Cleanup(s.Close)
 	snap := waitConnected(t, s)
-	if !snap.Prefs.Onboarded || snap.Prefs.Mode != host.Control || snap.Prefs.LocalWorker || snap.HubURL != cfg.HubURL {
+	if !snap.Prefs.Onboarded || snap.Prefs.Mode != host.Host || snap.Prefs.LocalWorker || !snap.Runtime.ExternalHub || snap.HubURL != cfg.HubURL {
 		t.Fatalf("unexpected auto-connected state: %+v", snap)
 	}
 	_, prefs, err := paths.Load()
@@ -444,7 +461,7 @@ func TestFirstLaunchStaysConnectedWhenSavingFails(t *testing.T) {
 	s := New(paths, log.New(&logs, "", 0))
 	t.Cleanup(s.Close)
 	snap := waitConnected(t, s)
-	if !snap.Prefs.Onboarded || snap.Prefs.Mode != host.Control || !strings.Contains(logs.String(), "无法保存自动连接配置") {
+	if !snap.Prefs.Onboarded || snap.Prefs.Mode != host.Host || !strings.Contains(logs.String(), "无法保存自动连接配置") {
 		t.Fatalf("connection or logging was lost after saving failed: %+v, %s", snap, logs.String())
 	}
 	assertFileBytes(t, paths.Core, original)
@@ -490,12 +507,12 @@ func TestFirstLaunchUsesEnvironmentWhenAllowed(t *testing.T) {
 	s := New(paths, nil)
 	t.Cleanup(s.Close)
 	waitConnected(t, s)
-	assertDesktopConfig(t, paths, cfg.HubURL, cfg.Token, host.Control)
+	assertDesktopConfig(t, paths, cfg.HubURL, cfg.Token, host.Host)
 }
 
 func TestHostOnboardingAttachesToExistingHub(t *testing.T) {
-	for _, mode := range []host.Mode{host.Control, host.Worker} {
-		t.Run(string(mode), func(t *testing.T) {
+	for name, worker := range map[string]bool{"scheduler only": false, "local worker": true} {
+		t.Run(name, func(t *testing.T) {
 			paths, cfg := testConfigPaths(t), testExistingHub(t)
 			external := filepath.Join(t.TempDir(), "banyan.json")
 			cfg.HubURL = strings.Replace(cfg.HubURL, "127.0.0.1", "localhost", 1)
@@ -507,10 +524,9 @@ func TestHostOnboardingAttachesToExistingHub(t *testing.T) {
 			s := New(paths, nil)
 			t.Cleanup(s.Close)
 			assertOnboarding(t, waitSnapshot(t, s, func(s AppSnapshot) bool { return s.Ready && !s.Busy }))
-			worker := mode == host.Worker
 			s.Connect(ConnectionInput{Mode: host.Host, ListenAddr: cfg.ListenAddr, LocalWorker: worker, NodeName: "桌面设备"})
 			snap := waitConnected(t, s)
-			if !snap.Prefs.Onboarded || snap.Prefs.Mode != mode || snap.Prefs.LocalWorker != worker || snap.Runtime.HubRunning ||
+			if !snap.Prefs.Onboarded || snap.Prefs.Mode != host.Host || snap.Prefs.LocalWorker != worker || !snap.Runtime.HubRunning || !snap.Runtime.ExternalHub ||
 				snap.Runtime.WorkerRunning != worker || snap.HubURL != cfg.HubURL || snap.NodeName != "桌面设备" {
 				t.Fatalf("unexpected attached state: %+v", snap)
 			}
@@ -519,7 +535,7 @@ func TestHostOnboardingAttachesToExistingHub(t *testing.T) {
 					t.Fatalf("worker did not register: %+v", snap.Nodes)
 				}
 			}
-			assertDesktopConfig(t, paths, cfg.HubURL, cfg.Token, mode)
+			assertDesktopConfig(t, paths, cfg.HubURL, cfg.Token, host.Host)
 			assertFileBytes(t, external, original)
 		})
 	}
@@ -558,10 +574,17 @@ func TestHostOnboardingReportsOccupiedPort(t *testing.T) {
 }
 
 func TestOnboardedHostAttachesWithoutChangingSavedMode(t *testing.T) {
-	for _, mode := range []host.Mode{host.Control, host.Worker} {
-		t.Run(string(mode), func(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	for name, worker := range map[string]bool{"scheduler only": false, "local worker": true} {
+		t.Run(name, func(t *testing.T) {
 			paths, cfg := testConfigPaths(t), testExistingHub(t)
-			worker := mode == host.Worker
+			external := filepath.Join(t.TempDir(), "banyan.json")
+			original := writeCoreFixture(t, external, cfg)
+			paths.ExistingConfigs = []string{external}
+			cfg.Token = "stale-test-token"
+			cfg.NodeName = "桌面主机"
+			cfg.Agents = map[string]config.AgentConfig{"claude": {Bin: "claude-override"}}
+			cfg.Plugins = []config.PluginConfig{{Name: "docker", Command: "docker"}}
 			prefs := host.DesktopConfig{SchemaVersion: 1, Mode: host.Host, Onboarded: true, LocalWorker: worker}
 			if err := paths.Save(cfg, prefs); err != nil {
 				t.Fatal(err)
@@ -573,10 +596,36 @@ func TestOnboardedHostAttachesWithoutChangingSavedMode(t *testing.T) {
 			s := New(paths, nil)
 			t.Cleanup(s.Close)
 			snap := waitConnected(t, s)
-			if snap.Prefs.Mode != mode || snap.Prefs.LocalWorker != worker || snap.Runtime.HubRunning || snap.Runtime.WorkerRunning != worker {
+			if snap.Prefs.Mode != host.Host || snap.Prefs.LocalWorker != worker || !snap.Runtime.HubRunning ||
+				!snap.Runtime.ExternalHub || snap.Runtime.WorkerRunning != worker || snap.NodeName != cfg.NodeName ||
+				snap.ListenAddr != cfg.ListenAddr || snap.Settings.WorkspaceRoot != cfg.WorkspaceRoot ||
+				snap.Settings.Agents["claude"].Bin != "claude-override" {
 				t.Fatalf("unexpected effective runtime: %+v", snap)
 			}
 			assertFileBytes(t, paths.Desktop, raw)
+			s.RestartLocal()
+			restarted := waitConnected(t, s)
+			if !restarted.Runtime.ExternalHub || restarted.Runtime.WorkerRunning != worker {
+				t.Fatalf("restart changed the external runtime: %+v", restarted.Runtime)
+			}
+			settings := restarted.Settings
+			settings.NodeName = "已更新设备名"
+			s.SaveSettings(FullSettings{CoreSettings: settings})
+			saved := waitConnected(t, s)
+			if !saved.Runtime.ExternalHub || saved.NodeName != settings.NodeName || saved.HubName != snap.HubName {
+				t.Fatalf("settings changed the external Hub identity: %+v", saved)
+			}
+			if worker {
+				s.ApplyPlugins(map[string]bool{"docker": true})
+				updated := waitSnapshot(t, s, func(s AppSnapshot) bool {
+					node, _ := s.LocalNode()
+					return !s.Busy && (s.Notice.Error || node.Online && strings.Contains(strings.Join(node.Plugins, ","), "docker"))
+				})
+				if updated.Notice.Error || updated.Prefs.Mode != host.Host || !updated.Runtime.ExternalHub {
+					t.Fatalf("plugin reload changed the external runtime: %+v", updated)
+				}
+			}
+			assertFileBytes(t, external, original)
 		})
 	}
 }

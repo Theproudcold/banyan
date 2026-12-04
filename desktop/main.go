@@ -61,7 +61,8 @@ func runMCP(path string, explicit bool) error {
 	}
 	cfg.HubURL = cmp.Or(os.Getenv("BANYAN_HUB_URL"), cfg.HubURL)
 	cfg.Token = cmp.Or(os.Getenv("BANYAN_TOKEN"), cfg.Token)
-	server, err := mcp.New(cfg.HubURL, cfg.Token, os.Stderr)
+	cfg.TLSCA = cmp.Or(os.Getenv("BANYAN_TLS_CA"), cfg.TLSCA)
+	server, err := mcp.NewWithTLS(cfg.HubURL, cfg.Token, cfg.TLSCA, os.Stderr)
 	if err != nil {
 		return fmt.Errorf("无法启动 MCP 服务，请检查主机地址与 Token：%w", err)
 	}
@@ -116,6 +117,7 @@ func runGUI(paths host.Paths) error {
 		}
 		app = ui.New(store, exit, loginSetter(paths.Core))
 		prefs, _ := paths.LoadDesktop()
+		mygo.Theme.SetSource(ui.ThemeSource(prefs.Theme))
 		areas := windowWorkAreas()
 		bounds := host.ClampWindowBounds(prefs.Window, areas)
 		var position *mygo.Point
@@ -126,9 +128,9 @@ func runGUI(paths host.Paths) error {
 			Title: "Banyan", Width: bounds.Width, Height: bounds.Height, Position: position, Maximized: bounds.Maximized,
 			MinWidth: host.MinWindowWidth, MinHeight: host.MinWindowHeight,
 			TitleBarStyle:   mygo.TitleBarHiddenInset,
-			BackgroundColor: theme.PageHex, Hidden: true, Content: native.View(app.View),
+			BackgroundColor: theme.WindowBackground, Hidden: true, Content: native.View(app.View),
 		})
-		window.SetWindowButtonsTheme(mygo.ThemeLight)
+		window.SetWindowButtonsTheme(ui.ThemeSource(prefs.Theme))
 		saveWindow = trackWindow(window, store, bounds)
 		if err := window.SetIcon(assets.AppIcon); err != nil {
 			logger.Printf("应用图标加载失败：%v", err)

@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"banyan/internal/procutil"
 	"banyan/internal/protocol"
@@ -51,6 +54,8 @@ type MCPClientStatus struct {
 	Client                         MCPClient
 	Path, Command, CorePath, Error string
 	Exists, Configured, Matches    bool
+	Detected                       bool
+	MismatchReason                 string
 }
 
 type MCPInstallResult struct {
@@ -109,33 +114,78 @@ func DetectMCPClients(coreConfigPath, exePath string) []MCPClientStatus {
 }
 
 func InspectMCP(client MCPClient, path, core, exe string) MCPClientStatus {
+	defaultPath := defaultMCPPath(client)
+	useDefault := path == "" || defaultPath != "" && sameConfigPath(path, defaultPath)
 	if path == "" {
-		path = defaultMCPPath(client)
+		path = defaultPath
 	}
 	status := MCPClientStatus{Client: client, Path: path}
 	if path == "" {
 		status.Error = "无法定位配置文件，请手动选择"
+		status.Detected = useDefault && detectMCPTool(client, defaultPath)
 		return status
 	}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
+		status.Detected = useDefault && detectMCPTool(client, defaultPath)
 		return status
 	}
 	var entry mcpEntry
 	if err == nil {
-		status.Exists = true
+		status.Exists, status.Detected = true, true
 		entry, status.Configured, err = inspectEntry(client, raw)
+	} else if _, statErr := os.Stat(path); statErr == nil {
+		status.Exists, status.Detected = true, true
+	} else {
+		status.Detected = useDefault && detectMCPTool(client, defaultPath)
 	}
 	if err != nil {
 		status.Error = fmt.Sprintf("无法读取接入配置：%v", err)
-		return status
 	}
 	status.Command = entry.Command
-	if len(entry.Args) == 3 && entry.Args[0] == "--mcp" && entry.Args[1] == "--config" {
-		status.CorePath = entry.Args[2]
+	for i := 0; i < len(entry.Args); i++ {
+		arg := entry.Args[i]
+		if arg == "--config" && i+1 < len(entry.Args) {
+			i++
+			status.CorePath = entry.Args[i]
+		} else if value, ok := strings.CutPrefix(arg, "--config="); ok {
+			status.CorePath = value
+		}
 	}
-	status.Matches = status.Configured && equalPath(status.Command, exe) && equalPath(status.CorePath, core)
+	if status.Configured {
+		switch {
+		case !equalPath(status.Command, exe):
+			status.MismatchReason = "Banyan 程序路径已变更"
+		case !equalPath(status.CorePath, core):
+			status.MismatchReason = "内核配置路径已变更"
+		case len(entry.Args) != 3 || entry.Args[0] != "--mcp" || entry.Args[1] != "--config":
+			status.MismatchReason = "启动参数待更新"
+		default:
+			status.Matches = true
+		}
+	}
 	return status
+}
+
+var lookPathMCP = exec.LookPath
+
+func detectMCPTool(client MCPClient, defaultPath string) bool {
+	if defaultPath != "" {
+		dir := filepath.Dir(defaultPath)
+		if client == ClaudeCode {
+			dir = filepath.Join(dir, ".claude")
+		}
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	switch client {
+	case Codex, ClaudeCode, GeminiCLI, Cursor:
+		_, err := lookPathMCP(string(client))
+		return err == nil
+	default:
+		return false
+	}
 }
 
 func equalPath(a, b string) bool {
@@ -212,11 +262,8 @@ func inspectEntry(client MCPClient, raw []byte) (entry mcpEntry, configured bool
 			return entry, false, err
 		}
 		if value, ok := servers["banyan"]; ok {
-			var decoded *mcpEntry
-			if err := json.Unmarshal(value, &decoded); err != nil || decoded == nil {
-				return entry, true, fmt.Errorf("%s 的 Banyan 条目格式有误", label)
-			}
-			return *decoded, true, nil
+			entry, err := decodeJSONMCPEntry(label, value)
+			return entry, true, err
 		}
 		return entry, false, nil
 	case Codex:
@@ -230,16 +277,93 @@ func inspectEntry(client MCPClient, raw []byte) (entry mcpEntry, configured bool
 	}
 }
 
+func decodeJSONMCPEntry(label string, value json.RawMessage) (mcpEntry, error) {
+	var entry *mcpEntry
+	if err := json.Unmarshal(value, &entry); err != nil || entry == nil {
+		return mcpEntry{}, fmt.Errorf("%s 的 Banyan 条目格式有误", label)
+	}
+	return *entry, nil
+}
+
 func MCPConfigSnippet(client MCPClient, core, exe string) (string, error) {
 	entry := entryFor(core, exe)
 	switch client {
 	case Antigravity, ClaudeCode, GeminiCLI, Cursor:
-		raw, err := json.MarshalIndent(map[string]any{"mcpServers": map[string]mcpEntry{"banyan": entry}}, "", "  ")
-		return string(raw) + "\n", err
+		return jsonMCPSnippet(entry)
 	case Codex:
 		return "[mcp_servers.banyan]\n" + tomlEntry(entry, "\n"), nil
 	default:
 		return "", errors.New("无法识别接入工具")
+	}
+}
+
+func jsonMCPSnippet(entry mcpEntry) (string, error) {
+	raw, err := json.MarshalIndent(map[string]any{"mcpServers": map[string]mcpEntry{"banyan": entry}}, "", "  ")
+	return string(raw) + "\n", err
+}
+
+type GenericMCPConfig struct {
+	Command string
+	Args    []string
+	Snippet string
+}
+
+func BuildGenericMCPConfig(core, exe string) (GenericMCPConfig, error) {
+	if core == "" || exe == "" {
+		return GenericMCPConfig{}, errors.New("配置文件或程序路径为空")
+	}
+	entry := entryFor(core, exe)
+	snippet, err := jsonMCPSnippet(entry)
+	return GenericMCPConfig{Command: entry.Command, Args: entry.Args, Snippet: snippet}, err
+}
+
+func MCPCLICommand(client MCPClient, core, exe string) string {
+	if core == "" || exe == "" {
+		return ""
+	}
+	var prefix string
+	switch client {
+	case ClaudeCode:
+		prefix = "claude mcp add --scope user banyan -- "
+	case Codex:
+		prefix = "codex mcp add banyan -- "
+	case GeminiCLI:
+		prefix = "gemini mcp add --scope user banyan "
+	default:
+		return ""
+	}
+	return prefix + quoteMCPArgument(exe) + " --mcp --config " + quoteMCPArgument(core)
+}
+
+func quoteMCPArgument(path string) string {
+	if strings.IndexFunc(path, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("._-/:\\", r)
+	}) == -1 && !strings.Contains(path, "\\") {
+		return path
+	}
+	// Ordinary quoted paths work across shells. Escape interpolation for
+	// PowerShell on Windows and for POSIX shells on other platforms.
+	if runtime.GOOS == "windows" {
+		path = strings.NewReplacer("`", "``", "$", "`$", "\"", "`\"", "“", "`“", "”", "`”").Replace(path)
+	} else {
+		path = strings.NewReplacer("\\", "\\\\", "`", "\\`", "$", "\\$", "\"", "\\\"", "!", "\"'!'\"").Replace(path)
+	}
+	return "\"" + path + "\""
+}
+
+func ShortenHomePath(path string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(path) {
+		return path
+	}
+	relative, err := filepath.Rel(home, path)
+	switch {
+	case err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)):
+		return path
+	case relative == ".":
+		return "~"
+	default:
+		return filepath.Join("~", relative)
 	}
 }
 
@@ -257,26 +381,10 @@ func InstallMCP(client MCPClient, targetPath, coreConfigPath, exePath string) (M
 
 func installMCP(client MCPClient, target, core, exe string) (MCPInstallResult, error) {
 	var result MCPInstallResult
-	label := jsonMCPLabel(client)
-	if label == "" && client != Codex {
-		return result, errors.New("无法识别接入工具")
-	}
-	if target == "" {
-		target = defaultMCPPath(client)
-	}
-	if target == "" || core == "" || exe == "" {
+	if core == "" || exe == "" {
 		return result, errors.New("配置文件或程序路径为空")
 	}
 	var err error
-	target, err = filepath.Abs(target)
-	if err != nil {
-		return result, err
-	}
-	if resolved, err := filepath.EvalSymlinks(target); err == nil {
-		target = resolved
-	} else if _, statErr := os.Lstat(target); statErr == nil {
-		return result, fmt.Errorf("无法解析目标路径：%w", err)
-	}
 	core, err = filepath.Abs(core)
 	if err != nil {
 		return result, err
@@ -285,12 +393,9 @@ func installMCP(client MCPClient, target, core, exe string) (MCPInstallResult, e
 	if err != nil {
 		return result, err
 	}
-	backup := target + ".banyan.bak"
-	if equalPath(target, core) || equalPath(target, exe) ||
-		equalPath(target, filepath.Join(filepath.Dir(core), "desktop.json")) ||
-		equalPath(backup, core) || equalPath(backup, exe) ||
-		equalPath(backup, filepath.Join(filepath.Dir(core), "desktop.json")) {
-		return result, errors.New("请选择接入工具自己的配置文件")
+	target, err = mcpTarget(client, target, core, exe, filepath.Join(filepath.Dir(core), "desktop.json"))
+	if err != nil {
+		return result, err
 	}
 	result.Path = target
 	old, err := os.ReadFile(target)
@@ -298,6 +403,7 @@ func installMCP(client MCPClient, target, core, exe string) (MCPInstallResult, e
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return result, err
 	}
+	label := jsonMCPLabel(client)
 	input := old
 	if !exists && label != "" {
 		input = []byte("{}")
@@ -324,6 +430,118 @@ func installMCP(client MCPClient, target, core, exe string) (MCPInstallResult, e
 			return result, err
 		}
 	}
+	return commitMCP(client, result, old, updated, exists, &entry)
+}
+
+func UninstallMCP(client MCPClient, targetPath string) (MCPInstallResult, error) {
+	return (Paths{}).UninstallMCP(client, targetPath)
+}
+
+// UninstallMCP also protects the active desktop and core paths when they
+// differ from the default locations.
+func (p Paths) UninstallMCP(client MCPClient, targetPath string) (MCPInstallResult, error) {
+	installMCPMu.Lock()
+	defer installMCPMu.Unlock()
+	result, err := uninstallMCP(client, targetPath, p)
+	if err != nil {
+		return result, fmt.Errorf("无法移除接入配置：%w", err)
+	}
+	return result, nil
+}
+
+func uninstallMCP(client MCPClient, target string, paths Paths) (MCPInstallResult, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return MCPInstallResult{}, err
+	}
+	defaults, _ := ConfigPaths("")
+	protected := []string{exe, paths.Core, paths.Desktop, defaults.Core, defaults.Desktop}
+	if paths.Core != "" {
+		protected = append(protected, filepath.Join(filepath.Dir(paths.Core), "desktop.json"))
+	}
+	protected = append(protected, defaults.ExistingConfigs...)
+	protected = append(protected, paths.ExistingConfigs...)
+	target, err = mcpTarget(client, target, protected...)
+	if err != nil {
+		return MCPInstallResult{}, err
+	}
+	result := MCPInstallResult{Path: target}
+	old, err := os.ReadFile(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return result, nil
+	}
+	if err != nil {
+		return result, err
+	}
+	var updated []byte
+	if client == Codex {
+		doc, err := parseTOML(old)
+		if err != nil {
+			return result, err
+		}
+		if _, _, err := doc.entry(); err != nil {
+			return result, err
+		}
+		updated, err = doc.remove()
+		if err != nil {
+			return result, err
+		}
+		if bytes.Equal(updated, old) {
+			return result, nil
+		}
+	} else {
+		label := jsonMCPLabel(client)
+		root, servers, err := parseJSONMCPServers(label, old)
+		if err != nil {
+			return result, err
+		}
+		entry, configured := servers["banyan"]
+		if !configured {
+			return result, nil
+		}
+		if _, err := decodeJSONMCPEntry(label, entry); err != nil {
+			return result, err
+		}
+		delete(servers, "banyan")
+		root["mcpServers"], _ = json.Marshal(servers)
+		updated, _ = json.MarshalIndent(root, "", "  ")
+		updated = append(updated, '\n')
+	}
+	return commitMCP(client, result, old, updated, true, nil)
+}
+
+func mcpTarget(client MCPClient, target string, protected ...string) (string, error) {
+	if jsonMCPLabel(client) == "" && client != Codex {
+		return "", errors.New("无法识别接入工具")
+	}
+	if target == "" {
+		target = defaultMCPPath(client)
+	}
+	if target == "" {
+		return "", errors.New("配置文件路径为空")
+	}
+	target, err := filepath.Abs(target)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(target); err == nil {
+		target = resolved
+	} else if _, statErr := os.Lstat(target); !errors.Is(statErr, os.ErrNotExist) {
+		return "", fmt.Errorf("无法解析目标路径：%w", err)
+	} else if parent, err := filepath.EvalSymlinks(filepath.Dir(target)); err == nil {
+		target = filepath.Join(parent, filepath.Base(target))
+	}
+	for _, path := range protected {
+		if path != "" && (sameConfigPath(target, path) || sameConfigPath(target+".banyan.bak", path)) {
+			return "", errors.New("请选择接入工具自己的配置文件")
+		}
+	}
+	return target, nil
+}
+
+// A nil entry requires the staged config to contain no Banyan entry.
+func commitMCP(client MCPClient, result MCPInstallResult, old, updated []byte, exists bool, entry *mcpEntry) (MCPInstallResult, error) {
+	target := result.Path
 	temp, err := stage(target, updated)
 	if err != nil {
 		return result, err
@@ -334,7 +552,8 @@ func installMCP(client MCPClient, target, core, exe string) (MCPInstallResult, e
 		return result, err
 	}
 	installed, ok, err := inspectEntry(client, staged)
-	if err != nil || !ok || installed.Command != entry.Command || strings.Join(installed.Args, "\x00") != strings.Join(entry.Args, "\x00") {
+	if err != nil || ok != (entry != nil) ||
+		entry != nil && (installed.Command != entry.Command || !slices.Equal(installed.Args, entry.Args)) {
 		return result, errors.Join(errors.New("临时配置校验失败，原文件已保留"), err)
 	}
 	current, err := os.ReadFile(target)
@@ -342,6 +561,7 @@ func installMCP(client MCPClient, target, core, exe string) (MCPInstallResult, e
 		return result, errors.New("配置文件已在其他程序中更改，请重试")
 	}
 	if exists {
+		backup := target + ".banyan.bak"
 		if err := replaceFile(backup, old); err != nil {
 			return result, fmt.Errorf("备份失败：%w", err)
 		}

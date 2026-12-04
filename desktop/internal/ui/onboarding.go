@@ -46,7 +46,7 @@ func (a *App) onboarding(c *native.Context, snap state.AppSnapshot) {
 				native.Row(c).AlignItems(native.Stretch).Gap(theme.Space3).Children(func() {
 					a.roleCard(c, snap, host.Host, "在这台电脑调度并执行任务")
 					a.roleCard(c, snap, host.Worker, "加入已有主机，分担任务执行")
-					a.roleCard(c, snap, host.Control, "查看设备与任务，远程控制主机")
+					a.roleCard(c, snap, host.Control, "连接已有主机，管理设备与任务")
 				})
 				if a.form.mode != "" {
 					card(c.Key(a.form.mode)).FillWidth().Children(func() {
@@ -76,6 +76,9 @@ func (a *App) onboarding(c *native.Context, snap state.AppSnapshot) {
 					switch a.form.mode {
 					case host.Host:
 						label = "启动主机"
+						if snap.Runtime.ExternalHub && a.editingRole {
+							label = "连接本机主机"
+						}
 					case host.Worker:
 						label = "加入主机"
 					case host.Control:
@@ -99,8 +102,12 @@ func (a *App) onboarding(c *native.Context, snap state.AppSnapshot) {
 							a.form.submitted, a.form.submittedAt = true, snap.Revision
 							a.store.Connect(input)
 						}
-						if a.editingRole && (snap.Runtime.HubRunning || snap.Runtime.WorkerRunning) {
-							a.confirm("切换角色或连接", "切换后会重启本机服务，正在执行的本机任务将被取消。", "继续切换", submit)
+						if a.editingRole && (snap.Runtime.HubRunning && !snap.Runtime.ExternalHub || snap.Runtime.WorkerRunning) {
+							message := "切换后会重启本机服务，正在执行的本机任务将被取消。"
+							if snap.Runtime.ExternalHub {
+								message = "切换后，正在执行的本机任务将被取消。"
+							}
+							a.confirm("切换角色或连接", message, "继续切换", submit)
 						} else {
 							submit()
 						}
@@ -122,18 +129,18 @@ func (a *App) roleCard(c *native.Context, snap state.AppSnapshot, mode host.Mode
 	}
 	panel := rowButton(c.Key(mode), modeLabel(mode), snap.Busy).Width(0).Grow(1).MinWidth(0).
 		Padding(theme.Space4).Radius(theme.Card).AlignItems(native.Start).Checked(selected)
-	hoverSurface(panel, theme.Surface, theme.Line, selected, snap.Busy)
+	hoverSurface(c, panel, paletteOf(c).Surface, paletteOf(c).Line, selected, snap.Busy)
 	panel.Children(func() {
 		native.Column(c).Grow(1).MinWidth(0).Gap(theme.Space2).Children(func() {
 			native.Row(c).Justify(native.SpaceBetween).AlignItems(native.Center).Children(func() {
 				native.Icon(c, icon).Size(32, 32).Padding(8).Radius(theme.Control).
-					Background(theme.SageTint).TextColor(theme.Forest)
+					Background(paletteOf(c).SageTint).TextColor(paletteOf(c).Forest)
 				if selected {
 					native.Icon(c, iconCheck).Size(22, 22).Padding(4).Radius(theme.Badge).
-						Background(theme.Forest).TextColor(theme.Surface).Label("已选中")
+						Background(paletteOf(c).Forest).TextColor(paletteOf(c).Surface).Label("已选中")
 				}
 			})
-			subheading(c, modeLabel(mode)).TextColor(rowTitleColor(selected))
+			subheading(c, modeLabel(mode)).TextColor(rowTitleColor(c, selected))
 			muted(c, description)
 		})
 	})
@@ -178,11 +185,11 @@ func (a *App) remoteFields(c *native.Context, snap state.AppSnapshot) {
 					selected := a.form.address == match.Address
 					row := rowButton(c.Key(match.Address), match.HubName+" · "+match.Host, snap.Busy).
 						Checked(selected).MinHeight(52).Padding(4, theme.Space3).Gap(theme.Space3)
-					hoverSurface(row, theme.Surface, theme.Line, selected, snap.Busy)
+					hoverSurface(c, row, paletteOf(c).Surface, paletteOf(c).Line, selected, snap.Busy)
 					row.Children(func() {
-						native.Icon(c, iconHost).Size(16, 16).TextColor(theme.Forest)
+						native.Icon(c, iconHost).Size(16, 16).TextColor(paletteOf(c).Forest)
 						native.Column(c).Grow(1).MinWidth(0).Children(func() {
-							text(c, match.HubName).TextColor(rowTitleColor(selected)).FontWeight(550).MaxLines(1)
+							text(c, match.HubName).TextColor(rowTitleColor(c, selected)).FontWeight(550).MaxLines(1)
 							muted(c, match.Host).MaxLines(1)
 						})
 						badge(c, fmt.Sprintf("%d 台在线", match.OnlineNodes), good)

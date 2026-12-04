@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"banyan/desktop/assets"
+	"banyan/desktop/internal/host"
 	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
 	"banyan/internal/protocol"
@@ -36,8 +37,9 @@ var navigation = []struct {
 type App struct {
 	store                                    *state.AppStore
 	window                                   *mygo.Window
-	colors                                   *native.Theme
-	mark                                     native.ImageSource
+	lightColors, darkColors                  *native.Theme
+	appliedTheme                             host.ThemeMode
+	markLight, markDark                      *native.SVG
 	page                                     page
 	form                                     connectionForm
 	editingRole                              bool
@@ -67,8 +69,56 @@ type App struct {
 }
 
 func New(store *state.AppStore, exit func(), setLogin func(bool) error) *App {
-	mark, _ := native.DecodeImage(assets.AppIcon)
-	return &App{store: store, colors: theme.Native(), mark: mark, page: nodesPage, exit: exit, setLogin: setLogin}
+	return &App{store: store, lightColors: theme.NativeFor(false), darkColors: theme.NativeFor(true),
+		markLight: native.MustParseSVG(assets.BrandMarkLight), markDark: native.MustParseSVG(assets.BrandMarkDark),
+		page: nodesPage, exit: exit, setLogin: setLogin}
+}
+
+func ThemeSource(mode host.ThemeMode) mygo.ThemeSource {
+	switch mode {
+	case host.ThemeLight:
+		return mygo.ThemeLight
+	case host.ThemeDark:
+		return mygo.ThemeDark
+	default:
+		return mygo.ThemeSystem
+	}
+}
+
+func resolveDark(c *native.Context, mode host.ThemeMode) bool {
+	switch mode {
+	case host.ThemeLight:
+		return false
+	case host.ThemeDark:
+		return true
+	default:
+		return c.Theme().Dark
+	}
+}
+
+func paletteOf(c *native.Context) theme.Palette { return theme.For(c.Theme().Dark) }
+
+func (a *App) nativeTheme(dark bool) *native.Theme {
+	if dark {
+		return a.darkColors
+	}
+	return a.lightColors
+}
+
+func (a *App) syncTheme(mode host.ThemeMode) {
+	mode = host.NormalizeTheme(mode)
+	if a.window == nil || a.appliedTheme == mode {
+		return
+	}
+	a.appliedTheme = mode
+	source := ThemeSource(mode)
+	mygo.Theme.SetSource(source)
+	a.window.SetWindowButtonsTheme(source)
+}
+
+func (a *App) setTheme(mode host.ThemeMode) {
+	a.store.SetTheme(mode)
+	a.syncTheme(mode)
 }
 
 func (a *App) Attach(ctx context.Context, window *mygo.Window, tray *Tray, trayFailed bool) {
@@ -76,6 +126,9 @@ func (a *App) Attach(ctx context.Context, window *mygo.Window, tray *Tray, trayF
 	first := true
 	update := func() {
 		snap := a.store.Snapshot()
+		if snap.Ready {
+			a.syncTheme(snap.Prefs.Theme)
+		}
 		if tray != nil {
 			tray.Sync(snap)
 		}
@@ -111,14 +164,14 @@ func (a *App) Show() {
 }
 
 func (a *App) View(c *native.Context) {
-	c.SetTheme(a.colors)
+	snap := a.store.Snapshot()
+	c.SetTheme(a.nativeTheme(resolveDark(c, snap.Prefs.Theme)))
 	if a.exiting {
 		native.Column(c).Fill().DragWindow().AlignItems(native.Center).Justify(native.Center).Children(func() {
 			busyLine(c, "正在停止本机服务…")
 		})
 		return
 	}
-	snap := a.store.Snapshot()
 	if a.toast != "" {
 		c.Toast(a.toast)
 		a.toast = ""
@@ -157,11 +210,16 @@ func (a *App) View(c *native.Context) {
 }
 
 func (a *App) brand(c *native.Context, size float32) {
+	p := paletteOf(c)
+	mark, ink := a.markLight, p.Trunk
+	if c.Theme().Dark {
+		mark, ink = a.markDark, p.Ink
+	}
 	native.Row(c).Gap(theme.Space2).Children(func() {
-		if a.mark != nil {
-			native.Image(c, a.mark).Size(size, size)
+		if mark != nil {
+			native.Image(c, mark).Size(size, size)
 		}
-		native.Text(c, "Banyan").FontSize(23).FontWeight(700).TextColor(theme.Trunk)
+		native.Text(c, "Banyan").FontSize(23).FontWeight(700).TextColor(ink)
 	})
 }
 
@@ -198,19 +256,45 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 	online, running := snap.OnlineAndRunning()
 	native.Row(c).Fill().AlignItems(native.Stretch).Children(func() {
 		native.Column(c.Key("sidebar")).Width(navWidth).Shrink(0).Gap(theme.Space2).
-			Padding(sidebarTop, theme.Space3, theme.Gap, theme.Space3).Background(theme.SidebarBg).DragWindow().Children(func() {
+			Padding(sidebarTop, theme.Space3, theme.Gap, theme.Space3).Background(paletteOf(c).SidebarBg).DragWindow().Children(func() {
 			a.brand(c, 34)
-			muted(c, modeLabel(snap.Prefs.Mode)).Padding(0, theme.Space2)
+			roleText := activeModeLabel(snap)
+			roleIcon := iconHost
+			switch snap.Prefs.Mode {
+			case host.Worker:
+				roleIcon = iconWorker
+			case host.Control:
+				roleIcon = iconControl
+			}
+			palette := paletteOf(c)
+			roleEnabled := !snap.Busy && !snap.Submitting
+			roleButton := native.ButtonBase(c.Key("role-switch")).Label(roleText).Role(native.RoleButton).
+				FillWidth().MinHeight(34).Padding(6, 10).Gap(6).Radius(theme.Control).AlignItems(native.Center).
+				Shrink(0).Disabled(!roleEnabled).Tooltip("切换角色或连接")
+			if roleEnabled {
+				roleButton.Cursor(native.CursorPointer)
+			}
+			hoverSurface(c, roleButton, palette.Surface, palette.Line, false, !roleEnabled)
+			roleButton.Children(func() {
+				native.Icon(c, roleIcon).Size(14, 14).Shrink(0).TextColor(palette.Forest)
+				native.Text(c, roleText).FontSize(theme.Small).FontWeight(550).TextColor(palette.Ink).SingleLine()
+				native.Box(c).Grow(1).MinWidth(0)
+				native.Text(c, "切换").FontSize(12).TextColor(palette.Muted).Shrink(0).SingleLine()
+			})
+			if roleButton.Clicked() {
+				a.editConnection(snap, false)
+				c.Invalidate()
+			}
 			native.Box(c).Height(theme.Space1)
 			for _, item := range navigation {
 				selected := a.page == item.page
 				button := rowButton(c.Key(item.page), string(item.page), false).MinHeight(42).Gap(theme.Space2).Checked(selected)
-				bg, ink, accent := theme.SidebarBg, rowTitleColor(selected), theme.SidebarBg
+				bg, ink, accent := palette.SidebarBg, rowTitleColor(c, selected), palette.SidebarBg
 				switch {
 				case selected:
-					bg, accent = theme.SageTint, theme.Forest
+					bg, accent = palette.SageTint, palette.Forest
 				case button.Hovered():
-					bg = theme.SurfaceHover
+					bg = palette.SurfaceHover
 					accent = bg
 				}
 				button.Background(button.AnimateColor("nav", bg, interaction)).TextColor(ink).Children(func() {
@@ -226,8 +310,15 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 						count = running
 					}
 					if item.page == nodesPage || (item.page == jobsPage && running > 0) {
+						countInk := ink
+						if c.Theme().Dark {
+							countInk = palette.Muted
+							if selected {
+								countInk = palette.Ink
+							}
+						}
 						native.Text(c, fmt.Sprint(count)).Font(theme.Mono).FontSize(11).
-							Shrink(0).Padding(2, 5).Background(theme.Page).Radius(theme.Badge)
+							Shrink(0).Padding(2, 5).Background(palette.Page).TextColor(countInk).Radius(theme.Badge)
 					}
 					native.Box(c).Width(1).Shrink(0)
 				})
@@ -237,38 +328,12 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 				}
 			}
 			native.Box(c).Grow(1)
-			status, colors := connectionStatus(snap)
-			if snap.Connection == state.Disconnected || snap.AuthFailed {
-				hint := "重新检查主机连接"
-				if snap.AuthFailed {
-					hint = "更新连接凭据"
-				}
-				button := rowButton(c.Key("connection-status"), "重新连接", snap.Busy || snap.Submitting).
-					Shrink(0).Gap(4).Tooltip(hint)
-				button.Children(func() {
-					statusPill(c, status, colors)
-					native.Icon(c, iconArrow).Size(14, 14).TextColor(theme.Muted)
-				})
-				if button.Clicked() {
-					if snap.AuthFailed {
-						a.editConnection(snap, true)
-					} else {
-						a.navigate(settingsPage, snap)
-						a.settings.testing = true
-						a.store.TestHubConnection()
-					}
-					c.Invalidate()
-				}
-			} else {
-				native.Row(c).Shrink(0).Gap(theme.Space1).AlignItems(native.Center).Children(func() {
-					statusPill(c, status, colors)
-					if snap.Connection == state.Connecting {
-						native.Spinner(c).Size(14, 14).TextColor(theme.Forest).Label(status)
-					}
-				})
-			}
+			native.Row(c).FillWidth().Shrink(0).Gap(theme.Space1).AlignItems(native.Center).Justify(native.SpaceBetween).Children(func() {
+				native.Box(c).Grow(1).MinWidth(0).Children(func() { a.sidebarConnection(c, snap) })
+				a.themeShortcut(c)
+			})
 		})
-		native.Box(c).Width(1).FillHeight().Shrink(0).Background(theme.Line)
+		native.Box(c).Width(1).FillHeight().Shrink(0).Background(paletteOf(c).Line)
 		native.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
 			native.Box(c.Key("window-drag")).FillWidth().Height(dragHeight).Shrink(0).DragWindow()
 			pageContainer := native.Scroll
@@ -288,9 +353,10 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 				content.Children(func() {
 					if snap.ConnectionError != "" {
 						if snap.AuthFailed {
+							ink, background := bad.colors(c)
 							native.Row(c.Key("reconnect")).FillWidth().Gap(theme.Space2).AlignItems(native.Center).
-								Padding(theme.Space2, theme.Space3).Background(bad.background).Radius(theme.Control).Children(func() {
-								text(c, snap.ConnectionError).Grow(1).MinWidth(0).TextColor(bad.foreground)
+								Padding(theme.Space2, theme.Space3).Background(background).Radius(theme.Control).Children(func() {
+								text(c, snap.ConnectionError).Grow(1).MinWidth(0).TextColor(ink)
 								if secondary(c, "重新连接", snap.Busy || snap.Submitting) {
 									a.editConnection(snap, true)
 									c.Invalidate()
@@ -334,16 +400,69 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 	}
 }
 
+func (a *App) sidebarConnection(c *native.Context, snap state.AppSnapshot) {
+	status, colors := connectionStatus(snap)
+	if snap.Connection == state.Disconnected || snap.AuthFailed {
+		hint := "重新检查主机连接"
+		if snap.AuthFailed {
+			hint = "更新连接凭据"
+		}
+		button := rowButton(c.Key("connection-status"), "重新连接", snap.Busy || snap.Submitting).
+			Gap(theme.Space1).Tooltip(hint)
+		button.Children(func() {
+			statusPill(c, status, colors)
+			native.Icon(c, iconArrow).Size(14, 14).TextColor(paletteOf(c).Muted)
+		})
+		if button.Clicked() {
+			if snap.AuthFailed {
+				a.editConnection(snap, true)
+			} else {
+				a.navigate(settingsPage, snap)
+				a.settings.testing = true
+				a.store.TestHubConnection()
+			}
+			c.Invalidate()
+		}
+		return
+	}
+	native.Row(c).Gap(theme.Space1).AlignItems(native.Center).Children(func() {
+		statusPill(c, status, colors)
+		if snap.Connection == state.Connecting {
+			native.Spinner(c).Size(14, 14).TextColor(paletteOf(c).Forest).Label(status)
+		}
+	})
+}
+
+func (a *App) themeShortcut(c *native.Context) {
+	mode, icon, label := host.ThemeDark, iconMoon, "切换为深色主题"
+	if c.Theme().Dark {
+		mode, icon, label = host.ThemeLight, iconSun, "切换为浅色主题"
+	}
+	button := native.ButtonBase(c.Key("theme-shortcut")).Size(30, 30).Shrink(0).Center().Radius(theme.Control).
+		Role(native.RoleButton).Label(label).Tooltip(label)
+	ghostHover(c, button)
+	button.Children(func() {
+		native.Icon(c, icon).Size(16, 16).TextColor(paletteOf(c).Muted)
+	})
+	if button.Clicked() {
+		a.setTheme(mode)
+		c.Invalidate()
+	}
+}
+
 func connectionStatus(snap state.AppSnapshot) (string, tone) {
 	switch {
 	case snap.AuthFailed:
 		return "鉴权失效", bad
 	case snap.Connection == state.Connected:
-		return "主机已连接", good
+		if snap.Prefs.Mode == host.Host && snap.Runtime.ExternalHub {
+			return "已连本机 Hub", good
+		}
+		return "Hub 已连接", good
 	case snap.Connection == state.Connecting:
-		return "正在连接主机", caution
+		return "正在连接 Hub", caution
 	default:
-		return "主机未连接", bad
+		return "Hub 未连接", bad
 	}
 }
 
@@ -428,7 +547,7 @@ func (a *App) confirm(title, body, button string, action func()) {
 }
 
 func (a *App) confirmDialog(c *native.Context) {
-	native.Modal(c.Key("confirmation"), &a.confirmOpen, func() {
+	modalDialog(c, "confirmation", &a.confirmOpen, func() {
 		native.Column(c).Width(400).Gap(theme.Space3).Children(func() {
 			subheading(c, a.confirmTitle)
 			text(c, a.confirmBody)
@@ -454,7 +573,7 @@ func (a *App) RequestExit() {
 	snap := a.store.Snapshot()
 	_, running := snap.OnlineAndRunning()
 	local, _ := snap.LocalNode()
-	if (snap.Runtime.HubRunning && running > 0) || local.Metrics.ActiveJobs > 0 {
+	if (snap.Runtime.HubRunning && !snap.Runtime.ExternalHub && running > 0) || local.Metrics.ActiveJobs > 0 {
 		a.Show()
 		a.confirm("退出 Banyan", "退出会停止本机托管服务，并中断正在执行的本机任务。", "退出 Banyan", a.beginExit)
 		return

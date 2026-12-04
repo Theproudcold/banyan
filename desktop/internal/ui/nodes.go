@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -40,7 +41,12 @@ func (a *App) nodes(c *native.Context, snap state.AppSnapshot) {
 			colors = bad
 		}
 		statusPill(c, label, colors)
-		muted(c, cmp.Or(snap.HubName, snap.HubURL)).Grow(1).MinWidth(0).MaxLines(1)
+		hubHost := hubHostLabel(snap.HubURL)
+		hubLabel := "调度主机 " + cmp.Or(snap.HubName, hubHost)
+		if snap.HubName != "" && snap.HubURL != "" {
+			hubLabel = fmt.Sprintf("调度主机 %s · %s", snap.HubName, hubHost)
+		}
+		muted(c, hubLabel).Grow(1).MinWidth(0).MaxLines(1)
 		native.Row(c).Gap(theme.Space2).Shrink(0).Children(func() {
 			disabled := snap.Connection != state.Connected || snap.Busy
 			label, icon := "全部暂停", iconPause
@@ -84,7 +90,7 @@ func (a *App) nodes(c *native.Context, snap state.AppSnapshot) {
 		if hasLocal {
 			found := false
 			for _, node := range snap.Nodes {
-				if node.ID == localID {
+				if node.ID == localID && (snap.Prefs.Mode != host.Host || snap.Runtime.WorkerRunning) {
 					render(node, true)
 					found = true
 					break
@@ -110,19 +116,27 @@ func (a *App) nodes(c *native.Context, snap state.AppSnapshot) {
 func (a *App) localServiceCard(c *native.Context, snap state.AppSnapshot) {
 	devicePanel(c, true).Children(func() {
 		native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Children(func() {
-			native.Icon(c, iconDesktop).Size(16, 16).TextColor(theme.Forest)
+			native.Icon(c, iconDesktop).Size(16, 16).TextColor(paletteOf(c).Forest)
 			subheading(c, cmp.Or(snap.NodeName, "本机服务")).Grow(1).MinWidth(0).MaxLines(1)
 			badge(c, "本机", good)
 			a.localMenu(c, snap, state.Node{}, false)
 		})
 		native.Row(c).Gap(theme.Space2).Wrap().Children(func() {
-			if snap.Runtime.WorkerRunning {
+			switch {
+			case snap.Runtime.WorkerRunning:
 				statusPill(c, "等待设备注册", caution)
-			} else {
+			case snap.Prefs.Mode != host.Host || !snap.Runtime.HubRunning:
 				statusPill(c, "本机执行已停止", neutral)
 			}
 			if snap.Runtime.HubRunning {
-				statusPill(c, "主机运行中", good)
+				hubLabel := "主机运行中"
+				if snap.Runtime.ExternalHub {
+					hubLabel = "本机 Hub 运行中（外部服务）"
+				}
+				statusPill(c, hubLabel, good)
+				if snap.Prefs.Mode == host.Host && !snap.Runtime.WorkerRunning {
+					statusPill(c, "仅调度 · 未启用本机接单", neutral)
+				}
 			}
 		})
 		if snap.Runtime.ListenAddr != "" {
@@ -148,7 +162,11 @@ func (a *App) localMenu(c *native.Context, snap state.AppSnapshot, node state.No
 			Tooltip("本机服务未运行时，请先重启服务").Chosen() {
 			a.store.SetLocalWorkerEnabled(true)
 		}
-		if menu.Item("重启服务").Disabled(snap.Busy).Chosen() {
+		if snap.Runtime.ExternalHub {
+			if menu.Item("重启本机执行").Disabled(snap.Busy || !snap.Runtime.WorkerRunning).Chosen() {
+				a.confirm("重启本机执行", "正在执行的本机任务将被取消。", "重启本机执行", a.store.RestartLocal)
+			}
+		} else if menu.Item("重启服务").Disabled(snap.Busy).Chosen() {
 			if snap.Runtime.WorkerRunning || snap.Runtime.HubRunning {
 				a.confirm("重启本机服务", "重启期间连接将中断，正在执行的本机任务将被取消。", "重启服务", a.store.RestartLocal)
 			} else {
@@ -159,29 +177,49 @@ func (a *App) localMenu(c *native.Context, snap state.AppSnapshot, node state.No
 }
 
 func devicePanel(c *native.Context, local bool) native.Element {
+	p := paletteOf(c)
 	panel := card(c).MinWidth(0)
-	border := theme.Line
+	border := p.Line
 	if local {
-		border = theme.Sage
+		border = p.LocalBorder
 	}
-	hoverSurface(panel, theme.Surface, border, false, false)
+	hoverSurface(c, panel, p.Surface, border, false, false)
 	return panel
+}
+
+func hubHostLabel(rawURL string) string {
+	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return rawURL
 }
 
 func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Node, local bool, sshHost *sshhost.HostView) {
 	current := node.Online && snap.Connection == state.Connected
 	devicePanel(c, local).Children(func() {
 		native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Children(func() {
-			native.Icon(c, iconDesktop).Size(16, 16).Shrink(0).TextColor(theme.Forest)
-			subheading(c, cmp.Or(node.Name, node.ID)).Grow(1).MinWidth(0).MaxLines(1)
+			native.Icon(c, iconDesktop).Size(16, 16).Shrink(0).TextColor(paletteOf(c).Forest)
+			subheading(c, cmp.Or(node.Name, node.ID)).Shrink(1).MinWidth(0).MaxLines(1)
 			if local {
 				badge(c, "本机", good)
+			} else {
+				badge(c, "副机", neutral)
+			}
+			native.Box(c).Grow(1).MinWidth(0)
+			if local {
 				a.localMenu(c, snap, node, current)
 			}
 			if sshHost != nil {
 				a.sshHostMenu(c, snap, *sshHost)
 			}
 		})
+		if node.RemoteAddr != "" || (node.ID != "" && node.ID != node.Name) {
+			identity := cmp.Or(node.ID, node.RemoteAddr)
+			if node.ID != "" && node.RemoteAddr != "" {
+				identity = node.ID + " · " + node.RemoteAddr
+			}
+			muted(c, identity).Font(theme.Mono).FontSize(12).MaxLines(1)
+		}
 		native.Row(c).Wrap().Gap(theme.Space2).AlignItems(native.Center).Children(func() {
 			if sshHost != nil {
 				badge(c, sshModeLabel(sshHost.Config.Mode), good)
@@ -241,7 +279,7 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 			}
 		})
 		native.Box(c).Grow(1)
-		native.Box(c).FillWidth().Height(1).Background(theme.Line)
+		native.Box(c).FillWidth().Height(1).Background(paletteOf(c).Line)
 		native.Row(c).Gap(6).Wrap().Children(func() {
 			if action(c, "查看任务", iconTask, false, false) {
 				a.store.FilterJobs(node.ID, "")
@@ -320,7 +358,7 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 		a.sshForm = nil
 		a.store.ClearSSHTest()
 	}
-	native.Modal(c.Key("pair"), &a.pairOpen, func() {
+	modalDialog(c, "pair", &a.pairOpen, func() {
 		width, _ := c.Size()
 		modalWidth := min(540, max(360, width-64))
 		if a.deviceTab == 1 {
@@ -371,7 +409,7 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 					a.pairCommandCard(c, snap, active, generateDisabled)
 				}
 			})
-			native.Box(c).FillWidth().Height(1).Background(theme.Line)
+			native.Box(c).FillWidth().Height(1).Background(paletteOf(c).Line)
 			native.Row(c).FillWidth().Justify(native.SpaceBetween).AlignItems(native.Center).Gap(theme.Space2).Children(func() {
 				if action(c, "生成新码", iconRefresh, false, generateDisabled) {
 					a.store.CreatePair()
@@ -392,15 +430,15 @@ func (a *App) pairCodeCard(c *native.Context, snap state.AppSnapshot, active, ge
 		case active:
 			copyCode := rowButton(c.Key("pair-code"), "复制配对码", snap.Busy).MinHeight(68).
 				Padding(theme.Space3, theme.Space4).Gap(theme.Space3).Radius(theme.Control)
-			hoverSurface(copyCode, theme.Inset, theme.Line, false, snap.Busy)
+			hoverSurface(c, copyCode, paletteOf(c).Inset, paletteOf(c).Line, false, snap.Busy)
 			copyCode.Children(func() {
 				native.Text(c, snap.Pair.Code).Font(theme.Mono).FontSize(34).FontWeight(700).
-					LetterSpacing(4).TextColor(theme.Trunk).Grow(1).SingleLine()
+					LetterSpacing(4).TextColor(paletteOf(c).Trunk).Grow(1).SingleLine()
 				native.Row(c).Shrink(0).AlignItems(native.Center).Gap(6).Padding(6, 12).
-					Background(theme.Surface).Border(1, theme.Line).Radius(theme.Control).Children(func() {
+					Background(paletteOf(c).Surface).Border(1, paletteOf(c).Line).Radius(theme.Control).Children(func() {
 					label, icon := a.copyFeedback(c, "pair-code", "复制")
-					native.Icon(c, icon).Size(14, 14).TextColor(theme.Forest)
-					native.Text(c, label).FontSize(13).FontWeight(550).TextColor(theme.Trunk)
+					native.Icon(c, icon).Size(14, 14).TextColor(paletteOf(c).Forest)
+					native.Text(c, label).FontSize(13).FontWeight(550).TextColor(paletteOf(c).Trunk)
 				})
 			})
 			if copyCode.Clicked() {
@@ -408,7 +446,7 @@ func (a *App) pairCodeCard(c *native.Context, snap state.AppSnapshot, active, ge
 			}
 		case snap.Busy:
 			native.Row(c).FillWidth().MinHeight(68).Padding(0, theme.Space4).AlignItems(native.Center).
-				Background(theme.Inset).Radius(theme.Control).Children(func() {
+				Background(paletteOf(c).Inset).Radius(theme.Control).Children(func() {
 				busyLine(c, "正在生成配对码…")
 			})
 		default:
@@ -416,9 +454,10 @@ func (a *App) pairCodeCard(c *native.Context, snap state.AppSnapshot, active, ge
 			if snap.Pair.Code != "" {
 				label, button, colors = "配对码已过期，重新生成后即可配对", "重新生成", caution
 			}
+			ink, background := colors.colors(c)
 			native.Row(c).FillWidth().MinHeight(68).Padding(theme.Space2, theme.Space4).Gap(theme.Space2).
-				AlignItems(native.Center).Background(colors.background).Border(1, theme.Line).Radius(theme.Control).Children(func() {
-				text(c, label).FontSize(theme.Small).TextColor(colors.foreground).Grow(1).MinWidth(0)
+				AlignItems(native.Center).Background(background).Border(1, paletteOf(c).Line).Radius(theme.Control).Children(func() {
+				text(c, label).FontSize(theme.Small).TextColor(ink).Grow(1).MinWidth(0)
 				if action(c, button, iconRefresh, true, generateDisabled) {
 					a.store.CreatePair()
 				}
@@ -437,7 +476,7 @@ func (a *App) setPairAddress(address string) {
 
 func (a *App) pairAddressCard(c *native.Context, addresses []string) {
 	native.Column(c).FillWidth().Gap(theme.Space2).Padding(theme.Space3, theme.Space4).
-		Background(theme.Surface).Border(1, theme.Line).Radius(theme.Card).Children(func() {
+		Background(paletteOf(c).Surface).Border(1, paletteOf(c).Line).Radius(theme.Card).Children(func() {
 		native.Row(c).FillWidth().AlignItems(native.Center).Justify(native.SpaceBetween).Gap(theme.Space2).Children(func() {
 			muted(c, "主机地址").FontSize(13)
 			if len(addresses) > 1 {
@@ -457,9 +496,9 @@ func (a *App) pairAddressCard(c *native.Context, addresses []string) {
 				})
 			} else {
 				native.Row(c).Grow(1).MinWidth(0).MinHeight(34).Padding(0, theme.Space3).AlignItems(native.Center).
-					Background(theme.Inset).Border(1, theme.Line).Radius(theme.Control).Children(func() {
+					Background(paletteOf(c).Inset).Border(1, paletteOf(c).Line).Radius(theme.Control).Children(func() {
 					native.Text(c, cmp.Or(a.pairAddress, "—")).Font(theme.Mono).FontSize(13).
-						TextColor(theme.Ink).Selectable().SingleLine()
+						TextColor(paletteOf(c).Ink).Selectable().SingleLine()
 				})
 			}
 			if a.copyAction(c, "pair-address", "复制地址", a.pairAddress == "") {
@@ -487,33 +526,9 @@ func (a *App) pairCommandCard(c *native.Context, snap state.AppSnapshot, active,
 		return
 	}
 
-	command := linuxJoin(a.pairAddress, snap.Pair.Code)
-	pane := &a.pairCommandPane
-	if pane.editor == nil || pane.text != command {
-		pane.text, pane.editor = command, newPairCommandEditor(command)
-	}
-	const innerRadius = theme.Card - 1
-	native.Column(c).FillWidth().Background(pairTerminalBg).Border(1, pairTerminalBorder).Radius(theme.Card).
-		Shadow(0, 2, 8, 0, native.Color{R: 28, G: 36, B: 30, A: 18}).Children(func() {
-		native.Row(c).FillWidth().Padding(theme.Space2, theme.Space3).AlignItems(native.Center).
-			Justify(native.SpaceBetween).Gap(theme.Space2).Background(pairTerminalBar).
-			Radius(innerRadius, innerRadius, 0, 0).Children(func() {
-			native.Row(c).AlignItems(native.Center).Gap(theme.Space2).Children(func() {
-				native.Icon(c, iconTerminal).Size(15, 15).TextColor(theme.Sage)
-				native.Text(c, "Linux 终端").FontSize(13).FontWeight(600).TextColor(pairTerminalText).SingleLine()
-				native.Text(c, "bash").Font(theme.Mono).FontSize(11).TextColor(theme.Sage).
-					Background(pairTerminalTag).Padding(2, 6).Radius(theme.Space1)
-			})
-			a.pairCommandCopy(c, command, snap.Busy || a.pairAddress == "")
-		})
-		native.Box(c).FillWidth().Height(1).Background(pairTerminalDivider)
-		native.Box(c).FillWidth().Padding(theme.Space3, theme.Space3, theme.Space2, theme.Space3).
-			Background(pairTerminalBg).Radius(0, 0, innerRadius, innerRadius).Children(func() {
-			preview := editor.View(c.Key("pair-preview"), pane.editor).FillWidth()
-			// MyGo overlays its horizontal bar inside the editor, so reserve a track below the last row.
-			height := float32(pane.editor.LineTop(pane.editor.Buffer.LineCount()))
-			preview.Height(height + pairTerminalTrackWidth)
-		})
+	a.codeBlock(c, &a.pairCommandPane, linuxJoin(a.pairAddress, snap.Pair.Code), codeBlockOptions{
+		Key: "pair-preview", Title: "Linux 终端", Badge: "bash", Label: "加入命令预览", Language: editor.LanguageFor("join.sh"),
+		CopyID: "pair-command", CopyLabel: "复制加入命令", CopyToast: "已复制加入命令", CopyDisabled: snap.Busy || a.pairAddress == "",
 	})
 	muted(c, "需在目标 Linux 主机安装 banyan、curl 和 jq").FontSize(12)
 }

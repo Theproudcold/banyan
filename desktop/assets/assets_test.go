@@ -6,7 +6,29 @@ import (
 	"image/draw"
 	"image/png"
 	"testing"
+
+	native "github.com/egoist/mygo/ui"
 )
+
+func TestEmbeddedBrandMarks(t *testing.T) {
+	if bytes.Equal(BrandMarkLight, BrandMarkDark) {
+		t.Fatal("the light and dark brand marks should have distinct colors")
+	}
+	for _, mark := range []struct {
+		name string
+		data []byte
+	}{{"light", BrandMarkLight}, {"dark", BrandMarkDark}} {
+		t.Run(mark.name, func(t *testing.T) {
+			svg, err := native.ParseSVG(mark.data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w, h := svg.Size(); w != 64 || h != 64 {
+				t.Fatalf("SVG dimensions = %v×%v, want 64×64", w, h)
+			}
+		})
+	}
+}
 
 func TestEmbeddedIcons(t *testing.T) {
 	icons := []struct {

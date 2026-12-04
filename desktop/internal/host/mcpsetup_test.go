@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -193,6 +195,287 @@ func TestMCPDamagedConfigAndMixedLegacyEnv(t *testing.T) {
 	}
 	if _, err := InstallMCP(Codex, target, target, "banyan.exe"); err == nil {
 		t.Fatal("allowed overwriting the Banyan core config")
+	}
+}
+
+func TestUninstallMCP(t *testing.T) {
+	const jsonInput = `{"theme":"dark","other":{"keep":true},"mcpServers":{"other":{"command":"tool"}}}`
+	const tomlInput = "# 配置注释\r\nmodel = 'example'\r\n\r\n[mcp_servers.other]\r\ncommand = 'tool' # 保留\r\n"
+	for _, client := range AllMCPClients() {
+		t.Run(string(client), func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "settings")
+			backup := target + ".banyan.bak"
+			core, exe := filepath.Join(dir, "banyan.json"), filepath.Join(dir, "banyan.exe")
+			if result, err := UninstallMCP(client, target); err != nil || result.Path != target || result.BackupPath != "" {
+				t.Fatalf("uninstall absent file: %+v, %v", result, err)
+			}
+			source, damaged := jsonInput, `{"mcpServers":{"banyan":false}}`
+			if client == Codex {
+				source, damaged = tomlInput, "model = 'unterminated"
+			}
+			if err := os.WriteFile(target, []byte(source), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if result, err := UninstallMCP(client, target); err != nil || result.BackupPath != "" {
+				t.Fatalf("uninstall absent entry: %+v, %v", result, err)
+			}
+			if _, err := os.Stat(backup); !os.IsNotExist(err) {
+				t.Fatalf("unexpected backup for absent entry: %v", err)
+			}
+			if _, err := InstallMCP(client, target, core, exe); err != nil {
+				t.Fatal(err)
+			}
+			installed, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if client == Codex {
+				installed = bytes.Replace(installed, []byte("[mcp_servers.banyan]\r\n"),
+					[]byte("[mcp_servers.banyan] # 保留表注释\r\n"), 1)
+				installed = bytes.Replace(installed, []byte("args = ["), []byte("args = [\r\n# 参数注释\r\n"), 1)
+				installed = append(installed, []byte("[mcp_servers.banyan.env]\r\n# 环境注释\r\nKEEP = 'value'\r\n"+
+					"[mcp_servers.banyan.env.nested]\r\nvalue = 'gone' # 保留行末注释\r\n"+
+					"[mcp_servers.other.env]\r\nKEEP = 'still here'\r\n")...)
+				if err := os.WriteFile(target, installed, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result, err := UninstallMCP(client, target)
+			if err != nil || result.Path != target || result.BackupPath != backup {
+				t.Fatalf("uninstall installed entry: %+v, %v", result, err)
+			}
+			if raw, err := os.ReadFile(backup); err != nil || !bytes.Equal(raw, installed) {
+				t.Fatalf("backup did not preserve input: %s, %v", raw, err)
+			}
+			status := InspectMCP(client, target, core, exe)
+			if status.Error != "" || status.Configured || !status.Detected {
+				t.Fatalf("invalid status after removal: %+v", status)
+			}
+			raw, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if client == Codex {
+				want := tomlInput + "\r\n# 保留表注释\r\n# 参数注释\r\n# 环境注释\r\n# 保留行末注释\r\n" +
+					"[mcp_servers.other.env]\r\nKEEP = 'still here'\r\n"
+				if string(raw) != want {
+					t.Fatalf("unexpected TOML after removal: %q", raw)
+				}
+			} else {
+				var actual, want map[string]any
+				if err := json.Unmarshal(raw, &actual); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal([]byte(jsonInput), &want); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(actual, want) {
+					t.Fatalf("unrelated JSON was changed: %s", raw)
+				}
+			}
+			if result, err := UninstallMCP(client, target); err != nil || result.BackupPath != "" {
+				t.Fatalf("repeated uninstall: %+v, %v", result, err)
+			}
+			if after, err := os.ReadFile(backup); err != nil || !bytes.Equal(after, installed) {
+				t.Fatalf("repeated uninstall changed backup: %s, %v", after, err)
+			}
+			broken := filepath.Join(dir, "broken")
+			if err := os.WriteFile(broken, []byte(damaged), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := UninstallMCP(client, broken); err == nil {
+				t.Fatal("uninstall accepted damaged configuration")
+			}
+			if contents, err := os.ReadFile(broken); err != nil || string(contents) != damaged {
+				t.Fatalf("damaged file changed: %q, %v", contents, err)
+			}
+			if _, err := os.Stat(broken + ".banyan.bak"); !os.IsNotExist(err) {
+				t.Fatalf("unexpected backup for damaged file: %v", err)
+			}
+		})
+	}
+}
+
+func TestUninstallMCPProtectedPathsAndInlineTOML(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "config.toml")
+	for _, input := range []string{
+		"mcp_servers = { banyan = { command = 'old' }, other = { command = 'keep' } }\n",
+		"[mcp_servers]\nbanyan = { command = 'old' }\n",
+	} {
+		if err := os.WriteFile(target, []byte(input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := UninstallMCP(Codex, target); err == nil || !strings.Contains(err.Error(), "独立表") {
+			t.Fatalf("expected inline TOML error: %v", err)
+		}
+		if raw, err := os.ReadFile(target); err != nil || string(raw) != input {
+			t.Fatalf("inline config changed: %q, %v", raw, err)
+		}
+		if _, err := os.Stat(target + ".banyan.bak"); !os.IsNotExist(err) {
+			t.Fatalf("unexpected inline backup: %v", err)
+		}
+	}
+	other := "mcp_servers = { other = { command = 'keep' } }\n"
+	if err := os.WriteFile(target, []byte(other), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := UninstallMCP(Codex, target); err != nil || result.BackupPath != "" {
+		t.Fatalf("inline other entry should be kept: %+v, %v", result, err)
+	}
+	for _, paths := range []Paths{{Core: target}, {Desktop: target}, {Core: target + ".banyan.bak"}} {
+		if _, err := paths.UninstallMCP(Codex, target); err == nil {
+			t.Fatalf("allowed protected path %+v", paths)
+		}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UninstallMCP(Codex, exe); err == nil || !strings.Contains(err.Error(), "自己的配置文件") {
+		t.Fatalf("missing executable path protection: %v", err)
+	}
+	link := filepath.Join(dir, "linked.toml")
+	if err := os.Symlink(target, link); err == nil {
+		if _, err := (Paths{Core: target}).UninstallMCP(Codex, link); err == nil {
+			t.Fatal("allowed a link to a protected path")
+		}
+	}
+}
+
+func TestInspectMCPDetectsDirectoryExecutableAndCustomPath(t *testing.T) {
+	original := lookPathMCP
+	t.Cleanup(func() { lookPathMCP = original })
+	for _, client := range AllMCPClients() {
+		t.Run(string(client), func(t *testing.T) {
+			dir := t.TempDir()
+			if runtime.GOOS == "windows" {
+				t.Setenv("USERPROFILE", dir)
+			} else {
+				t.Setenv("HOME", dir)
+			}
+			found := false
+			lookPathMCP = func(name string) (string, error) {
+				if found && name == string(client) {
+					return filepath.Join(dir, name), nil
+				}
+				return "", os.ErrNotExist
+			}
+			target := defaultMCPPath(client)
+			if status := InspectMCP(client, "", "core.json", "banyan.exe"); status.Detected || status.Exists {
+				t.Fatalf("empty home was detected: %+v", status)
+			}
+			found = true
+			if status := InspectMCP(client, "", "core.json", "banyan.exe"); status.Detected != (client != Antigravity) || status.Exists {
+				t.Fatalf("unexpected PATH detection: %+v", status)
+			}
+			found = false
+			toolDir := filepath.Dir(target)
+			if client == ClaudeCode {
+				toolDir = filepath.Join(dir, ".claude")
+			}
+			if err := os.MkdirAll(toolDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if status := InspectMCP(client, target, "core.json", "banyan.exe"); !status.Detected || status.Exists {
+				t.Fatalf("default config directory not detected: %+v", status)
+			}
+			custom := filepath.Join(dir, "custom")
+			found = true
+			if status := InspectMCP(client, custom, "core.json", "banyan.exe"); status.Detected {
+				t.Fatalf("missing custom path borrowed default detection: %+v", status)
+			}
+			if err := os.WriteFile(custom, []byte("]"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if status := InspectMCP(client, custom, "core.json", "banyan.exe"); !status.Detected || !status.Exists || status.Error == "" {
+				t.Fatalf("existing damaged custom path: %+v", status)
+			}
+		})
+	}
+}
+
+func TestInspectMCPMismatchReason(t *testing.T) {
+	const core, exe = "current.json", "banyan.exe"
+	target := filepath.Join(t.TempDir(), "mcp.json")
+	for _, tc := range []struct {
+		command string
+		args    []string
+		reason  string
+	}{
+		{exe, []string{"--mcp", "--config", core}, ""},
+		{"old.exe", []string{"--mcp", "--config", "old.json"}, "Banyan 程序路径已变更"},
+		{exe, []string{"--mcp", "--config", "old.json"}, "内核配置路径已变更"},
+		{exe, []string{"--mcp", "--config", core, "--verbose"}, "启动参数待更新"},
+		{exe, []string{"--mcp", "--config=" + core}, "启动参数待更新"},
+	} {
+		snippet, err := jsonMCPSnippet(mcpEntry{Command: tc.command, Args: tc.args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte(snippet), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		status := InspectMCP(Cursor, target, core, exe)
+		if !status.Configured || status.Matches != (tc.reason == "") || status.MismatchReason != tc.reason {
+			t.Errorf("inspection for %+v: %+v", tc, status)
+		}
+	}
+}
+
+func TestMCPCLICommandAndGenericConfig(t *testing.T) {
+	const core, exe = "/my settings/core & config.json", "/my tools/banyan.exe"
+	const launch = `"/my tools/banyan.exe" --mcp --config "/my settings/core & config.json"`
+	for client, want := range map[MCPClient]string{
+		ClaudeCode: "claude mcp add --scope user banyan -- " + launch,
+		Codex:      "codex mcp add banyan -- " + launch,
+		GeminiCLI:  "gemini mcp add --scope user banyan " + launch,
+		Cursor:     "", Antigravity: "", "unknown": "",
+	} {
+		if got := MCPCLICommand(client, core, exe); got != want {
+			t.Errorf("%s command = %q, want %q", client, got, want)
+		}
+		if MCPCLICommand(client, "", exe) != "" || MCPCLICommand(client, core, "") != "" {
+			t.Errorf("%s accepted an empty launch path", client)
+		}
+	}
+	want := "\"a\\$b\\`c\\\"d\""
+	if runtime.GOOS == "windows" {
+		want = "\"a`$b``c`\"d\""
+	}
+	if got := quoteMCPArgument("a$b`c\"d"); got != want {
+		t.Fatalf("shell metacharacter quoting = %q, want %q", got, want)
+	}
+	generic, err := BuildGenericMCPConfig(core, exe)
+	if err != nil || generic.Command != exe || !slices.Equal(generic.Args, []string{"--mcp", "--config", core}) {
+		t.Fatalf("unexpected generic config: %+v, %v", generic, err)
+	}
+	entry, present, err := inspectEntry(Cursor, []byte(generic.Snippet))
+	if err != nil || !present || entry.Command != generic.Command || !slices.Equal(entry.Args, generic.Args) {
+		t.Fatalf("snippet differs from command and args: %+v, %v", entry, err)
+	}
+	if _, err := BuildGenericMCPConfig("", exe); err == nil {
+		t.Fatal("generic config accepted an empty core path")
+	}
+}
+
+func TestShortenHomePath(t *testing.T) {
+	home := t.TempDir()
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", home)
+	} else {
+		t.Setenv("HOME", home)
+	}
+	inside := filepath.Join(home, ".claude", "mcp.json")
+	outside := filepath.Join(home+"-other", ".claude.json")
+	for path, want := range map[string]string{
+		home: "~", inside: filepath.Join("~", ".claude", "mcp.json"),
+		outside: outside, "relative.json": "relative.json", "": "",
+	} {
+		if got := ShortenHomePath(path); got != want {
+			t.Errorf("ShortenHomePath(%q) = %q, want %q", path, got, want)
+		}
 	}
 }
 

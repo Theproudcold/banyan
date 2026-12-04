@@ -43,7 +43,7 @@ func TestWindowBoundsDesktopConfigVersionOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	prefs, err := paths.LoadDesktop()
-	if err != nil || !prefs.Onboarded || prefs.Mode != Control || prefs.Window != (WindowBounds{}) {
+	if err != nil || !prefs.Onboarded || prefs.Mode != Control || prefs.Window != (WindowBounds{}) || prefs.Theme != ThemeSystem {
 		t.Fatalf("old preferences: %+v, %v", prefs, err)
 	}
 	prefs.Window = WindowBounds{X: -1100, Y: 22, Width: 980, Height: 700, Maximized: true}
@@ -55,5 +55,27 @@ func TestWindowBoundsDesktopConfigVersionOne(t *testing.T) {
 	}
 	if _, err := os.Stat(paths.Core); !os.IsNotExist(err) {
 		t.Fatalf("saving window state created the core config: %v", err)
+	}
+}
+
+func TestDesktopThemeRoundTrip(t *testing.T) {
+	paths, err := ConfigPaths(filepath.Join(t.TempDir(), "banyan.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prefs, err := paths.LoadDesktop(); err != nil || prefs.Theme != ThemeSystem {
+		t.Fatalf("missing config: theme=%q, error=%v", prefs.Theme, err)
+	}
+	for _, mode := range []ThemeMode{"", "sepia", ThemeSystem, ThemeLight, ThemeDark} {
+		if err := paths.SaveDesktop(DesktopConfig{SchemaVersion: 1, Theme: mode}); err != nil {
+			t.Fatal(err)
+		}
+		want := mode
+		if mode == "" || mode == "sepia" {
+			want = ThemeSystem
+		}
+		if prefs, err := paths.LoadDesktop(); err != nil || prefs.Theme != want {
+			t.Fatalf("saved %q, loaded %q, want %q: %v", mode, prefs.Theme, want, err)
+		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -160,6 +161,60 @@ func TestHostLifecycleAndWorkerControls(t *testing.T) {
 		t.Fatalf("HTTP listener was not released: %v", err)
 	}
 	listener.Close()
+}
+
+func TestAttachExternalHubLifecycle(t *testing.T) {
+	cfg := testCore(t)
+	cfg.Token = config.GenerateToken()
+	mesh, err := hub.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mesh.Close)
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	rt := NewRuntime(testCore(t), log.New(io.Discard, "", 0))
+	t.Cleanup(rt.StopLocalServices)
+	listenAddr := server.Listener.Addr().String()
+	if err := rt.AttachExternalHub(t.Context(), server.URL, cfg.Token, "本机执行", " "+listenAddr+" ", true); err != nil {
+		t.Fatal(err)
+	}
+	status := rt.LocalHealth()
+	if status.Mode != Host || !status.HubRunning || !status.ExternalHub || !status.WorkerRunning ||
+		status.HubURL != server.URL || status.ListenAddr != listenAddr || status.NodeName != "本机执行" ||
+		rt.server != nil || len(status.Addresses) == 0 {
+		t.Fatalf("unexpected external runtime: %+v", status)
+	}
+	waitOnline := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(6 * time.Second)
+		for time.Now().Before(deadline) {
+			if mesh.OnlineNodeCount() == want {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		t.Fatalf("expected %d online workers, got %d", want, mesh.OnlineNodeCount())
+	}
+	waitOnline(1)
+	rt.StopLocalServices()
+	waitOnline(0)
+	if after := rt.LocalHealth(); after.HubRunning || after.WorkerRunning || after.ExternalHub {
+		t.Fatalf("desktop runtime still attached: %+v", after)
+	}
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/api/status", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+cfg.Token)
+	response, err := (&http.Client{Timeout: time.Second}).Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("external Hub stopped serving authenticated requests: HTTP %d", response.StatusCode)
+	}
 }
 
 func TestInvalidAndOccupiedListenAddresses(t *testing.T) {
