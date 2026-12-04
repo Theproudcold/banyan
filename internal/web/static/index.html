@@ -964,6 +964,9 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
     return track;
   }
   function renderStatus() {
+    const hubHost = [status.hub_name, location.host].filter(Boolean).join(' · ');
+    const connectionHost = by('connection-host');
+    connectionHost.textContent = connectionHost.title = hubHost;
     const nodes = status.nodes || [];
     const hosts = new Map(sshHosts.map(host => [host.config.id, host]));
     const registered = new Set(nodes.map(node => node.node_id));
@@ -991,10 +994,15 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
     const focusKey = grid.contains(document.activeElement) && document.activeElement.dataset.focusKey;
     grid.replaceChildren(...nodes.map(node => {
       const host = hosts.get(node.node_id);
-      return host && !node.online ? offlineSSHCard(host) : nodeCard(node, host);
-    }), ...unregistered.map(offlineSSHCard));
+      return host && !node.online ? offlineSSHCard(host, node.remote_addr) : nodeCard(node, host);
+    }), ...unregistered.map(host => offlineSSHCard(host)));
     if (!count) grid.append(make('p', '还没有设备。可添加 SSH 云主机或通过客户端接入。', 'empty'));
     findFocus(grid, focusKey)?.focus({preventScroll: true});
+  }
+  function appendNodeIdentity(identity, name, id, address) {
+    if (address || (id && id !== name)) {
+      identity.append(make('p', [id, address].filter(Boolean).join(' · '), 'muted mono'));
+    }
   }
   function nodeCard(node, host) {
     const {node_id: id, online, paused, metrics = {}} = node;
@@ -1005,7 +1013,9 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
     thumb.append(icon('device'));
     const identity = make('div', undefined, 'node-identity');
     const name = node.name || id;
-    identity.append(make('h3', name), make('p', [node.os, node.arch].filter(Boolean).join(' / ') || '系统未知', 'muted'));
+    identity.append(make('h3', name));
+    appendNodeIdentity(identity, name, id, node.remote_addr);
+    identity.append(make('p', [node.os, node.arch].filter(Boolean).join(' / ') || '系统未知', 'muted'));
     head.append(thumb, identity, badge(!online ? '离线' : stopped ? '已暂停' : '在线', !online ? '' : stopped ? 'warn' : 'ok', true, online && !stopped));
 
     const meters = make('div', undefined, 'meters');
@@ -1083,13 +1093,16 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
     const host = cfg.host.includes(':') && !cfg.host.startsWith('[') ? '[' + cfg.host + ']' : cfg.host;
     return (cfg.user ? cfg.user + '@' : '') + host + ':' + (cfg.port || 22);
   }
-  function offlineSSHCard(host) {
+  function offlineSSHCard(host, address) {
     const card = make('article', undefined, 'node');
     const head = make('div', undefined, 'node-head');
     const thumb = make('span', undefined, 'node-thumb');
     thumb.append(icon('device'));
     const identity = make('div', undefined, 'node-identity');
-    identity.append(make('h3', host.config.name || host.config.id), make('p', sshTarget(host), 'muted mono ssh-target'));
+    const name = host.config.name || host.config.id;
+    identity.append(make('h3', name));
+    appendNodeIdentity(identity, name, host.config.id, address);
+    identity.append(make('p', sshTarget(host), 'muted mono ssh-target'));
     const moving = ['connecting', 'probing', 'deploying', 'reconnecting'].includes(host.state);
     const running = host.state === 'running';
     const tone = host.state === 'error' ? 'bad' : moving || running ? 'warn' : '';

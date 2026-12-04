@@ -54,7 +54,8 @@ func TestEmbeddedDashboard(t *testing.T) {
 		"来自 banyan.json", "同时卸载远端服务并清理远端配置和二进制",
 		"'/api/ssh-hosts'", "sshPath + '/ssh-config'", "sshPath + '/settings'", "sshPath + '/test'", "'?cleanup_remote='",
 		"effective_binary_mirror_url", "default_binary_mirror_url", "secret_backend", "recent_stderr", "deploy_note",
-		"host_key_authorized", "host_key_fingerprint", "systemd_user_ok", "hosts.get(node.node_id)", "unregistered.map(offlineSSHCard)",
+		"host_key_authorized", "host_key_fingerprint", "systemd_user_ok", "hosts.get(node.node_id)", "unregistered.map(host => offlineSSHCard(host))",
+		"status.hub_name", "appendNodeIdentity(identity, name, id, node.remote_addr)",
 	} {
 		if !strings.Contains(html, marker) {
 			t.Errorf("dashboard missing %q", marker)
