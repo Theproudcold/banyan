@@ -3,6 +3,9 @@ package web_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -36,13 +39,39 @@ func TestEmbeddedDashboard(t *testing.T) {
 		`id="image-preview"`, `id="image-download"`, "URL.createObjectURL", "URL.revokeObjectURL",
 		`<dialog class="modal"`, "添加设备 / 客户端接入", "主机地址", "mcp_config.json", "config.toml", "Windows 副机", "Linux 服务器",
 		"一键复制配置", "已复制 ✓", "YOUR_TOKEN", "snippet(templateIndex, token)",
+		"remote_agent: '远程 Agent'", "remote_codex: '远程 Codex'", "job.agent, job.model", "node.agents",
+		"node.env?.devices", "'GPU'", "'Docker'", "'ADB · '", "刷新能力", "refreshingNodes.has(id)",
+		"'/api/nodes/' + encodeURIComponent(id) + '/refresh'", "JSON.stringify({deep: true})",
+		"request('/api/events', {signal, stream: true})", "node.capabilities_changed", "node.online", "node.offline",
+		"job.updated", "scheduleEventRefresh(signal)", "session.abort()", "setInterval(refresh, 3500)",
 		"/api/status", "/api/jobs?limit=50", "/api/jobs/", "/api/kill-switch", "/api/artifacts/", "/stream", "/cancel", "/raw",
 		"sessionStorage", "history.replaceState", "searchParams.delete('token')", "Authorization: 'Bearer ' + token",
 		"prefers-reduced-motion", "150ms cubic-bezier(.2,.8,.2,1)",
+		`id="open-ssh-host"`, `id="open-ssh-settings"`, `id="ssh-host-modal"`, `id="ssh-settings-modal"`,
+		`id="ssh-remove-modal"`, `id="ssh-log-modal"`, "添加 SSH 云主机", "默认远端下载镜像", "从 Hub 的 SSH 配置导入",
+		"已保存凭据，留空保持不变", "清除已保存凭据", "测试连接", "保存并连接", "保存配置", "高级设置",
+		"确认并信任此主机指纹", "主机指纹与已信任的记录不符", "SSH 穿透", "SSH 直连", "重新部署", "SSH 日志",
+		"来自 banyan.json", "同时卸载远端服务并清理远端配置和二进制",
+		"'/api/ssh-hosts'", "sshPath + '/ssh-config'", "sshPath + '/settings'", "sshPath + '/test'", "'?cleanup_remote='",
+		"effective_binary_mirror_url", "default_binary_mirror_url", "secret_backend", "recent_stderr", "deploy_note",
+		"host_key_authorized", "host_key_fingerprint", "systemd_user_ok", "hosts.get(node.node_id)", "unregistered.map(offlineSSHCard)",
 	} {
 		if !strings.Contains(html, marker) {
 			t.Errorf("dashboard missing %q", marker)
 		}
+	}
+	_, options, found := strings.Cut(html, `id="connect-options"`)
+	if !found {
+		t.Fatal("missing connect options")
+	}
+	options, _, _ = strings.Cut(options, "</div>")
+	var labels []string
+	for _, match := range regexp.MustCompile(`<button[^>]*>([^<]+)</button>`).FindAllStringSubmatch(options, -1) {
+		labels = append(labels, match[1])
+	}
+	if want := []string{"Antigravity (mcp_config.json)", "Codex (config.toml)", "Claude Code (~/.claude.json)",
+		"Gemini CLI (~/.gemini/settings.json)", "Cursor (~/.cursor/mcp.json)", "Windows 副机", "Linux 服务器"}; !slices.Equal(labels, want) {
+		t.Fatalf("connect options = %q, want %q", labels, want)
 	}
 	for _, forbidden := range []string{"must-not-be-embedded", "<script src=", "<link href=", "innerHTML"} {
 		if strings.Contains(html, forbidden) {
@@ -53,6 +82,26 @@ func TestEmbeddedDashboard(t *testing.T) {
 	handler.ServeHTTP(head, httptest.NewRequest(http.MethodHead, "/", nil))
 	if head.Code != http.StatusOK || head.Body.Len() != 0 || head.Header().Get("Content-Length") != rr.Header().Get("Content-Length") {
 		t.Fatalf("dashboard HEAD returned %d, %d bytes", head.Code, head.Body.Len())
+	}
+}
+
+func TestEmbeddedDashboardJavaScriptSyntax(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is unavailable")
+	}
+	rr := httptest.NewRecorder()
+	web.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+	scripts := regexp.MustCompile(`(?s)<script>(.*?)</script>`).FindAllStringSubmatch(rr.Body.String(), -1)
+	if len(scripts) == 0 {
+		t.Fatal("dashboard is missing its embedded script")
+	}
+	for _, script := range scripts {
+		cmd := exec.CommandContext(t.Context(), node, "--check", "-")
+		cmd.Stdin = strings.NewReader(script[1])
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("dashboard JavaScript syntax: %v\n%s", err, out)
+		}
 	}
 }
 
@@ -73,9 +122,15 @@ func TestHubMountsPublicDashboardWithBearerAPIs(t *testing.T) {
 		{http.MethodGet, "/api/status", cfg.Token, http.StatusOK},
 		{http.MethodGet, "/ws/worker?token=test-token", "", http.StatusUnauthorized},
 		{http.MethodGet, "/api/jobs/missing/stream", "", http.StatusUnauthorized},
+		{http.MethodGet, "/api/events", "", http.StatusUnauthorized},
+		{http.MethodPost, "/api/nodes/missing/refresh", "", http.StatusUnauthorized},
 		{http.MethodPost, "/api/jobs/missing/cancel", "", http.StatusUnauthorized},
 		{http.MethodPost, "/api/plugins/discover", "", http.StatusUnauthorized},
 		{http.MethodPost, "/api/plugins/call", "", http.StatusUnauthorized},
+		{http.MethodGet, "/api/ssh-hosts", "", http.StatusUnauthorized},
+		{http.MethodGet, "/api/ssh-hosts", cfg.Token, http.StatusOK},
+		{http.MethodGet, "/api/ssh-hosts/settings", cfg.Token, http.StatusOK},
+		{http.MethodPut, "/api/ssh-hosts/settings", "", http.StatusUnauthorized},
 	} {
 		t.Run(tt.path, func(t *testing.T) {
 			req := httptest.NewRequest(tt.method, tt.path, nil)

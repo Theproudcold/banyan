@@ -176,6 +176,17 @@ dialog[open]::backdrop { opacity: 1; }
 .modal .field, .modal .segments { margin-top: 14px; }
 .modal .segments { width: fit-content; }
 .modal-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.ssh-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 12px; }
+.ssh-wide { grid-column: 1 / -1; }
+.ssh-advanced { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.ssh-advanced summary { cursor: pointer; font-weight: 600; }
+.ssh-check { display: flex; align-items: center; gap: 7px; margin-top: 12px; font-size: .86rem; }
+.ssh-check input { min-height: 0; accent-color: var(--forest); }
+.ssh-result { margin-top: 12px; padding: 10px 13px; border-radius: var(--radius-control); background: var(--sage-tint); overflow-wrap: anywhere; white-space: pre-line; }
+.ssh-result.warn { background: var(--amber-surface); }
+.ssh-result.bad { background: var(--red-surface); }
+.ssh-result:empty { display: none; }
+.ssh-target, .ssh-summary { overflow-wrap: anywhere; }
 .drawer { inset: 0 0 0 auto; margin: 0; width: min(680px, 94vw); max-width: none; height: 100%; max-height: none; overflow: hidden; box-shadow: var(--shadow-float); transform: translateX(100%); transition: transform var(--motion), display var(--motion) allow-discrete, overlay var(--motion) allow-discrete; }
 .drawer[open] { transform: translateX(0); }
 .drawer-sheet { display: flex; flex-direction: column; height: 100%; background: var(--surface); }
@@ -233,6 +244,7 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
   .health > div { padding-inline: 8px; gap: 5px; }
   .health .icon { display: none; }
   .nodes { grid-template-columns: minmax(0, 1fr); }
+  .ssh-fields { grid-template-columns: minmax(0, 1fr); }
   .job-fields { width: 100%; }
   .search { flex: 1; }
   .search input { width: 100%; }
@@ -328,7 +340,11 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
     <section class="dashboard-section" aria-labelledby="nodes-title">
       <div class="section-head">
         <div class="section-title"><h2 id="nodes-title">设备</h2><small id="node-count"></small></div>
-        <button id="refresh" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
+        <div class="actions">
+          <button class="primary" id="open-ssh-host" type="button" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加 SSH 云主机</button>
+          <button id="open-ssh-settings" type="button" aria-haspopup="dialog">下载镜像</button>
+          <button id="refresh" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
+        </div>
       </div>
       <div class="nodes" id="nodes"></div>
     </section>
@@ -406,11 +422,85 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
     <div class="segments" id="connect-options" role="group" aria-label="接入配置">
       <button type="button" aria-pressed="true">Antigravity (mcp_config.json)</button>
       <button type="button" aria-pressed="false">Codex (config.toml)</button>
+      <button type="button" aria-pressed="false">Claude Code (~/.claude.json)</button>
+      <button type="button" aria-pressed="false">Gemini CLI (~/.gemini/settings.json)</button>
+      <button type="button" aria-pressed="false">Cursor (~/.cursor/mcp.json)</button>
       <button type="button" aria-pressed="false">Windows 副机</button>
       <button type="button" aria-pressed="false">Linux 服务器</button>
     </div>
     <pre id="snippet" tabindex="0" aria-label="配置预览"></pre>
     <div class="modal-foot"><button class="primary" id="copy-config" type="button"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>一键复制配置</span></button><p id="copy-status" class="muted" role="status"></p></div>
+  </div>
+</dialog>
+<dialog class="modal" id="ssh-host-modal" aria-labelledby="ssh-host-title">
+  <form class="modal-sheet" id="ssh-host-form" autocomplete="off">
+    <div class="dialog-head"><h2 id="ssh-host-title">添加 SSH 云主机</h2><button class="quiet icon-only" type="button" data-close-ssh aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <label class="field" id="ssh-import-field" hidden>从 Hub 的 SSH 配置导入<select id="ssh-import"></select></label>
+    <div class="ssh-fields">
+      <label class="field">节点 ID<input name="id" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,127}" spellcheck="false" autofocus></label>
+      <label class="field">名称<input name="name"></label>
+      <label class="field">主机地址<input name="host" spellcheck="false"></label>
+      <label class="field">端口<input name="port" type="number" min="1" max="65535" placeholder="22"></label>
+      <label class="field">用户名<input name="user" spellcheck="false"></label>
+      <label class="field">认证方式<select name="auth_type"><option value="agent">SSH Agent</option><option value="key">私钥文件</option><option value="password">账号密码</option><option value="" hidden>自动选择</option></select></label>
+      <label class="field ssh-wide" id="ssh-key-field" hidden>Hub 上的私钥路径<input name="key_path" spellcheck="false"></label>
+      <label class="field ssh-wide" id="ssh-passphrase-field" hidden>私钥口令<input name="passphrase" type="password" autocomplete="new-password"></label>
+      <label class="field ssh-wide" id="ssh-password-field" hidden>SSH 密码<input name="password" type="password" autocomplete="new-password"></label>
+    </div>
+    <label class="ssh-check" id="ssh-clear-field" hidden><input name="clear_secret" type="checkbox">清除已保存凭据</label>
+    <details class="ssh-advanced">
+      <summary>高级设置</summary>
+      <div class="ssh-fields">
+        <label class="field">连接模式<select name="mode"><option value="stdio">SSH Stdio 穿透（默认）</option><option value="direct">直连 Hub</option></select></label>
+        <label class="field">SSH 配置别名<input name="ssh_config_alias" spellcheck="false"></label>
+        <label class="field" id="ssh-direct-url" hidden>直连 Hub URL<input name="direct_hub_url" spellcheck="false"></label>
+        <label class="field" id="ssh-direct-ca" hidden>Hub 上的 TLS CA 路径<input name="direct_tls_ca" spellcheck="false"></label>
+        <label class="field">跳板机 ProxyJump<input name="proxy_jump" spellcheck="false"></label>
+        <label class="field">远端工作目录<input name="workspace_root" spellcheck="false"></label>
+        <label class="field ssh-wide">单机下载镜像 URL<input name="binary_mirror_url" spellcheck="false"></label>
+        <label class="field">Hub 上的 Banyan 路径<input name="local_binary_path" spellcheck="false"></label>
+        <label class="field">远端 Codex 路径<input name="codex_bin" spellcheck="false"></label>
+        <label class="field">能力（逗号分隔）<input name="capabilities" spellcheck="false"></label>
+        <label class="field">插件（逗号分隔）<input name="plugins" spellcheck="false"></label>
+      </div>
+      <label class="ssh-check"><input name="auto_connect" type="checkbox" checked>Hub 启动时自动连接</label>
+    </details>
+    <p class="ssh-result" id="ssh-test-result" role="status"></p>
+    <label class="ssh-check warn" id="ssh-trust-field" hidden><input name="trust_host_key" type="checkbox">确认并信任此主机指纹</label>
+    <p class="notice panel-note" id="ssh-host-error" role="alert"></p>
+    <div class="modal-foot">
+      <button id="ssh-test" type="button">测试连接</button>
+      <button id="ssh-save" type="submit">保存配置</button>
+      <button class="primary" id="ssh-save-connect" type="submit">保存并连接</button>
+    </div>
+  </form>
+</dialog>
+<dialog class="modal" id="ssh-settings-modal" aria-labelledby="ssh-settings-title">
+  <form class="modal-sheet" id="ssh-settings-form">
+    <div class="dialog-head"><h2 id="ssh-settings-title">下载镜像</h2><button class="quiet icon-only" type="button" data-close-ssh aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <label class="field">默认远端下载镜像<input id="ssh-default-mirror" spellcheck="false" autocomplete="off" autofocus></label>
+    <p class="panel-note muted" id="ssh-settings-info"></p>
+    <p class="notice panel-note" id="ssh-settings-error" role="alert"></p>
+    <div class="modal-foot"><button class="primary" id="ssh-settings-save" type="submit">保存</button><button id="ssh-settings-reset" type="button">重置</button></div>
+  </form>
+</dialog>
+<dialog class="modal" id="ssh-remove-modal" aria-labelledby="ssh-remove-title">
+  <form class="modal-sheet" id="ssh-remove-form">
+    <div class="dialog-head"><h2 id="ssh-remove-title">移除 SSH 云主机</h2><button class="quiet icon-only" type="button" data-close-ssh aria-label="关闭" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <p class="panel-note" id="ssh-remove-target"></p>
+    <label class="ssh-check"><input id="ssh-cleanup-remote" type="checkbox">同时卸载远端服务并清理远端配置和二进制</label>
+    <p class="notice panel-note" id="ssh-remove-error" role="alert"></p>
+    <div class="modal-foot"><button type="button" data-close-ssh>取消</button><button class="danger" id="ssh-remove-confirm" type="submit">确认移除</button></div>
+  </form>
+</dialog>
+<dialog class="modal" id="ssh-log-modal" aria-labelledby="ssh-log-title">
+  <div class="modal-sheet">
+    <div class="dialog-head"><h2 id="ssh-log-title">SSH 日志</h2><button class="quiet icon-only" type="button" data-close-ssh aria-label="关闭" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <p class="panel-note muted ssh-summary" id="ssh-log-target"></p>
+    <p class="notice panel-note" id="ssh-log-error"></p>
+    <p class="panel-note muted ssh-summary" id="ssh-log-note" hidden></p>
+    <pre id="ssh-log-output" tabindex="0" aria-label="近期 SSH 输出"></pre>
+    <div class="modal-foot"><button id="ssh-log-copy" type="button"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>复制日志</span></button><p class="muted" id="ssh-log-feedback" role="status"></p></div>
   </div>
 </dialog>
 <script>
@@ -451,6 +541,16 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
 
   const drawer = by('drawer');
   const connectModal = by('connect-modal');
+  const sshHostModal = by('ssh-host-modal');
+  const sshSettingsModal = by('ssh-settings-modal');
+  const sshRemoveModal = by('ssh-remove-modal');
+  const sshLogModal = by('ssh-log-modal');
+  const sshDialogs = [sshHostModal, sshSettingsModal, sshRemoveModal, sshLogModal];
+  const sshDialogTriggers = new WeakMap();
+  const sshForm = by('ssh-host-form');
+  const sshField = name => sshForm.elements.namedItem(name);
+  const sshPath = '/api/ssh-hosts';
+  const sshHostPath = id => sshPath + '/' + encodeURIComponent(id);
   const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const tabs = [...by('drawer-tabs').querySelectorAll('[role="tab"]')];
   const stateNames = {
@@ -460,19 +560,29 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
   };
   const kindNames = {
     command: '命令', sync: '同步', pipeline: '流水线', transfer: '文件传输',
+    remote_agent: '远程 Agent', remote_codex: '远程 Codex',
     codex: 'Codex', plugin: '插件调用', plugin_call: '插件调用', git_sync: 'Git 同步'
   };
   const roleNames = {workstation: '工作站', runner: '执行机', server: '服务器'};
   const pendingCancels = new Set();
+  const refreshingNodes = new Set();
+  const dashboardEvents = new Set(['ready', 'node.capabilities_changed', 'node.online', 'node.offline', 'job.updated']);
   const knownStreams = new Set();
   const copyTimers = new WeakMap();
   let session = new AbortController();
   let token = '';
   let status;
+  let sshHosts = [];
+  let sshSettings = {};
+  let sshEditor;
+  let sshRemoval;
+  let sshLogID;
+  const sshPending = new Set();
   let jobs = [];
   let totalJobs = 0;
   let statusFilter = 'all';
   let poll;
+  let eventRefreshTimer;
   let refreshQueued = false;
   let pausePending = false;
   let unlocking = false;
@@ -496,12 +606,18 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
   }
   function lock(message = '') {
     session.abort();
+    clearTimeout(eventRefreshTimer);
+    eventRefreshTimer = undefined;
     session = new AbortController();
     token = '';
     saveToken('');
     discardDetail();
     drawer.close();
     connectModal.close();
+    for (const dialog of sshDialogs) closeSSHDialog(dialog, true);
+    sshHosts = [];
+    sshSettings = {};
+    sshPending.clear();
     by('snippet').replaceChildren();
     status = undefined;
     jobs = [];
@@ -509,6 +625,7 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
     poll = undefined;
     refreshQueued = pausePending = unlocking = false;
     pendingCancels.clear();
+    refreshingNodes.clear();
     knownStreams.clear();
     lastJobID = undefined;
     statusFilter = 'all';
@@ -534,10 +651,10 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
     by('token').readOnly = busy;
   }
   async function request(path, options = {}) {
-    const {signal, stream, ...settings} = options;
+    const {signal, stream, hubError, timeout = 35_000, ...settings} = options;
     const signals = [session.signal];
     if (signal) signals.push(signal);
-    if (!stream) signals.push(AbortSignal.timeout(35_000));
+    if (!stream) signals.push(AbortSignal.timeout(timeout));
     const response = await fetch(path, {
       ...settings, cache: 'no-store', redirect: 'error', signal: AbortSignal.any(signals),
       headers: {Authorization: 'Bearer ' + token, ...(settings.body ? {'Content-Type': 'application/json'} : {})}
@@ -545,6 +662,7 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
     if (!response.ok) {
       const failure = new Error('HTTP ' + response.status);
       failure.status = response.status;
+      if (hubError) failure.detail = (await response.json().catch(() => null))?.error;
       throw failure;
     }
     return response;
@@ -591,6 +709,7 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
       by('gate').hidden = true;
       by('workbench').hidden = false;
       by('workbench-title').focus();
+      void watchDashboard(scope.signal);
     } catch (error) {
       if (scope.signal.aborted) return;
       if (error.status === 401) lock(errorText(error));
@@ -605,15 +724,23 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
   async function loadDashboard(signal, verifyKey = false) {
     const statusRequest = api('/api/status', {signal});
     if (verifyKey) await statusRequest;
-    const [nextStatus, response] = await Promise.all([statusRequest, request('/api/jobs?limit=50', {signal})]);
+    const sshRequest = api(sshPath, {signal}).catch(error => {
+      if (error.status === 404) return null;
+      throw error;
+    });
+    const [nextStatus, response, nextSSH] = await Promise.all([statusRequest, request('/api/jobs?limit=50', {signal}), sshRequest]);
     const nextJobs = (await response.json()) || [];
-    return {nextStatus, nextJobs, total: response.headers.get('X-Total-Count') ?? nextJobs.length};
+    return {nextStatus, nextJobs, nextSSH, total: response.headers.get('X-Total-Count') ?? nextJobs.length};
   }
-  function renderDashboard({nextStatus, nextJobs, total}) {
+  function renderDashboard({nextStatus, nextJobs, nextSSH, total}) {
     status = nextStatus;
+    sshHosts = nextSSH?.hosts || [];
+    sshSettings = nextSSH?.settings || {};
     jobs = nextJobs;
     totalJobs = total;
     renderStatus();
+    if (sshSettingsModal.open) renderSSHSettings();
+    if (sshLogModal.open) renderSSHLog();
     updateFilters();
     renderJobs();
     const current = detail && jobs.find(job => job.job_id === detail.job.job_id);
@@ -652,6 +779,55 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
       }
     }
   }
+  function scheduleEventRefresh(signal) {
+    if (eventRefreshTimer !== undefined || signal.aborted) return;
+    eventRefreshTimer = setTimeout(() => {
+      eventRefreshTimer = undefined;
+      if (!signal.aborted) void refresh(true);
+    }, 150);
+  }
+  function waitToReconnect(delay, signal) {
+    return new Promise(resolve => {
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(finish, delay);
+      function finish() {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', finish);
+        resolve();
+      }
+      signal.addEventListener('abort', finish, {once: true});
+    });
+  }
+  async function watchDashboard(signal) {
+    let delay = 1000;
+    while (!signal.aborted) {
+      let reader;
+      let connectedAt;
+      try {
+        const response = await request('/api/events', {signal, stream: true});
+        reader = response.body.getReader();
+        connectedAt = Date.now();
+        await readEvents(reader, event => {
+          if (signal.aborted) return false;
+          if (dashboardEvents.has(event)) scheduleEventRefresh(signal);
+          return true;
+        });
+      } catch (error) {
+        if (!signal.aborted && error.status === 401) {
+          lock(errorText(error));
+          return;
+        }
+      } finally {
+        if (reader) await reader.cancel().catch(() => {});
+      }
+      if (connectedAt !== undefined && Date.now() - connectedAt >= 15_000) delay = 1000;
+      await waitToReconnect(delay, signal);
+      delay = Math.min(delay * 2, 30_000);
+    }
+  }
   async function setPause(paused, nodeID) {
     if (!status || pausePending) return;
     const scope = session;
@@ -683,6 +859,41 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
     }
   }
 
+  async function refreshNodeCapabilities(id) {
+    if (!status?.nodes?.some(node => node.node_id === id && node.online) || refreshingNodes.has(id)) return;
+    const scope = session;
+    const focusKey = document.activeElement?.dataset.focusKey;
+    const errorNote = by('error');
+    refreshingNodes.add(id);
+    errorNote.textContent = '';
+    renderStatus();
+    try {
+      const changed = await api('/api/nodes/' + encodeURIComponent(id) + '/refresh', {
+        method: 'POST', body: JSON.stringify({deep: true})
+      });
+      if (scope.signal.aborted) return;
+      if (changed?.node_id !== id) {
+        delete errorNote.dataset.source;
+        errorNote.textContent = '主机返回的设备编号不匹配。';
+        return;
+      }
+      stopPoll();
+      status.nodes = status.nodes.map(node => node.node_id === id ? changed : node);
+    } catch (error) {
+      if (!scope.signal.aborted) {
+        delete errorNote.dataset.source;
+        report(error, errorNote, '找不到该设备。');
+      }
+    } finally {
+      if (!scope.signal.aborted) {
+        refreshingNodes.delete(id);
+        renderStatus();
+        if (document.activeElement === document.body) findFocus(by('nodes'), focusKey)?.focus({preventScroll: true});
+        void refresh(true);
+      }
+    }
+  }
+
   function size(value) {
     let amount = Number(value) || 0;
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
@@ -709,7 +920,11 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
   const jobFailed = job => ['failed', 'timed_out', 'rejected'].includes(job.status);
   const stateName = name => Object.hasOwn(stateNames, name) ? stateNames[name] : '未知状态';
   const kindName = kind => Object.hasOwn(kindNames, kind) ? kindNames[kind] : '任务';
-  const jobTitle = job => job.request?.command || job.plugin?.tool || kindName(job.request?.kind);
+  function jobTitle(job) {
+    const kind = job.request?.kind;
+    if (kind === 'remote_agent') return [kindName(kind), job.agent, job.model].filter(Boolean).join(' · ');
+    return job.request?.command || job.plugin?.tool || kindName(kind);
+  }
   const shortID = id => id.slice(0, 10);
   const nodeName = id => status?.nodes?.find(node => node.node_id === id)?.name || id || '—';
   const imageIDs = job => job.plugin?.image_artifacts || [];
@@ -750,13 +965,17 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
   }
   function renderStatus() {
     const nodes = status.nodes || [];
+    const hosts = new Map(sshHosts.map(host => [host.config.id, host]));
+    const registered = new Set(nodes.map(node => node.node_id));
+    const unregistered = sshHosts.filter(host => !registered.has(host.config.id));
+    const count = nodes.length + unregistered.length;
     const online = nodes.filter(node => node.online);
     const stats = status.stats || {};
     const saved = Number(stats.total_saved_bytes) || 0;
     const savings = stats.total_raw_bytes ? ' · ' + percent(100 * saved / stats.total_raw_bytes).toFixed(0) + '%' : '';
-    by('online').textContent = online.length + ' / ' + nodes.length;
+    by('online').textContent = online.length + ' / ' + count;
     by('active').textContent = online.reduce((sum, node) => sum + (Number(node.metrics?.active_jobs) || 0), 0);
-    by('node-count').textContent = '共 ' + nodes.length + ' 台';
+    by('node-count').textContent = '共 ' + count + ' 台';
     by('saved').textContent = size(saved) + savings;
     by('saved').title = '原始 ' + size(stats.total_raw_bytes) + ' / 返回 ' + size(stats.total_returned_bytes);
     const cluster = by('cluster-state');
@@ -770,11 +989,14 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
 
     const grid = by('nodes');
     const focusKey = grid.contains(document.activeElement) && document.activeElement.dataset.focusKey;
-    grid.replaceChildren(...nodes.map(nodeCard));
-    if (!nodes.length) grid.append(make('p', '还没有设备。可通过「添加设备 / 接入」连接。', 'empty'));
+    grid.replaceChildren(...nodes.map(node => {
+      const host = hosts.get(node.node_id);
+      return host && !node.online ? offlineSSHCard(host) : nodeCard(node, host);
+    }), ...unregistered.map(offlineSSHCard));
+    if (!count) grid.append(make('p', '还没有设备。可添加 SSH 云主机或通过客户端接入。', 'empty'));
     findFocus(grid, focusKey)?.focus({preventScroll: true});
   }
-  function nodeCard(node) {
+  function nodeCard(node, host) {
     const {node_id: id, online, paused, metrics = {}} = node;
     const stopped = paused || status.global_paused;
     const card = make('article', undefined, 'node');
@@ -799,6 +1021,20 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
     const desktop = badge(!online ? '桌面状态未知' : ready ? '桌面就绪' : '桌面不可用', !online ? '' : ready ? 'ok' : 'warn');
     labels.append(badge(Object.hasOwn(roleNames, node.role) ? roleNames[node.role] : '设备'), desktop);
     for (const plugin of node.plugins || []) labels.append(badge(plugin.name));
+    if (online) {
+      const authNames = {authenticated: '已检测到凭据', unauthenticated: '尚未认证', unknown: '认证状态未知'};
+      for (const agent of node.agents || []) {
+        if (agent.status !== 'ready' && agent.status !== 'degraded') continue;
+        const ready = agent.status === 'ready';
+        const label = badge(ready ? agent.name : agent.name + ' · 未就绪', ready ? 'ok' : 'warn');
+        label.title = [agent.version, Object.hasOwn(authNames, agent.auth_status) ? authNames[agent.auth_status] : '', agent.detail].filter(Boolean).join(' · ');
+        labels.append(label);
+      }
+      const devices = node.env?.devices;
+      if (devices?.gpu_available) labels.append(badge('GPU', 'ok'));
+      if (devices?.docker_ready) labels.append(badge('Docker', 'ok'));
+      if (devices?.adb_authorized > 0) labels.append(badge('ADB · ' + devices.adb_authorized + ' 台', 'ok'));
+    }
     deviceInfo.append(labels);
     if (online && !ready && metrics.desktop_warning) {
       deviceInfo.append(make('p', metrics.desktop_warning, 'desktop-note'));
@@ -814,11 +1050,410 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
     toggle.dataset.pauseNode = id;
     toggle.disabled = !online || status.global_paused || pausePending;
     if (status.global_paused) toggle.title = '恢复全局分派后可操作';
-    actions.append(view, toggle);
+    actions.append(view);
+    if (online) {
+      const refreshing = refreshingNodes.has(id);
+      const refresh = button(refreshing ? '正在刷新…' : '刷新能力', () => void refreshNodeCapabilities(id), 'quiet');
+      refresh.dataset.focusKey = 'refresh:' + id;
+      refresh.disabled = refreshing;
+      refresh.setAttribute('aria-busy', refreshing);
+      actions.append(refresh);
+    }
+    actions.append(toggle);
     const active = make('small', (metrics.active_jobs || 0) + ' 个任务运行中', 'numeric');
     foot.append(active, actions);
     card.append(head, meters, deviceInfo, foot);
+    if (host) {
+      labels.append(sshModeBadge(host));
+      identity.append(make('p', sshTarget(host), 'muted mono ssh-target'));
+      appendSSHDetails(card, host, true);
+    }
     return card;
+  }
+
+  const sshStates = {
+    disconnected: '已断开', connecting: '连接中', probing: '检测中', deploying: '部署中',
+    running: '运行中', reconnecting: '重连中', error: '连接失败'
+  };
+  function sshModeBadge(host) {
+    return badge(host.config.mode === 'direct' ? 'SSH 直连' : 'SSH 穿透');
+  }
+  function sshTarget({config: cfg}) {
+    if (!cfg.host) return cfg.ssh_config_alias || '—';
+    const host = cfg.host.includes(':') && !cfg.host.startsWith('[') ? '[' + cfg.host + ']' : cfg.host;
+    return (cfg.user ? cfg.user + '@' : '') + host + ':' + (cfg.port || 22);
+  }
+  function offlineSSHCard(host) {
+    const card = make('article', undefined, 'node');
+    const head = make('div', undefined, 'node-head');
+    const thumb = make('span', undefined, 'node-thumb');
+    thumb.append(icon('device'));
+    const identity = make('div', undefined, 'node-identity');
+    identity.append(make('h3', host.config.name || host.config.id), make('p', sshTarget(host), 'muted mono ssh-target'));
+    const moving = ['connecting', 'probing', 'deploying', 'reconnecting'].includes(host.state);
+    const running = host.state === 'running';
+    const tone = host.state === 'error' ? 'bad' : moving || running ? 'warn' : '';
+    const label = running ? '等待设备上线' : Object.hasOwn(sshStates, host.state) ? sshStates[host.state] : '离线';
+    head.append(thumb, identity, badge(label, tone, true, moving));
+    card.append(head, sshModeBadge(host));
+    appendSSHDetails(card, host, false);
+    return card;
+  }
+  function appendSSHDetails(card, host, online) {
+    const id = host.config.id;
+    const readOnly = host.source === 'config';
+    const active = online || ['connecting', 'probing', 'deploying', 'running', 'reconnecting'].includes(host.state);
+    const pending = sshPending.has(id);
+    if (host.deploy_note) card.append(make('p', host.deploy_note, 'muted panel-note'));
+    if (host.last_error) card.append(make('p', host.last_error, 'bad panel-note'));
+    const actions = make('div', undefined, 'node-foot actions');
+    function control(label, key, handler, className, locked = false) {
+      const item = button(label, handler, className);
+      item.dataset.focusKey = 'ssh:' + key + ':' + id;
+      item.disabled = locked || (pending && key !== 'log');
+      if (locked) item.title = '来自 banyan.json';
+      actions.append(item);
+    }
+    control(active ? '断开' : '连接', 'connection', () => void sshAction(id, active ? 'disconnect' : 'connect'));
+    control('编辑', 'edit', () => void openSSHHost(host), 'quiet', readOnly);
+    if (online) control('重新部署', 'redeploy', () => void sshAction(id, 'redeploy'));
+    control('SSH 日志', 'log', () => openSSHLog(id), 'quiet');
+    control('移除', 'remove', () => openSSHRemoval(host), 'danger', readOnly);
+    if (readOnly) actions.append(make('small', '来自 banyan.json'));
+    card.append(actions);
+  }
+
+  function sshError(error, target) {
+    if (error.status === 401) lock(errorText(error));
+    else target.textContent = error.detail || errorText(error, '找不到该 SSH 云主机。');
+  }
+  async function sshAction(id, action) {
+    if (sshPending.has(id)) return;
+    const scope = session;
+    const focusKey = document.activeElement.dataset.focusKey;
+    sshPending.add(id);
+    const target = by('error');
+    delete target.dataset.source;
+    target.textContent = '';
+    for (const item of by('nodes').querySelectorAll('[data-focus-key]')) {
+      if (item.dataset.focusKey.startsWith('ssh:') && item.dataset.focusKey.endsWith(':' + id) &&
+          item.dataset.focusKey !== 'ssh:log:' + id) item.disabled = true;
+    }
+    try {
+      await request(sshHostPath(id) + '/' + action, {method: 'POST', hubError: true, timeout: 145_000});
+    } catch (error) {
+      if (!scope.signal.aborted) sshError(error, target);
+    } finally {
+      if (!scope.signal.aborted) {
+        sshPending.delete(id);
+        renderStatus();
+        if (document.activeElement === document.body) findFocus(by('nodes'), focusKey)?.focus({preventScroll: true});
+        void refresh(true);
+      }
+    }
+  }
+
+  const sshTextFields = [
+    'id', 'name', 'ssh_config_alias', 'host', 'user', 'auth_type', 'key_path', 'proxy_jump', 'mode',
+    'direct_hub_url', 'direct_tls_ca', 'workspace_root', 'binary_mirror_url', 'local_binary_path', 'codex_bin'
+  ];
+  const sshListFields = ['capabilities', 'plugins'];
+  function sshCredentialKind() {
+    const cfg = sshEditor?.host?.config;
+    const auth = sshField('auth_type').value;
+    if (auth) return auth;
+    if (cfg?.password_env) return 'password';
+    if (sshField('key_path').value || cfg?.passphrase_env) return 'key';
+    return sshEditor?.host?.has_secret ? 'password' : 'agent';
+  }
+  function updateSSHForm() {
+    const auth = sshCredentialKind();
+    const direct = sshField('mode').value === 'direct';
+    by('ssh-key-field').hidden = by('ssh-passphrase-field').hidden = auth !== 'key';
+    by('ssh-password-field').hidden = auth !== 'password';
+    by('ssh-direct-url').hidden = by('ssh-direct-ca').hidden = !direct;
+    sshField('password').disabled = sshField('passphrase').disabled = sshField('clear_secret').checked;
+  }
+  function setSSHTestResult(result) {
+    sshEditor.result = result;
+    sshField('trust_host_key').checked = false;
+    const panel = by('ssh-test-result');
+    by('ssh-trust-field').hidden = result?.host_key_status !== 'untrusted';
+    panel.className = 'ssh-result';
+    if (!result) {
+      panel.textContent = '';
+      return;
+    }
+    const key = [result.host_key_type, result.host_key_fingerprint].filter(Boolean).join(' · ');
+    if (result.host_key_status === 'untrusted') {
+      panel.classList.add('warn');
+      panel.textContent = '首次连接，请核对主机指纹。\n' + key;
+    } else if (result.host_key_status === 'mismatch') {
+      panel.classList.add('bad');
+      panel.textContent = ['主机指纹与已信任的记录不符。请先核实远端主机。', key, result.error].filter(Boolean).join('\n');
+    } else if (!result.ok) {
+      panel.classList.add('bad');
+      panel.textContent = result.error || '连接失败。';
+    } else {
+      panel.classList.add('ok');
+      panel.textContent = [
+        '连接成功', [result.remote_os, result.remote_arch, result.remote_version].filter(Boolean).join(' · '),
+        '远端工具：' + (result.remote_tools?.join('、') || '未检测到'),
+        'systemd 用户服务：' + (result.systemd_user_ok ? '可用' : '不可用'), key
+      ].filter(Boolean).join('\n');
+    }
+  }
+  async function openSSHHost(host) {
+    const editor = {host, entries: []};
+    sshEditor = editor;
+    const cfg = host?.config || {};
+    sshForm.reset();
+    sshForm.querySelector('details').open = false;
+    for (const name of sshTextFields) sshField(name).value = cfg[name] || '';
+    for (const name of sshListFields) sshField(name).value = (cfg[name] || []).join(', ');
+    sshField('id').readOnly = Boolean(host);
+    sshField('port').value = cfg.port || '';
+    sshField('mode').value = cfg.mode || 'stdio';
+    sshField('auth_type').value = host ? (cfg.auth_type || '') : 'agent';
+    sshField('auto_connect').checked = host ? Boolean(cfg.auto_connect) : true;
+    for (const name of ['password', 'passphrase']) sshField(name).placeholder = host?.has_secret ? '已保存凭据，留空保持不变' : '';
+    by('ssh-clear-field').hidden = !host?.has_secret;
+    by('ssh-import-field').hidden = true;
+    by('ssh-host-title').textContent = host ? '编辑 SSH 云主机' : '添加 SSH 云主机';
+    by('ssh-host-error').textContent = '';
+    setSSHTestResult();
+    updateSSHForm();
+    showSSHDialog(sshHostModal);
+    try {
+      const {entries = []} = await api(sshPath + '/ssh-config');
+      if (sshEditor !== editor || !entries.length) return;
+      editor.entries = entries;
+      by('ssh-import').replaceChildren(new Option('选择别名', ''), ...entries.map((entry, i) => new Option(entry.alias, i)));
+      by('ssh-import-field').hidden = false;
+    } catch (error) {
+      if (sshEditor === editor && error.status === 401) sshError(error, by('ssh-host-error'));
+    }
+  }
+  function importSSHHost() {
+    const entry = sshEditor?.entries[by('ssh-import').value];
+    if (!entry) return;
+    sshField('ssh_config_alias').value = entry.alias;
+    sshField('host').value = entry.host_name || '';
+    sshField('port').value = entry.port || '';
+    sshField('user').value = entry.user || '';
+    sshField('key_path').value = entry.identity_files?.[0] || '';
+    sshField('proxy_jump').value = entry.proxy_jump || '';
+    sshField('auth_type').value = sshField('key_path').value ? 'key' : 'agent';
+    setSSHTestResult();
+    updateSSHForm();
+  }
+  function sshPayload() {
+    const previous = sshEditor.host?.config || {};
+    const config = {...previous};
+    for (const name of sshTextFields) config[name] = sshField(name).value.trim();
+    for (const name of sshListFields) config[name] = sshField(name).value.split(/[,，]/).map(value => value.trim()).filter(Boolean);
+    config.port = Number(sshField('port').value) || 0;
+    config.auto_connect = sshField('auto_connect').checked;
+    const targetChanged = ['host', 'port', 'ssh_config_alias', 'proxy_jump'].some(name =>
+      (config[name] || '') !== (previous[name] || ''));
+    if (targetChanged) delete config.host_key_fingerprint;
+    if (targetChanged || config.user !== (previous.user || '')) delete config.secret_ref;
+    if (sshField('clear_secret').checked) {
+      config.clear_secret = true;
+      delete config.secret_ref;
+      delete config.password_env;
+      delete config.passphrase_env;
+    } else if (sshCredentialKind() === 'password') {
+      config.password = sshField('password').value;
+    } else if (sshCredentialKind() === 'key') {
+      config.passphrase = sshField('passphrase').value;
+    }
+    return config;
+  }
+  function setSSHBusy(dialog, busy) {
+    dialog.toggleAttribute('data-busy', busy);
+    for (const control of dialog.querySelectorAll('button')) control.disabled = busy;
+  }
+  async function submitSSHHost(action) {
+    if (!sshEditor || sshHostModal.hasAttribute('data-busy')) return;
+    const editor = sshEditor;
+    const testing = action === 'test';
+    const errorNote = by('ssh-host-error');
+    errorNote.textContent = '';
+    if (!sshField('port').reportValidity() || (!testing && !sshField('id').reportValidity())) return;
+    const payload = sshPayload();
+    if (!payload.host && !payload.ssh_config_alias) {
+      errorNote.textContent = '请输入主机地址或 SSH 配置别名。';
+      return;
+    }
+    if (!testing && payload.mode === 'direct' && !payload.direct_hub_url) {
+      errorNote.textContent = '请输入远端可访问的 Hub URL。';
+      return;
+    }
+    if (!testing) {
+      if (editor.result?.host_key_status === 'mismatch') {
+        errorNote.textContent = '请先核实主机指纹，再测试连接。';
+        return;
+      }
+      if (editor.result?.host_key_status === 'untrusted') {
+        if (!sshField('trust_host_key').checked || !editor.result.host_key_authorized || !editor.result.host_key_fingerprint) {
+          errorNote.textContent = '请核对并确认主机指纹。';
+          return;
+        }
+        payload.trust_host_key = true;
+        payload.host_key_authorized = editor.result.host_key_authorized;
+        payload.host_key_fingerprint = editor.result.host_key_fingerprint;
+      }
+      payload.connect_now = action === 'connect';
+      payload.skip_connect = !payload.connect_now;
+    }
+    if (testing) {
+      by('ssh-test-result').className = 'ssh-result';
+      by('ssh-test-result').textContent = '正在测试连接…';
+      by('ssh-trust-field').hidden = true;
+    }
+    setSSHBusy(sshHostModal, true);
+    const controls = [...sshForm.querySelectorAll('input, select')].filter(control => !control.disabled);
+    for (const control of controls) control.disabled = true;
+    const method = !testing && editor.host ? 'PUT' : 'POST';
+    const path = testing ? sshPath + '/test' : editor.host ? sshHostPath(editor.host.config.id) : sshPath;
+    try {
+      const result = await api(path, {method, body: JSON.stringify(payload), hubError: true, timeout: testing ? 35_000 : 145_000});
+      if (sshEditor !== editor) return;
+      if (testing) setSSHTestResult(result);
+      else {
+        closeSSHDialog(sshHostModal, true);
+        stopPoll();
+        void refresh(true);
+      }
+    } catch (error) {
+      if (sshEditor === editor) {
+        if (testing) setSSHTestResult(editor.result);
+        sshError(error, errorNote);
+      }
+    } finally {
+      if (sshEditor === editor) {
+        for (const control of controls) control.disabled = false;
+        setSSHBusy(sshHostModal, false);
+      }
+    }
+  }
+
+  function renderSSHSettings() {
+    const lines = [
+      '当前生效：' + (sshSettings.effective_binary_mirror_url || '—'),
+      '凭据存储：' + (sshSettings.secret_backend || '—')
+    ];
+    by('ssh-settings-info').textContent = lines.join(' · ');
+  }
+  function openSSHSettings() {
+    by('ssh-default-mirror').value = sshSettings.default_binary_mirror_url || '';
+    by('ssh-settings-error').textContent = '';
+    renderSSHSettings();
+    showSSHDialog(sshSettingsModal);
+  }
+  async function saveSSHSettings(value) {
+    if (sshSettingsModal.hasAttribute('data-busy')) return;
+    const scope = session;
+    setSSHBusy(sshSettingsModal, true);
+    by('ssh-default-mirror').readOnly = true;
+    by('ssh-settings-error').textContent = '';
+    try {
+      const settings = await api(sshPath + '/settings', {
+        method: 'PUT', body: JSON.stringify({default_binary_mirror_url: value}), hubError: true
+      });
+      if (scope.signal.aborted) return;
+      sshSettings = settings;
+      by('ssh-default-mirror').value = settings.default_binary_mirror_url || '';
+      renderSSHSettings();
+      stopPoll();
+      void refresh(true);
+    } catch (error) {
+      if (!scope.signal.aborted) sshError(error, by('ssh-settings-error'));
+    } finally {
+      if (!scope.signal.aborted) {
+        by('ssh-default-mirror').readOnly = false;
+        setSSHBusy(sshSettingsModal, false);
+      }
+    }
+  }
+
+  function openSSHRemoval(host) {
+    sshRemoval = host.config.id;
+    by('ssh-remove-target').textContent = '确认移除 ' + (host.config.name || sshRemoval) + '（' + sshTarget(host) + '）？';
+    by('ssh-cleanup-remote').checked = false;
+    by('ssh-remove-error').textContent = '';
+    showSSHDialog(sshRemoveModal);
+  }
+  async function removeSSHHost() {
+    if (!sshRemoval || sshRemoveModal.hasAttribute('data-busy')) return;
+    const scope = session;
+    const id = sshRemoval;
+    const cleanup = by('ssh-cleanup-remote').checked;
+    setSSHBusy(sshRemoveModal, true);
+    by('ssh-cleanup-remote').disabled = true;
+    by('ssh-remove-error').textContent = '';
+    try {
+      await request(sshHostPath(id) + '?cleanup_remote=' + cleanup, {method: 'DELETE', hubError: true, timeout: 145_000});
+      if (scope.signal.aborted) return;
+      closeSSHDialog(sshRemoveModal, true);
+      stopPoll();
+      void refresh(true);
+    } catch (error) {
+      if (!scope.signal.aborted) sshError(error, by('ssh-remove-error'));
+    } finally {
+      if (!scope.signal.aborted && sshRemoval === id) {
+        by('ssh-cleanup-remote').disabled = false;
+        setSSHBusy(sshRemoveModal, false);
+      }
+    }
+  }
+  function renderSSHLog() {
+    const host = sshHosts.find(host => host.config.id === sshLogID);
+    if (!host) return;
+    const lines = (host.recent_stderr || []).join('\n');
+    by('ssh-log-target').textContent = (host.config.name || sshLogID) + ' · ' + sshTarget(host);
+    by('ssh-log-error').textContent = host.last_error || '';
+    by('ssh-log-note').hidden = !host.deploy_note;
+    by('ssh-log-note').textContent = host.deploy_note || '';
+    const output = lines || '暂无 SSH 输出。';
+    if (by('ssh-log-output').textContent !== output) by('ssh-log-output').textContent = output;
+    by('ssh-log-copy').disabled = !lines && !host.last_error && !host.deploy_note;
+  }
+  function openSSHLog(id) {
+    sshLogID = id;
+    renderSSHLog();
+    showSSHDialog(sshLogModal);
+  }
+  function showSSHDialog(dialog) {
+    sshDialogTriggers.set(dialog, document.activeElement);
+    dialog.showModal();
+  }
+  function closeSSHDialog(dialog, force = false) {
+    if (!force && dialog.hasAttribute('data-busy')) return;
+    const trigger = sshDialogTriggers.get(dialog);
+    sshDialogTriggers.delete(dialog);
+    dialog.close();
+    setSSHBusy(dialog, false);
+    if (dialog === sshHostModal) {
+      sshEditor = undefined;
+      sshForm.reset();
+      for (const control of sshForm.querySelectorAll('input, select')) control.disabled = false;
+      by('ssh-import').replaceChildren();
+    } else if (dialog === sshRemoveModal) {
+      sshRemoval = undefined;
+      by('ssh-cleanup-remote').disabled = false;
+    } else if (dialog === sshLogModal) {
+      sshLogID = undefined;
+      resetCopy(by('ssh-log-copy'));
+      for (const id of ['ssh-log-target', 'ssh-log-error', 'ssh-log-note', 'ssh-log-output', 'ssh-log-feedback']) by(id).textContent = '';
+    } else {
+      by('ssh-default-mirror').readOnly = false;
+    }
+    if (trigger && token) {
+      const current = trigger.isConnected ? trigger : findFocus(by('nodes'), trigger.dataset.focusKey);
+      (current || by('open-ssh-host')).focus({preventScroll: true});
+    }
   }
 
   function updateFilters() {
@@ -862,7 +1497,8 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
       if (statusFilter === 'active' && !jobActive(job)) return false;
       if (statusFilter === 'succeeded' && job.status !== 'succeeded') return false;
       if (statusFilter === 'failed' && !jobFailed(job)) return false;
-      return !query || [jobTitle(job), job.job_id, nodeName(job.node_id), job.node_id].some(text => text?.toLowerCase().includes(query));
+      return !query || [jobTitle(job), job.agent, job.model, job.job_id, nodeName(job.node_id), job.node_id]
+        .some(text => text?.toLowerCase().includes(query));
     });
     by('job-count').textContent = totalJobs > jobs.length
       ? '显示 ' + visible.length + ' 条 · 最近 ' + jobs.length + ' 条，共 ' + totalJobs + ' 条'
@@ -1426,9 +2062,9 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
   const sh = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
   function snippet(index, key = 'YOUR_TOKEN') {
     const address = by('hub-url').value.trim() || location.origin;
-    if (index === 0) return JSON.stringify({mcpServers: {banyan: {command: 'banyan', args: ['mcp'], env: {BANYAN_HUB_URL: address, BANYAN_TOKEN: key}}}}, null, 2);
+    if ([0, 2, 3, 4].includes(index)) return JSON.stringify({mcpServers: {banyan: {command: 'banyan', args: ['mcp'], env: {BANYAN_HUB_URL: address, BANYAN_TOKEN: key}}}}, null, 2);
     if (index === 1) return '[mcp_servers.banyan]\ncommand = "banyan"\nargs = ["mcp"]\ntool_timeout_sec = 900\n\n[mcp_servers.banyan.env]\nBANYAN_HUB_URL = ' + JSON.stringify(address) + '\nBANYAN_TOKEN = ' + JSON.stringify(key);
-    if (index === 2) return 'banyan init --preset win-runner --plugins playwright,windows-gui --hub-url ' + ps(address) + ' --token ' + ps(key) + '\nbanyan worker';
+    if (index === 5) return 'banyan init --preset win-runner --plugins playwright,windows-gui --hub-url ' + ps(address) + ' --token ' + ps(key) + '\nbanyan worker';
     return 'banyan init --preset linux-server --hub-url ' + sh(address) + ' --token ' + sh(key) + '\nbanyan worker';
   }
   function selectTemplate(index) {
@@ -1512,6 +2148,39 @@ button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(
   by('lock').addEventListener('click', () => lock());
   by('pause-all').addEventListener('click', () => { if (status) void setPause(!status.global_paused); });
   by('refresh').addEventListener('click', () => void refresh(true));
+  by('open-ssh-host').addEventListener('click', () => void openSSHHost());
+  by('open-ssh-settings').addEventListener('click', openSSHSettings);
+  for (const dialog of sshDialogs) {
+    const close = () => closeSSHDialog(dialog);
+    dismissible(dialog, close);
+    for (const control of dialog.querySelectorAll('[data-close-ssh]')) control.addEventListener('click', close);
+  }
+  by('ssh-import').addEventListener('change', importSSHHost);
+  sshForm.addEventListener('input', event => {
+    if (['host', 'port', 'user', 'ssh_config_alias', 'auth_type', 'key_path', 'proxy_jump', 'password',
+      'passphrase', 'clear_secret'].includes(event.target.name)) setSSHTestResult();
+    updateSSHForm();
+  });
+  by('ssh-test').addEventListener('click', () => void submitSSHHost('test'));
+  sshForm.addEventListener('submit', event => {
+    event.preventDefault();
+    void submitSSHHost(event.submitter?.id === 'ssh-save-connect' ? 'connect' : 'save');
+  });
+  by('ssh-settings-form').addEventListener('submit', event => {
+    event.preventDefault();
+    void saveSSHSettings(by('ssh-default-mirror').value.trim());
+  });
+  by('ssh-settings-reset').addEventListener('click', () => void saveSSHSettings(''));
+  by('ssh-remove-form').addEventListener('submit', event => {
+    event.preventDefault();
+    void removeSSHHost();
+  });
+  by('ssh-log-copy').addEventListener('click', event => {
+    const host = sshHosts.find(host => host.config.id === sshLogID);
+    if (!host) return;
+    const output = [host.last_error, host.deploy_note, ...(host.recent_stderr || [])].filter(Boolean).join('\n');
+    if (output) void copyText(event.currentTarget, output, by('ssh-log-feedback'));
+  });
   by('job-search').addEventListener('input', renderJobs);
   by('job-node-filter').addEventListener('change', renderJobs);
   by('job-status-filter').addEventListener('click', event => {
