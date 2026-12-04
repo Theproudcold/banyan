@@ -69,6 +69,10 @@ func TestOpsDoctorHTTPAndTLS(t *testing.T) {
 	cfg.Role = protocol.Runner
 	cfg.HubURL, cfg.Token, cfg.TLSCA = plain.URL, onDisk, caPath+".missing"
 	cfg.CodexBin = "banyan-test-unavailable-codex-8b17"
+	cfg.Agents = map[string]config.AgentConfig{
+		"ready-fixture":    {Adapter: "custom", Bin: "git"},
+		"disabled-fixture": {Adapter: "custom", Bin: "git", Enabled: new(false)},
+	}
 	cfg.Plugins = []config.PluginConfig{
 		{Name: "built-in", Enabled: true, Command: "@self", GUIExclusive: true},
 		{Name: "external", Enabled: true, Command: "git"},
@@ -86,7 +90,7 @@ func TestOpsDoctorHTTPAndTLS(t *testing.T) {
 				"--hub-url", test.hubURL, "--token", token, "--tls-ca", test.ca)
 			checks := opsChecks(t, data, token, onDisk)
 			for name, status := range map[string]string{
-				"runtime": "pass", "config": "pass", "git": "pass", "codex": "warn", "plugins": "pass", "hub": "pass",
+				"runtime": "pass", "config": "pass", "git": "pass", "codex": "warn", "agents": "pass", "plugins": "pass", "hub": "pass",
 			} {
 				if checks[name].Status != status {
 					t.Errorf("%s = %+v, want %s", name, checks[name], status)
@@ -102,6 +106,9 @@ func TestOpsDoctorHTTPAndTLS(t *testing.T) {
 			if got := checks["plugins"].Detail; !strings.Contains(got, "built-in:") || !strings.Contains(got, "external:") || strings.Contains(got, "disabled") {
 				t.Errorf("plugin detail = %q", got)
 			}
+			if got := checks["agents"].Detail; !strings.Contains(got, "ready-fixture (auth unknown)") || strings.Contains(got, "disabled-fixture") {
+				t.Errorf("agent detail = %q", got)
+			}
 		})
 	}
 	data := opsCLI(t, "", nil, 1, "doctor", "--json", "--config", configPath,
@@ -109,6 +116,18 @@ func TestOpsDoctorHTTPAndTLS(t *testing.T) {
 	checks := opsChecks(t, data, token, onDisk)
 	if result := checks["hub"]; result.Status != "fail" || !strings.Contains(result.Detail, "read TLS CA") || !strings.Contains(result.Detail, "[redacted]") {
 		t.Errorf("invalid CA = %+v", result)
+	}
+}
+
+func TestDoctorAgentsWarnsWhenOptionalCLIsAreMissing(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Agents = cfg.EffectiveAgents()
+	for name, settings := range cfg.Agents {
+		settings.Bin = filepath.Join(t.TempDir(), name)
+		cfg.Agents[name] = settings
+	}
+	if check := doctorAgents(cfg); check.Name != "agents" || check.Status != "warn" {
+		t.Fatalf("missing optional agents = %+v", check)
 	}
 }
 
@@ -300,12 +319,24 @@ func opsChecks(t *testing.T, data []byte, tokens ...string) map[string]doctorChe
 		}
 	}
 	var checks []doctorCheck
-	if err := json.Unmarshal(data, &checks); err != nil || len(checks) != 7 {
-		t.Fatalf("expected seven doctor checks, got %s (%v)", data, err)
+	if err := json.Unmarshal(data, &checks); err != nil {
+		t.Fatalf("decode doctor checks: %v", err)
 	}
 	byName := make(map[string]doctorCheck, len(checks))
 	for _, check := range checks {
+		if _, exists := byName[check.Name]; exists {
+			t.Fatalf("duplicate doctor check %q", check.Name)
+		}
 		byName[check.Name] = check
+	}
+	want := []string{"runtime", "config", "desktop", "git", "codex", "agents", "plugins", "hub"}
+	if len(byName) != len(want) {
+		t.Fatalf("got %d doctor checks, want %d: %s", len(byName), len(want), data)
+	}
+	for _, name := range want {
+		if _, exists := byName[name]; !exists {
+			t.Errorf("missing doctor check %q", name)
+		}
 	}
 	return byName
 }

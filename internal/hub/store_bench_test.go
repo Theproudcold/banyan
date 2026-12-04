@@ -4,13 +4,135 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"banyan/internal/config"
 	"banyan/internal/protocol"
+	"banyan/internal/transport"
 )
+
+func benchmarkSessionHub(b *testing.B) (*Hub, time.Time) {
+	b.Helper()
+	store, err := OpenJobStore(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for i := range 1000 {
+		group := i % 200
+		job := protocol.JobRecord{
+			JobResult: protocol.JobResult{JobID: fmt.Sprintf("%032x", i), Status: protocol.Succeeded},
+			Request:   protocol.JobRequest{Kind: protocol.Command, Command: "go"}, NodeID: "runner",
+			CreatedAt: now.Add(time.Duration(i-1000) * time.Second),
+			Session:   &protocol.JobSession{ID: fmt.Sprintf("auto-%016x", group), Origin: protocol.OriginAPI},
+		}
+		if err := store.save(job, sessionMetadata{SessionOwner: fmt.Sprintf("client-%d", group%20)}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	return &Hub{store: store}, now
+}
+
+func BenchmarkReuseAutoSession1000(b *testing.B) {
+	hub, now := benchmarkSessionHub(b)
+	input := sessionInput{JobSession: protocol.JobSession{Origin: protocol.OriginAPI}, sessionMetadata: sessionMetadata{SessionOwner: "client-19"}}
+	for b.Loop() {
+		hub.mu.Lock()
+		session := hub.assignSessionLocked("ffffffffffffffffffffffffffffffff", now, input)
+		hub.mu.Unlock()
+		if session.ID != "auto-00000000000000c7" {
+			b.Fatal(session.ID)
+		}
+	}
+}
+
+func BenchmarkJobsInSession1000(b *testing.B) {
+	hub, _ := benchmarkSessionHub(b)
+	for b.Loop() {
+		if jobs := hub.jobsInSession("auto-00000000000000c7"); len(jobs) != 5 {
+			b.Fatal(len(jobs))
+		}
+	}
+}
+
+func BenchmarkServeSessions1000(b *testing.B) {
+	hub, _ := benchmarkSessionHub(b)
+	for b.Loop() {
+		groups := hub.store.groupedSessions()
+		if len(groups) != 200 {
+			b.Fatal(len(groups))
+		}
+		for id, jobs := range groups {
+			_ = summarizeSession(id, jobs)
+		}
+	}
+}
+
+type perfTestConn struct{ transport.Conn }
+
+func (perfTestConn) SetReadDeadline(time.Time) error { return nil }
+func (perfTestConn) Close() error                    { return nil }
+
+func BenchmarkHubStatusDuringSave(b *testing.B) {
+	hub, err := New(config.Config{Token: "benchmark", DataDir: b.TempDir()})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(hub.Close)
+	const nodeID = "runner"
+	worker := &peer{conn: perfTestConn{}, out: make(chan protocol.Envelope, 1)}
+	hub.nodes[nodeID] = protocol.NodeInfo{NodeID: nodeID, Role: protocol.Runner, Online: true}
+	hub.workers[nodeID] = worker
+	request := protocol.JobRequest{Kind: protocol.Pipeline, Payload: json.RawMessage(`"` + strings.Repeat("x", 1<<20) + `"`)}
+	session := sessionInput{JobSession: protocol.JobSession{Origin: protocol.OriginDesktop}}
+	stop, started, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	var completed atomic.Uint64
+	go func() {
+		close(started)
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			job, status, err := hub.dispatch(request, nodeID, session)
+			if err != nil || status != http.StatusAccepted {
+				done <- fmt.Errorf("dispatch: %d %v", status, err)
+				return
+			}
+			<-worker.out
+			result, err := protocol.NewEnvelope(protocol.JobResultMessage, job.JobID, nodeID,
+				protocol.JobResult{JobID: job.JobID, Status: protocol.Succeeded})
+			if err != nil || !hub.receive(nodeID, worker, result) {
+				done <- fmt.Errorf("complete job: %v", err)
+				return
+			}
+			<-worker.out
+			completed.Add(1)
+		}
+	}()
+	<-started
+	var peak time.Duration
+	for b.Loop() {
+		start := time.Now()
+		_ = hub.Status()
+		peak = max(peak, time.Since(start))
+	}
+	writes := completed.Load()
+	close(stop)
+	if err := <-done; err != nil {
+		b.Fatal(err)
+	}
+	b.ReportMetric(float64(peak.Nanoseconds())/1e3, "peak-us/status")
+	b.ReportMetric(float64(writes)/b.Elapsed().Seconds(), "jobs/s")
+}
 
 func BenchmarkJobStoreStats1000(b *testing.B) {
 	store, err := OpenJobStore(b.TempDir())

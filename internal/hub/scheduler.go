@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -131,6 +132,25 @@ func ineligible(node protocol.NodeInfo, selector protocol.ScheduleSelector, gui 
 	}
 	for _, capability := range selector.RequireCaps {
 		if !slices.Contains(node.Capabilities, capability) {
+			if name, ok := strings.CutPrefix(capability, "agent:"); ok {
+				for _, agent := range node.Agents {
+					if agent.Name != name {
+						continue
+					}
+					switch {
+					// Discovery also sets Enabled to false when auto-detection finds no executable.
+					case !agent.Enabled && agent.Detail != "agent executable not found":
+						return "agent " + name + " is disabled"
+					case agent.Status == protocol.AgentDegraded || agent.AuthStatus == protocol.AuthUnauthenticated:
+						detail := "readiness check failed"
+						if agent.AuthStatus == protocol.AuthUnauthenticated {
+							detail = "not authenticated"
+						}
+						return "agent " + name + " is degraded: " + cmp.Or(agent.Detail, detail)
+					}
+					break
+				}
+			}
 			return "missing capability " + capability
 		}
 	}

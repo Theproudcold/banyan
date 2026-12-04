@@ -87,43 +87,62 @@ func tool(name, description, fields, required string) protocol.MCPTool {
 }
 
 var tools = []protocol.MCPTool{
-	tool("cluster_status", "Read cluster health and byte savings.", "", ""),
+	tool("cluster_status", "Read cluster health and byte savings. Optionally refresh worker capabilities.",
+		`"refresh":{"type":"boolean"},"node_id":{"type":"string"}`, ""),
 	tool("discover_plugins", "List a plugin's tools and schemas.",
 		`"plugin":{"type":"string"},"target_node":{"type":"string"},"refresh":{"type":"boolean"}`, `"plugin"`),
 	tool("call_plugin_tool", "Call a tool on an eligible worker.",
-		`"plugin":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},`+jobRoutingFields, `"plugin","tool"`),
+		`"plugin":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},"timeout_sec":{"type":"integer"},`+jobRoutingFields, `"plugin","tool"`),
 	tool("run_command", "Run a command with timeout_sec. For long jobs use async=true, then job_inspect(job_id, wait_sec).",
 		`"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"},"env":{"type":"object"},"timeout_sec":{"type":"integer"},"gui_exclusive":{"type":"boolean"},`+shellCommandFields+`,`+jobRoutingFields, `"command"`),
 	tool("run_pipeline", "Sync an optional repo and run steps until failure. Supports timeout_sec and async.",
-		`"repo_path":{"type":"string"},"include_overlay":{"type":"boolean"},"timeout_sec":{"type":"integer"},`+jobRoutingFields+
+		`"repo_path":{"type":"string"},"include_overlay":{"type":"boolean"},"timeout_sec":{"type":"integer"},"gui_exclusive":{"type":"boolean"},`+jobRoutingFields+
 			`,"steps":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"},"timeout_sec":{"type":"integer"},`+shellCommandFields+`},"required":["command"]}}`, `"steps"`),
 	tool("run_remote_codex", "Run Codex on an isolated branch and return its diff.",
 		`"repo_path":{"type":"string"},"prompt":{"type":"string"},"target_node":{"type":"string"},"timeout_sec":{"type":"integer"},"sandbox":{"enum":["workspace-write","read-only","danger-full-access"],"default":"workspace-write"},"extra_args":{"type":"array","items":{"type":"string"}},`+jobModeFields, `"repo_path","prompt"`),
-	tool("job_inspect", "List jobs or sessions. Inspect or cancel by job_id or session_id. Wait for a job with wait_sec, or read live logs and artifacts with tail, offset, limit, grep, or raw.",
-		`"job_id":{"type":"string"},"session_id":{"type":"string"},"list":{"enum":["jobs","sessions"]},"status":{"type":"string"},"cancel":{"type":"boolean"},"wait_sec":{"type":"integer"},"artifact_id":{"type":"string"},"node_id":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"grep":{"type":"string"},"tail":{"type":"boolean"},"raw":{"type":"boolean"}`, ""),
+	tool("job_inspect", "List, inspect, or cancel jobs and sessions. Wait for completion or readiness, or read live logs and artifacts.",
+		`"job_id":{"type":"string"},"session_id":{"type":"string"},"list":{"enum":["jobs","sessions"]},"status":{"type":"string"},"cancel":{"type":"boolean"},"wait_sec":{"type":"integer"},"wait_for_log":{"type":"string"},"wait_for_port":{"type":"integer"},"artifact_id":{"type":"string"},"node_id":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"grep":{"type":"string"},"tail":{"type":"boolean"},"raw":{"type":"boolean"}`, ""),
 	tool("transfer_files", "Send Hub files, inline files, or a unified patch to an allowed Worker directory. Use dry_run to preflight.",
 		`"target_dir":{"type":"string"},"source_dir":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"git_dirty":{"type":"boolean"},`+
 			`"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"data":{"type":"string"},"encoding":{"enum":["","utf8","base64"]},"sha256":{"type":"string"},"executable":{"type":"boolean"},"delete":{"type":"boolean"}},"required":["path"]}},`+
 			`"patch":{"type":"string"},"patch_encoding":{"enum":["","utf8","base64"]},"patch_sha256":{"type":"string"},"dry_run":{"type":"boolean"},`+jobRoutingFields, `"target_dir"`),
+	tool("fetch_files", "List or read Worker files, or pull paths into a Hub directory.",
+		`"mode":{"enum":["list","read","pull"]},"source_dir":{"type":"string"},"path":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"dest_dir":{"type":"string"},`+
+			`"max_depth":{"type":"integer"},"glob":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"tail":{"type":"boolean"},"grep":{"type":"string"},"raw":{"type":"boolean"},"dry_run":{"type":"boolean"},`+
+			nodeRoutingFields+`,"strategy":{"type":"string"}`, `"mode","source_dir"`),
+	tool("run_remote_agent", "Run a named agent on an isolated branch and return its diff.",
+		`"agent":{"type":"string"},"repo_path":{"type":"string"},"prompt":{"type":"string"},"model":{"type":"string"},`+
+			`"sandbox":{"enum":["workspace-write","read-only","danger-full-access"],"default":"workspace-write"},"include_overlay":{"type":"boolean"},`+
+			`"continue_job_id":{"type":"string"},"base_branch":{"type":"string"},"timeout_sec":{"type":"integer"},"extra_args":{"type":"array","items":{"type":"string"}},`+
+			`"parent_job_id":{"type":"string"},"thread_ref":{"type":"string"},`+jobRoutingFields, `"agent","repo_path","prompt"`),
 }
 
 const instructions = `# Banyan
 
-Use cluster_status to find available Worker nodes and discover_plugins to get a plugin's tool schemas before calling it.
+Find workers and agents with cluster_status. Use cluster_status(refresh: true) to rescan, or add node_id to refresh one. Use discover_plugins for schemas and call_plugin_tool with timeout_sec for call deadlines.
 
-Use shell (for example, auto) in run_command or a pipeline step to run a script without args. Use stdin to pass up to 1 MiB of input to the command.
+In run_command or a pipeline step, use shell (e.g. auto) for scripts and stdin for up to 1 MiB of input.
 
-run_command, run_pipeline, and run_remote_codex accept timeout_sec (1..86400). For builds, installs, or tests likely to exceed about 60 seconds, set async: true and timeout_sec together. Use job_inspect with the returned job_id and wait_sec between 30 and 120, repeating until the job reaches a terminal state.
+Run run_remote_agent with agent, repo_path, and prompt on an isolated branch. For long jobs, set async: true and timeout_sec (1..86400), then poll job_inspect with job_id and wait_sec (1..120).
 
-Use optional session_id and session_title to group related calls. The Hub groups calls automatically when session_id is omitted. In job_inspect, use list with jobs or sessions, or pass session_id to inspect a session. Set cancel: true with job_id or session_id to stop active work.
+On the first Banyan call in a conversation or task, pass a stable session_id (prefer the current conversation ID when known) and a short session_title summarizing the user's goal in their language. Reuse that session_id on later calls to keep concurrent conversations sharing one MCP process separate in Banyan. Later calls with the same ID can omit session_title and inherit it. Without session_id, the Hub groups calls by MCP connection, workspace, and idle window.
 
-Read live or completed job logs with job_inspect using job_id, tail: true, and limit: 120. For paging, use offset and limit, then continue at next_offset. Use grep to search. For a saved diff or image, pass artifact_id together with job_id or node_id. Use raw: true to fetch it whole.
+Use job_inspect to list jobs or sessions and inspect or cancel by job_id or session_id.
 
-Use transfer_files with source_dir and git_dirty or paths to stage Hub files, files for inline content, or patch for a unified diff. The Worker checks allowed_transfer_roots and SHA-256 before writing. Use dry_run: true to preflight.`
+For background services, start with async: true, then use job_inspect with job_id and wait_for_log (line pattern) or wait_for_port (Worker loopback TCP). The default wait is 30 seconds.
+
+Read live or saved logs using job_id and tail or page with offset, limit, and next_offset. Use grep to search. For a saved diff or image, use artifact_id with job_id or node_id and raw: true for the full file.
+
+Use transfer_files with source_dir and git_dirty or paths, files for inline content, or patch for a unified diff. The Worker checks allowed_transfer_roots and SHA-256. Use dry_run to preflight.
+
+Use fetch_files to list an allowed Worker directory, read with slicing or raw, or pull into a Hub dest_dir. Use dry_run to preview a pull.`
 
 const (
-	jobModeFields      = `"strategy":{"type":"string"},"async":{"type":"boolean"},"session_id":{"type":"string"},"session_title":{"type":"string"}`
-	jobRoutingFields   = `"target_node":{"type":"string"},"os":{"type":"string"},"require_caps":{"type":"array","items":{"type":"string"}},` + jobModeFields
+	jobModeFields = `"strategy":{"type":"string"},"async":{"type":"boolean"},` +
+		`"session_id":{"type":"string","description":"Stable conversation or task ID. Reuse it. Without it, group by MCP connection, workspace, and idle window."},` +
+		`"session_title":{"type":"string","description":"Short title for the desktop Tasks view. Summarize the user's goal. Calls with the same session_id inherit the title."}`
+	nodeRoutingFields  = `"target_node":{"type":"string"},"os":{"type":"string"},"require_caps":{"type":"array","items":{"type":"string"}}`
+	jobRoutingFields   = nodeRoutingFields + "," + jobModeFields
 	shellCommandFields = `"shell":{"enum":["auto","pwsh","powershell","cmd","sh","bash"]},"stdin":{"type":"string"}`
 )
 
@@ -380,6 +399,18 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 	}
 	switch in.Name {
 	case "cluster_status":
+		var args struct {
+			Refresh bool   `json:"refresh"`
+			NodeID  string `json:"node_id"`
+		}
+		if err := decodeArgs(in.Arguments, &args); err != nil {
+			return fail(err)
+		}
+		if args.Refresh {
+			if err := server.refreshNodes(ctx, args.NodeID); err != nil {
+				return fail(err)
+			}
+		}
 		return handle(http.MethodGet, "api/status", nil)
 	case "discover_plugins":
 		var args protocol.PluginDiscoverRequest
@@ -429,6 +460,21 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 		}
 		args.RemoteCodexRequest.Selector = args.selector()
 		return run("api/jobs/codex", args.RemoteCodexRequest, args.routedArgs)
+	case "run_remote_agent":
+		type submission struct {
+			protocol.RemoteAgentRequest
+			ParentJobID string `json:"parent_job_id,omitempty"`
+			ThreadRef   string `json:"thread_ref,omitempty"`
+		}
+		var args struct {
+			submission
+			routedArgs
+		}
+		if err := decodeArgs(in.Arguments, &args); err != nil {
+			return fail(err)
+		}
+		args.RemoteAgentRequest.Selector = args.selector()
+		return run("api/jobs/agent", args.submission, args.routedArgs)
 	case "transfer_files":
 		var args struct {
 			protocol.TransferRequest
@@ -439,6 +485,32 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 		}
 		args.TransferRequest.Selector = args.selector()
 		return run("api/jobs/transfer", args.TransferRequest, args.routedArgs)
+	case "fetch_files":
+		var args struct {
+			protocol.FetchFilesRequest
+			routedArgs
+		}
+		if err := decodeArgs(in.Arguments, &args); err != nil {
+			return fail(err)
+		}
+		args.FetchFilesRequest.Selector = args.selector()
+		var result protocol.FetchFilesResponse
+		if err := server.do(ctx, http.MethodPost, "api/files/fetch", nil, args.FetchFilesRequest, &result); err != nil {
+			return fail(err)
+		}
+		var imageData string
+		if result.Mode == "read" && strings.HasPrefix(result.MIMEType, "image/") && result.Encoding == "base64" {
+			imageData, result.Data = result.Data, ""
+		}
+		metadata, err := json.Marshal(result)
+		if err != nil {
+			return fail(err)
+		}
+		content := []protocol.MCPContent{{Type: "text", Text: string(metadata)}}
+		if imageData != "" {
+			content = append(content, protocol.MCPContent{Type: "image", MIMEType: result.MIMEType, Data: imageData})
+		}
+		return toolResult{Content: content}
 	case "job_inspect":
 		result, err := server.inspect(ctx, in.Arguments)
 		if err != nil {
@@ -450,21 +522,50 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 	}
 }
 
+func (server *Server) refreshNodes(ctx context.Context, nodeID string) error {
+	refresh := func(id string) error {
+		segment := url.PathEscape(id)
+		if segment == "." || segment == ".." {
+			segment = strings.ReplaceAll(segment, ".", "%2E")
+		}
+		return server.do(ctx, http.MethodPost, "api/nodes/"+segment+"/refresh", nil, nil, nil)
+	}
+	if nodeID != "" {
+		return refresh(nodeID)
+	}
+	var status struct {
+		Nodes []protocol.NodeInfo `json:"nodes"`
+	}
+	if err := server.do(ctx, http.MethodGet, "api/status", nil, nil, &status); err != nil {
+		return err
+	}
+	var pending sync.WaitGroup
+	for _, node := range status.Nodes {
+		if node.Online && node.NodeID != "" {
+			pending.Go(func() { _ = refresh(node.NodeID) })
+		}
+	}
+	pending.Wait()
+	return ctx.Err()
+}
+
 func (server *Server) inspect(ctx context.Context, input json.RawMessage) (toolResult, error) {
 	var args struct {
-		JobID      string `json:"job_id"`
-		SessionID  string `json:"session_id"`
-		List       string `json:"list"`
-		Status     string `json:"status"`
-		Cancel     bool   `json:"cancel"`
-		WaitSec    int    `json:"wait_sec"`
-		ArtifactID string `json:"artifact_id"`
-		NodeID     string `json:"node_id"`
-		Offset     int    `json:"offset"`
-		Limit      int    `json:"limit"`
-		Grep       string `json:"grep"`
-		Tail       bool   `json:"tail"`
-		Raw        bool   `json:"raw"`
+		JobID       string `json:"job_id"`
+		SessionID   string `json:"session_id"`
+		List        string `json:"list"`
+		Status      string `json:"status"`
+		Cancel      bool   `json:"cancel"`
+		WaitSec     int    `json:"wait_sec"`
+		WaitForLog  string `json:"wait_for_log"`
+		WaitForPort int    `json:"wait_for_port"`
+		ArtifactID  string `json:"artifact_id"`
+		NodeID      string `json:"node_id"`
+		Offset      int    `json:"offset"`
+		Limit       int    `json:"limit"`
+		Grep        string `json:"grep"`
+		Tail        bool   `json:"tail"`
+		Raw         bool   `json:"raw"`
 	}
 	if err := decodeArgs(input, &args); err != nil {
 		return toolResult{}, err
@@ -480,6 +581,24 @@ func (server *Server) inspect(ctx context.Context, input json.RawMessage) (toolR
 			}
 		}
 		return false
+	}
+	if hasAny("wait_for_log", "wait_for_port") {
+		switch {
+		case hasAny("wait_for_log") && hasAny("wait_for_port"):
+			return toolResult{}, errors.New("wait_for_log and wait_for_port cannot be combined")
+		case hasAny("list", "cancel", "artifact_id", "offset", "limit", "grep", "tail", "raw"):
+			return toolResult{}, errors.New("readiness waits cannot be combined with list, cancel, artifact_id, or log slicing")
+		case hasAny("session_id") && args.JobID == "":
+			return toolResult{}, errors.New("readiness waits require job_id for session inspection")
+		case hasAny("wait_for_port") && (args.WaitForPort < 1 || args.WaitForPort > 65535):
+			return toolResult{}, errors.New("wait_for_port must be between 1 and 65535")
+		case len(args.WaitForLog) > 4096:
+			return toolResult{}, errors.New("wait_for_log must be at most 4096 bytes")
+		case hasAny("wait_sec") && (args.WaitSec < 1 || args.WaitSec > 120):
+			return toolResult{}, errors.New("wait_sec must be between 1 and 120")
+		case !hasAny("wait_sec") && (args.WaitForLog != "" || args.WaitForPort != 0):
+			args.WaitSec = 30
+		}
 	}
 	if args.List != "" {
 		if hasAny("job_id", "artifact_id", "cancel", "wait_sec", "grep", "tail", "raw") {
@@ -617,6 +736,12 @@ func (server *Server) inspect(ctx context.Context, input json.RawMessage) (toolR
 		}
 		path += "/wait"
 		query = url.Values{"timeout_sec": {strconv.Itoa(args.WaitSec)}}
+		if args.WaitForLog != "" {
+			query.Set("wait_for_log", args.WaitForLog)
+		}
+		if args.WaitForPort != 0 {
+			query.Set("wait_for_port", strconv.Itoa(args.WaitForPort))
+		}
 	}
 	var job protocol.JobRecord
 	if err := server.do(ctx, method, path, query, nil, &job); err != nil {
@@ -654,6 +779,7 @@ func (server *Server) runJob(ctx context.Context, path string, params any, async
 	waitPath := "api/jobs/" + id + "/wait"
 	query := url.Values{"timeout_sec": {"30"}}
 	for !job.Terminal() {
+		job.LiveTail = ""
 		if err := server.do(ctx, http.MethodGet, waitPath, query, nil, &job); err != nil {
 			return job, err
 		}
@@ -670,10 +796,12 @@ func renderJob(job protocol.JobRecord) toolResult {
 	}
 	view := struct {
 		protocol.JobResult
-		NodeID  string               `json:"node_id"`
-		Kind    string               `json:"kind"`
-		Session *protocol.JobSession `json:"session,omitempty"`
-	}{job.JobResult, job.NodeID, job.Request.Kind, job.Session}
+		NodeID      string               `json:"node_id"`
+		Kind        string               `json:"kind"`
+		Session     *protocol.JobSession `json:"session,omitempty"`
+		ParentJobID string               `json:"parent_job_id,omitempty"`
+		ThreadRef   string               `json:"thread_ref,omitempty"`
+	}{job.JobResult, job.NodeID, job.Request.Kind, job.Session, job.Request.ParentJobID, job.Request.ThreadRef}
 	raw, _ := json.Marshal(view)
 	content := append([]protocol.MCPContent{{Type: "text", Text: string(raw)}}, images...)
 	return toolResult{Content: content, IsError: job.Status == protocol.Failed || job.Status == protocol.Cancelled}

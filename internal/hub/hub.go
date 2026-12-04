@@ -23,6 +23,8 @@ import (
 
 	"banyan/internal/config"
 	"banyan/internal/protocol"
+	"banyan/internal/sshhost"
+	"banyan/internal/transport"
 	"banyan/internal/web"
 	"banyan/internal/ws"
 )
@@ -32,7 +34,7 @@ const (
 	writeTimeout       = 60 * time.Second
 	authLimit          = 20
 	authLockout        = 60 * time.Second
-	maxJobPayloadBytes = ws.MaxMessageSize - (16 << 10)
+	maxJobPayloadBytes = transport.MaxMessageSize - (16 << 10)
 	// JSON may need six bytes to encode each byte of stdin.
 	maxCommandRequestBytes = 1<<20 + 6*protocol.MaxStdinBytes
 )
@@ -44,28 +46,48 @@ type Hub struct {
 	handler       http.Handler
 	store         *JobStore
 	tokens        *TokenStore
+	sshHosts      *sshhost.Manager
 	logger        *log.Logger
 	workerTimeout time.Duration
 	now           func() time.Time
+	fetchWrite    chan struct{}
 
-	mu           sync.Mutex
-	pairing      pairState
-	authAttempts map[string]authAttempt
-	nodes        map[string]protocol.NodeInfo
-	workers      map[string]*peer
-	inflight     map[string]map[string]bool
-	connections  map[*ws.Conn]workerCredential
-	waiters      map[string]map[chan struct{}]struct{}
-	logStreams   map[string]*jobLogStream
-	closedLogs   []string
-	globalPaused bool
-	closed       bool
-	closedCh     chan struct{}
-	gcDone       chan struct{}
+	// Serialize each job's Hub side effects with its durable transitions. Store
+	// stripes and mu are acquired separately, never while holding each other.
+	jobTransitions  [64]sync.Mutex
+	nodeTransitions sync.Map // node ID -> *sync.Mutex, for registration and job frames
+	pauseMu         sync.Mutex
+
+	mu              sync.Mutex
+	pairing         pairState
+	authAttempts    map[string]authAttempt
+	nodes           map[string]protocol.NodeInfo
+	workers         map[string]*peer
+	inflight        map[string]map[string]bool
+	pendingDispatch map[string]protocol.JobRecord
+	pendingAuto     map[autoOwnerKey][]storedJob
+	connections     map[*workerConnection]struct{}
+	waiters         map[string]map[chan struct{}]struct{}
+	logStreams      map[string]*jobLogStream
+	jobTelemetry    map[string]jobTelemetry
+	events          map[chan protocol.ClusterEvent]struct{}
+	closedLogs      []string
+	globalPaused    bool
+	closed          bool
+	closedCh        chan struct{}
+	gcDone          chan struct{}
+	workflows       *workflowStore
+}
+
+var _ transport.Conn = (*ws.Conn)(nil)
+
+type workerConnection struct {
+	conn       transport.Conn
+	credential workerCredential
 }
 
 type peer struct {
-	conn       *ws.Conn
+	conn       transport.Conn
 	out        chan protocol.Envelope
 	done       chan struct{}
 	calls      map[string]chan protocol.Envelope
@@ -109,18 +131,26 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	if err != nil {
 		return nil, err
 	}
+	workflows, err := openWorkflowStore(cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
 	hub := &Hub{
-		token: adminDigest, store: store, tokens: tokens,
+		token: adminDigest, store: store, tokens: tokens, workflows: workflows,
 		rawToken: cfg.Token, hubName: pairHubName(cfg),
 		authAttempts: make(map[string]authAttempt),
 		nodes:        make(map[string]protocol.NodeInfo), workers: make(map[string]*peer),
-		inflight:    make(map[string]map[string]bool),
-		connections: make(map[*ws.Conn]workerCredential), globalPaused: cfg.GlobalPaused,
-		waiters:    make(map[string]map[chan struct{}]struct{}),
-		logStreams: make(map[string]*jobLogStream),
-		closedCh:   make(chan struct{}), gcDone: make(chan struct{}),
+		inflight:        make(map[string]map[string]bool),
+		pendingDispatch: make(map[string]protocol.JobRecord), pendingAuto: make(map[autoOwnerKey][]storedJob),
+		connections: make(map[*workerConnection]struct{}), globalPaused: cfg.GlobalPaused,
+		waiters:      make(map[string]map[chan struct{}]struct{}),
+		logStreams:   make(map[string]*jobLogStream),
+		jobTelemetry: make(map[string]jobTelemetry),
+		events:       make(map[chan protocol.ClusterEvent]struct{}),
+		closedCh:     make(chan struct{}), gcDone: make(chan struct{}),
 		logger: log.New(io.Discard, "", 0), workerTimeout: workerTimeout,
-		now: time.Now,
+		now:        time.Now,
+		fetchWrite: make(chan struct{}, 1),
 	}
 	for _, job := range store.List() {
 		if !job.Terminal() {
@@ -135,11 +165,18 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	if err := hub.pruneJobs(time.Now(), maxAge, maxTerminal); err != nil {
 		return nil, fmt.Errorf("prune stored jobs: %w", err)
 	}
+	hub.sshHosts, err = sshhost.New(cfg, hub)
+	if err != nil {
+		return nil, fmt.Errorf("initialize SSH hosts: %w", err)
+	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /{$}", web.Handler())
 	mux.HandleFunc("/ws/worker", hub.authWorker)
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/status", hub.serveStatus)
+	hub.registerSSHHostRoutes(api)
+	api.HandleFunc("GET /api/events", hub.serveEvents)
+	api.HandleFunc("POST /api/nodes/{id}/refresh", hub.serveRefreshNode)
 	api.HandleFunc("GET /api/jobs", hub.serveJobs)
 	api.HandleFunc("GET /api/jobs/{id}", hub.serveJob)
 	api.HandleFunc("GET /api/jobs/{id}/wait", hub.serveJobWait)
@@ -151,7 +188,14 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	api.HandleFunc("POST /api/sync", hub.serveSync)
 	api.HandleFunc("POST /api/jobs/pipeline", hub.servePipeline)
 	api.HandleFunc("POST /api/jobs/transfer", hub.serveTransfer)
+	api.HandleFunc("POST /api/files/fetch", hub.serveFetchFiles)
 	api.HandleFunc("POST /api/jobs/codex", hub.serveCodex)
+	api.HandleFunc("POST /api/jobs/agent", hub.serveAgent)
+	api.HandleFunc("POST /api/workflows", hub.serveStartWorkflow)
+	api.HandleFunc("GET /api/workflows", hub.serveWorkflows)
+	api.HandleFunc("GET /api/workflows/{id}", hub.serveWorkflow)
+	api.HandleFunc("GET /api/workflows/{id}/wait", hub.serveWorkflowWait)
+	api.HandleFunc("POST /api/workflows/{id}/cancel", hub.serveWorkflowCancel)
 	api.HandleFunc("POST /api/plugins/discover", hub.servePluginDiscover)
 	api.HandleFunc("POST /api/plugins/call", hub.servePluginCall)
 	api.HandleFunc("GET /api/artifacts/{nodeID}/{artifactID}", hub.serveArtifact)
@@ -174,6 +218,7 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	mux.HandleFunc("/api/", hub.authAdmin(api.ServeHTTP))
 	hub.handler = mux
 	go hub.runJobGC(maxAge, maxTerminal)
+	hub.sshHosts.Start()
 	return hub, nil
 }
 
@@ -212,8 +257,14 @@ func (hub *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hub.handler.ServeHTTP(w, r)
 }
 
-// Close releases upgraded connections, which are outside http.Server shutdown.
+// Close releases worker connections, which are outside http.Server shutdown.
 func (hub *Hub) Close() {
+	if hub.workflows != nil {
+		hub.workflows.close()
+	}
+	if hub.sshHosts != nil {
+		hub.sshHosts.Close()
+	}
 	hub.mu.Lock()
 	if !hub.closed {
 		hub.closed = true
@@ -224,12 +275,22 @@ func (hub *Hub) Close() {
 		for id := range hub.logStreams {
 			hub.closeJobLogLocked(id, nil)
 		}
-		for conn := range hub.connections {
-			_ = conn.Close()
+		for subscriber := range hub.events {
+			close(subscriber)
+			delete(hub.events, subscriber)
+		}
+		for worker := range hub.connections {
+			_ = worker.conn.Close()
 		}
 	}
 	hub.mu.Unlock()
 	<-hub.gcDone
+}
+
+func (hub *Hub) IsNodeOnline(nodeID string) bool {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	return hub.nodes[nodeID].Online
 }
 
 func (hub *Hub) notifyJobLocked(id string) {
@@ -245,10 +306,10 @@ func (hub *Hub) waitJob(ctx context.Context, id string) (protocol.JobRecord, boo
 	for {
 		job, ok := hub.store.Get(id)
 		if !ok || job.Terminal() || hub.closed {
-			return job, ok, nil
+			return hub.withJobTelemetryLocked(job), ok, nil
 		}
 		if err := ctx.Err(); err != nil {
-			return job, true, err
+			return hub.withJobTelemetryLocked(job), true, err
 		}
 		ch := make(chan struct{})
 		if hub.waiters[id] == nil {
@@ -339,38 +400,77 @@ func (hub *Hub) serveWorker(w http.ResponseWriter, r *http.Request, credential w
 	if err != nil {
 		return
 	}
+	_ = hub.serveWorkerConn(r.Context(), conn, r.RemoteAddr, credential)
+}
+
+// AttachTrustedWorker serves a connection authenticated outside the Hub and
+// takes ownership of it. The worker must register with the exact expected ID.
+func (hub *Hub) AttachTrustedWorker(ctx context.Context, conn transport.Conn, expectedNodeID string) error {
+	if strings.TrimSpace(expectedNodeID) == "" {
+		_ = conn.Close()
+		return errors.New("expected worker node ID is required")
+	}
+	err := hub.serveWorkerConn(ctx, conn, "trusted worker "+expectedNodeID, workerCredential{
+		nodeID: expectedNodeID, trusted: true,
+	})
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	select {
+	case <-hub.closedCh:
+		return nil
+	default:
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+}
+
+func (hub *Hub) serveWorkerConn(ctx context.Context, conn transport.Conn, remoteLabel string, credential workerCredential) error {
 	defer conn.Close()
-	hub.logger.Printf("worker connection from %q", r.RemoteAddr)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	hub.logger.Printf("worker connection from %q", remoteLabel)
+	tracked := &workerConnection{conn: conn, credential: credential}
 	hub.mu.Lock()
 	if hub.closed || !hub.tokens.accepts(credential) {
 		hub.mu.Unlock()
-		return
+		return errors.New("worker connection no longer accepted")
 	}
-	hub.connections[conn] = credential
+	hub.connections[tracked] = struct{}{}
 	hub.mu.Unlock()
 	defer func() {
 		hub.mu.Lock()
-		delete(hub.connections, conn)
+		delete(hub.connections, tracked)
 		hub.mu.Unlock()
 	}()
 
 	_ = conn.SetReadDeadline(time.Now().Add(hub.workerTimeout))
 	envelope, err := readEnvelope(conn)
+	if err != nil {
+		return fmt.Errorf("read worker registration: %w", err)
+	}
 	var node protocol.NodeInfo
-	if err != nil || envelope.Type != protocol.Register ||
+	if envelope.Type != protocol.Register ||
 		json.Unmarshal(envelope.Payload, &node) != nil ||
-		strings.TrimSpace(node.NodeID) == "" || envelope.NodeID != node.NodeID || node.MaxConcurrentJobs < 0 ||
-		(credential.nodeID != "" && node.NodeID != credential.nodeID) {
-		return
+		strings.TrimSpace(node.NodeID) == "" || envelope.NodeID != node.NodeID || node.MaxConcurrentJobs < 0 {
+		return errors.New("invalid worker registration")
+	}
+	if credential.nodeID != "" && node.NodeID != credential.nodeID {
+		return fmt.Errorf("worker node ID %q does not match expected ID %q", node.NodeID, credential.nodeID)
 	}
 	switch node.Role {
 	case protocol.Workstation, protocol.Runner, protocol.Server:
 	default:
-		return
+		return fmt.Errorf("invalid worker role %q", node.Role)
 	}
 	worker := hub.register(conn, node, credential)
 	if worker == nil {
-		return
+		return errors.New("worker registration rejected")
 	}
 	names := make([]string, 0, len(node.Plugins))
 	for _, plugin := range node.Plugins {
@@ -381,25 +481,42 @@ func (hub *Hub) serveWorker(w http.ResponseWriter, r *http.Request, credential w
 	defer hub.disconnect(node.NodeID, worker)
 	for {
 		envelope, err := readEnvelope(conn)
-		if err != nil || envelope.NodeID != node.NodeID || !hub.receive(node.NodeID, worker, envelope) {
-			return
+		if err != nil {
+			return fmt.Errorf("read worker frame: %w", err)
+		}
+		if envelope.NodeID != node.NodeID || !hub.receive(node.NodeID, worker, envelope) {
+			return errors.New("invalid worker frame")
 		}
 	}
 }
 
-func (hub *Hub) register(conn *ws.Conn, node protocol.NodeInfo, credential workerCredential) *peer {
+func (hub *Hub) register(conn transport.Conn, node protocol.NodeInfo, credential workerCredential) *peer {
+	transition := hub.nodeTransition(node.NodeID)
+	transition.Lock()
+	defer transition.Unlock()
+
+	hub.mu.Lock()
+	// Revocation may race with a registration frame already read from the socket.
+	accepted := !hub.closed && hub.tokens.accepts(credential)
+	hub.mu.Unlock()
+	if !accepted {
+		return nil
+	}
+	var reconciled []protocol.JobRecord
+	var err error
+	if node.KnownJobs != nil {
+		reconciled, err = hub.reconcileOrphans(node.NodeID, *node.KnownJobs)
+		node.KnownJobs = nil
+	}
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
-	// Revocation may race with a registration frame already read from the socket.
-	if hub.closed || !hub.tokens.accepts(credential) {
+	for _, job := range reconciled {
+		hub.finishTerminalJobLocked(job)
+	}
+	if err != nil || hub.closed || !hub.tokens.accepts(credential) {
 		return nil
 	}
-	knownJobs := node.KnownJobs
-	node.KnownJobs = nil
 	resume := hub.store.List()
-	if knownJobs != nil && !hub.reconcileOrphans(node.NodeID, *knownJobs, resume, hub.now().UTC()) {
-		return nil
-	}
 	worker := &peer{
 		conn: conn, out: make(chan protocol.Envelope, 64+len(resume)), done: make(chan struct{}),
 		calls: make(map[string]chan protocol.Envelope), credential: credential,
@@ -411,6 +528,7 @@ func (hub *Hub) register(conn *ws.Conn, node protocol.NodeInfo, credential worke
 	_ = conn.SetReadDeadline(node.LastSeen.Add(hub.workerTimeout))
 	node.Paused = hub.nodes[node.NodeID].Paused
 	hub.nodes[node.NodeID], hub.workers[node.NodeID] = node, worker
+	hub.publishEventLocked(protocol.ClusterEvent{Type: "node.online", NodeID: node.NodeID, CapabilityRev: node.CapabilityRev})
 	state := protocol.PauseState{GlobalPaused: hub.globalPaused, NodePaused: node.Paused}
 	for _, job := range resume {
 		if job.NodeID == node.NodeID && job.Status == protocol.Cancelling {
@@ -419,56 +537,77 @@ func (hub *Hub) register(conn *ws.Conn, node protocol.NodeInfo, credential worke
 	}
 	worker.send(protocol.RegisterAck, "", node.NodeID, state)
 	// Replay only commands whose execution had not been acknowledged.
+	var replay []protocol.JobRequest
 	for _, job := range slices.Backward(resume) {
 		if job.NodeID == node.NodeID && job.Status == protocol.Dispatched {
-			worker.sendJob(node.NodeID, job.Request)
+			if _, pending := hub.pendingDispatch[job.JobID]; !pending {
+				replay = append(replay, job.Request)
+			}
 		}
 	}
-	go worker.writeLoop()
+	go worker.writeLoop(node.NodeID, replay)
 	return worker
 }
 
-// reconcileOrphans runs with hub.mu held and updates resume for the registration acknowledgement.
-func (hub *Hub) reconcileOrphans(nodeID string, knownJobs []string, resume []protocol.JobRecord, now time.Time) bool {
+func (hub *Hub) nodeTransition(id string) *sync.Mutex {
+	if lock, ok := hub.nodeTransitions.Load(id); ok {
+		return lock.(*sync.Mutex)
+	}
+	lock, _ := hub.nodeTransitions.LoadOrStore(id, new(sync.Mutex))
+	return lock.(*sync.Mutex)
+}
+
+// Registration holds the node transition lock while reconciling, so mutable
+// job frames from an older connection cannot race with its orphan snapshot.
+func (hub *Hub) reconcileOrphans(nodeID string, knownJobs []string) ([]protocol.JobRecord, error) {
 	known := make(map[string]struct{}, len(knownJobs))
 	for _, id := range knownJobs {
 		if protocol.ValidJobID(id) {
 			known[id] = struct{}{}
 		}
 	}
-	count := 0
+	var reconciled []protocol.JobRecord
 	defer func() {
-		if count > 0 {
-			hub.logger.Printf("reconciled %d orphaned jobs for node=%q", count, nodeID)
+		if len(reconciled) > 0 {
+			hub.logger.Printf("reconciled %d orphaned jobs for node=%q", len(reconciled), nodeID)
 		}
 	}()
-	for i, job := range resume {
-		if _, ok := known[job.JobID]; ok || job.NodeID != nodeID {
+	for _, job := range hub.store.List() {
+		if _, ok := known[job.JobID]; ok || job.NodeID != nodeID ||
+			(job.Status != protocol.Running && job.Status != protocol.Cancelling) {
 			continue
 		}
-		switch job.Status {
-		case protocol.Running:
-			job.Status, job.Summary = protocol.Failed, "worker restarted before job completed"
-		case protocol.Cancelling:
-			job.Status, job.Summary = protocol.Cancelled, "job cancelled while worker was disconnected or restarted"
-		default:
-			continue
-		}
-		job.ExitCode, job.UpdatedAt = -1, now
-		job.Request.Stdin = ""
-		if job.Request.Kind != protocol.Command {
-			job.Request.Payload = nil
-		}
-		if err := hub.store.Save(job); err != nil {
+		stripe := &hub.jobTransitions[jobStripe(job.JobID)]
+		stripe.Lock()
+		hub.mu.Lock()
+		telemetry := hub.jobTelemetry[job.JobID]
+		now := hub.now().UTC()
+		hub.mu.Unlock()
+		updated, _, changed, err := hub.store.Update(job.JobID, func(current protocol.JobRecord) (protocol.JobRecord, bool) {
+			if current.NodeID != nodeID {
+				return current, false
+			}
+			switch current.Status {
+			case protocol.Running:
+				current.Status, current.Summary = protocol.Failed, "worker restarted before job completed"
+			case protocol.Cancelling:
+				current.Status, current.Summary = protocol.Cancelled, "job cancelled while worker was disconnected or restarted"
+			default:
+				return current, false
+			}
+			current.ExitCode = -1
+			return prepareTerminalJob(current, now, telemetry), true
+		})
+		stripe.Unlock()
+		if err != nil {
 			hub.logger.Printf("could not reconcile orphaned job %q for node=%q: %v", job.JobID, nodeID, err)
-			return false
+			return reconciled, err
 		}
-		resume[i] = job
-		hub.untrackInflight(job)
-		hub.jobChangedLocked(job)
-		count++
+		if changed {
+			reconciled = append(reconciled, updated)
+		}
 	}
-	return true
+	return reconciled, nil
 }
 
 func (hub *Hub) disconnect(id string, worker *peer) {
@@ -485,10 +624,11 @@ func (hub *Hub) removeWorkerLocked(id string, worker *peer) {
 		node := hub.nodes[id]
 		node.Online = false
 		hub.nodes[id] = node
+		hub.publishEventLocked(protocol.ClusterEvent{Type: "node.offline", NodeID: id, CapabilityRev: node.CapabilityRev})
 	}
 }
 
-func readEnvelope(conn *ws.Conn) (protocol.Envelope, error) {
+func readEnvelope(conn transport.Conn) (protocol.Envelope, error) {
 	var envelope protocol.Envelope
 	raw, err := conn.ReadText()
 	if err == nil {
@@ -504,6 +644,10 @@ func (worker *peer) send(kind protocol.MessageType, requestID, nodeID string, pa
 		_ = worker.conn.Close()
 		return
 	}
+	worker.enqueue(envelope)
+}
+
+func (worker *peer) enqueue(envelope protocol.Envelope) {
 	select {
 	case worker.out <- envelope:
 	default:
@@ -511,35 +655,92 @@ func (worker *peer) send(kind protocol.MessageType, requestID, nodeID string, pa
 	}
 }
 
-func (worker *peer) sendJob(nodeID string, request protocol.JobRequest) {
+func jobEnvelope(nodeID string, request protocol.JobRequest) (protocol.Envelope, error) {
 	kind := protocol.DispatchJob
 	if request.Kind == protocol.PluginJob {
 		kind = protocol.PluginCall
 	}
-	worker.send(kind, request.JobID, nodeID, request)
+	return protocol.NewEnvelope(kind, request.JobID, nodeID, request)
 }
 
-func (worker *peer) writeLoop() {
+func (worker *peer) writeLoop(nodeID string, replay []protocol.JobRequest) {
+	defer worker.conn.Close()
+	if len(replay) > 0 {
+		// The registration ACK is already at the front of out. Replay must
+		// follow it and precede any messages queued after registration.
+		select {
+		case <-worker.done:
+			return
+		case ack := <-worker.out:
+			if worker.writeEnvelope(ack) != nil {
+				return
+			}
+		}
+		for _, request := range replay {
+			envelope, err := jobEnvelope(nodeID, request)
+			if err != nil || worker.writeEnvelope(envelope) != nil {
+				return
+			}
+		}
+	}
 	for {
 		select {
 		case <-worker.done:
 			return
 		case envelope := <-worker.out:
-			raw, err := json.Marshal(envelope)
-			if err == nil {
-				_ = worker.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-				err = worker.conn.WriteText(raw)
-				_ = worker.conn.SetWriteDeadline(time.Time{})
-			}
-			if err != nil {
-				_ = worker.conn.Close()
+			if worker.writeEnvelope(envelope) != nil {
 				return
 			}
 		}
 	}
 }
 
+func (worker *peer) writeEnvelope(envelope protocol.Envelope) error {
+	raw, err := json.Marshal(envelope)
+	if err != nil {
+		return err
+	}
+	_ = worker.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	defer worker.conn.SetWriteDeadline(time.Time{})
+	return worker.conn.WriteText(raw)
+}
+
 func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) bool {
+	var metrics protocol.NodeMetrics
+	var update *protocol.NodeUpdatePayload
+	var chunk protocol.JobLogPayload
+	switch envelope.Type {
+	case protocol.Heartbeat:
+		if json.Unmarshal(envelope.Payload, &metrics) != nil {
+			return false
+		}
+	case protocol.NodeUpdate:
+		if json.Unmarshal(envelope.Payload, &update) != nil || update == nil {
+			return false
+		}
+	case protocol.JobAckMessage:
+		var ack protocol.JobAck
+		if json.Unmarshal(envelope.Payload, &ack) != nil || ack.JobID != envelope.RequestID {
+			return false
+		}
+		return hub.receiveJobTransition(id, worker, ack.JobID, nil)
+	case protocol.JobResultMessage:
+		var result protocol.JobResult
+		if json.Unmarshal(envelope.Payload, &result) != nil || result.JobID != envelope.RequestID || !result.Terminal() {
+			return false
+		}
+		result.Ready, result.ReadyPort, result.MatchedLine, result.LiveTail = nil, 0, "", ""
+		return hub.receiveJobTransition(id, worker, result.JobID, &result)
+	case protocol.JobLogChunk:
+		if json.Unmarshal(envelope.Payload, &chunk) != nil || chunk.JobID != envelope.RequestID ||
+			!protocol.ValidJobID(chunk.JobID) || len(chunk.Chunk) == 0 || len(chunk.Chunk) > protocol.MaxJobLogChunkBytes ||
+			(chunk.Stream != "" && chunk.Stream != "stdout" && chunk.Stream != "stderr") {
+			return false
+		}
+		transition := hub.nodeTransition(id)
+		transition.Lock()
+		defer transition.Unlock()
+	}
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	if hub.workers[id] != worker || envelope.Type == "" {
@@ -548,70 +749,90 @@ func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) boo
 	node := hub.nodes[id]
 	switch envelope.Type {
 	case protocol.Heartbeat:
-		var metrics protocol.NodeMetrics
-		if json.Unmarshal(envelope.Payload, &metrics) != nil {
-			return false
-		}
 		node.Metrics = metrics
 		worker.send(protocol.Heartbeat, "", id, nil)
-	case protocol.JobAckMessage:
-		var ack protocol.JobAck
-		if json.Unmarshal(envelope.Payload, &ack) != nil || ack.JobID != envelope.RequestID {
-			return false
-		}
-		job, ok := hub.store.Get(ack.JobID)
-		if ok && job.NodeID == id && job.Status == protocol.Dispatched {
-			job.Status, job.UpdatedAt = protocol.Running, hub.now().UTC()
-			job.StartedAt = job.UpdatedAt
-			if job.ArtifactID == "" && protocol.HasJobLog(job.Request.Kind) {
-				job.ArtifactID = job.JobID
-			}
-			if hub.store.Save(job) != nil {
-				return false
-			}
-			hub.jobChangedLocked(job)
-		}
+	case protocol.NodeUpdate:
+		hub.applyNodeUpdateLocked(&node, *update)
 	case protocol.JobLogChunk:
-		var chunk protocol.JobLogPayload
-		if json.Unmarshal(envelope.Payload, &chunk) != nil || chunk.JobID != envelope.RequestID ||
-			!protocol.ValidJobID(chunk.JobID) || len(chunk.Chunk) == 0 || len(chunk.Chunk) > protocol.MaxJobLogChunkBytes ||
-			(chunk.Stream != "" && chunk.Stream != "stdout" && chunk.Stream != "stderr") {
-			return false
-		}
 		if job, ok := hub.store.Get(chunk.JobID); ok && job.NodeID == id && !job.Terminal() && !hub.closed {
+			telemetry := hub.jobTelemetry[chunk.JobID]
+			telemetry.lastOutputAt = hub.now().UTC()
+			telemetry.outputBytes += uint64(len(chunk.Chunk))
+			hub.jobTelemetry[chunk.JobID] = telemetry
 			hub.jobLogLocked(chunk.JobID).append(chunk)
 		}
-	case protocol.JobResultMessage:
-		var result protocol.JobResult
-		if json.Unmarshal(envelope.Payload, &result) != nil || result.JobID != envelope.RequestID || !result.Terminal() {
-			return false
-		}
-		job, ok := hub.store.Get(result.JobID)
-		if ok && job.NodeID == id {
-			if !job.Terminal() {
-				job.JobResult, job.UpdatedAt = result, hub.now().UTC()
-				job.Request.Stdin = ""
-				if job.Request.Kind != protocol.Command {
-					job.Request.Payload = nil
-				}
-				if hub.store.Save(job) != nil {
-					return false
-				}
-				hub.untrackInflight(job)
-				hub.jobChangedLocked(job)
-			}
-			worker.send(protocol.JobAckMessage, result.JobID, id, protocol.JobAck{JobID: result.JobID})
-		}
-	case protocol.SyncResult, protocol.ArtifactResult, protocol.PluginResult:
+	case protocol.SyncResult, protocol.ArtifactResult, protocol.PluginResult, protocol.FetchFilesResult, protocol.RefreshNodeResult, protocol.ProbeReadyResult:
 		if response := worker.calls[envelope.RequestID]; response != nil {
 			delete(worker.calls, envelope.RequestID)
 			response <- envelope
 		}
 	}
+	hub.touchWorkerLocked(id, worker, node)
+	return true
+}
+
+func (hub *Hub) receiveJobTransition(id string, worker *peer, jobID string, result *protocol.JobResult) bool {
+	transition := hub.nodeTransition(id)
+	transition.Lock()
+	defer transition.Unlock()
+	stripe := &hub.jobTransitions[jobStripe(jobID)]
+	stripe.Lock()
+	defer stripe.Unlock()
+
+	hub.mu.Lock()
+	if hub.workers[id] != worker || hub.closed {
+		hub.mu.Unlock()
+		return false
+	}
+	now := hub.now().UTC()
+	telemetry := hub.jobTelemetry[jobID]
+	hub.mu.Unlock()
+
+	job, ok, changed, err := hub.store.Update(jobID, func(job protocol.JobRecord) (protocol.JobRecord, bool) {
+		if job.NodeID != id || job.Terminal() {
+			return job, false
+		}
+		if result != nil {
+			job.JobResult = *result
+			job.Request.Payload = nil
+			return prepareTerminalJob(job, now, telemetry), true
+		}
+		if job.Status != protocol.Dispatched {
+			return job, false
+		}
+		job.Status, job.UpdatedAt, job.StartedAt = protocol.Running, now, now
+		if job.ArtifactID == "" && protocol.HasJobLog(job.Request.Kind) {
+			job.ArtifactID = job.JobID
+		}
+		return job, true
+	})
+	if err != nil {
+		return false
+	}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	// Publish a committed transition even if the connection disappeared during the write.
+	if changed {
+		if job.Terminal() {
+			hub.finishTerminalJobLocked(job)
+		} else {
+			hub.jobChangedLocked(job)
+		}
+	}
+	if hub.workers[id] != worker || hub.closed {
+		return false
+	}
+	if result != nil && ok && job.NodeID == id {
+		worker.send(protocol.JobAckMessage, jobID, id, protocol.JobAck{JobID: jobID})
+	}
+	hub.touchWorkerLocked(id, worker, hub.nodes[id])
+	return true
+}
+
+func (hub *Hub) touchWorkerLocked(id string, worker *peer, node protocol.NodeInfo) {
 	node.LastSeen = time.Now().UTC()
 	hub.nodes[id] = node
 	_ = worker.conn.SetReadDeadline(node.LastSeen.Add(hub.workerTimeout))
-	return true
 }
 
 func (hub *Hub) Status() Status {
@@ -691,16 +912,20 @@ func (hub *Hub) dispatch(request protocol.JobRequest, fixedNode string, session 
 		if strings.TrimSpace(request.Command) == "" {
 			return protocol.JobRecord{}, http.StatusBadRequest, errors.New("a command job with an executable is required")
 		}
-	case protocol.SyncRepoJob, protocol.Pipeline, protocol.RemoteCodex, protocol.PluginJob, protocol.TransferFilesJob:
+	case protocol.SyncRepoJob, protocol.Pipeline, protocol.RemoteCodex, protocol.RemoteAgent, protocol.PluginJob, protocol.TransferFilesJob:
 	default:
 		return protocol.JobRecord{}, http.StatusBadRequest, fmt.Errorf("unsupported job kind %q", request.Kind)
 	}
 	if len(request.Payload) > maxJobPayloadBytes {
 		return protocol.JobRecord{}, http.StatusRequestEntityTooLarge, errors.New("snapshot exceeds the 64 MiB worker transport limit")
 	}
+	id := requestID()
+	stripe := &hub.jobTransitions[jobStripe(id)]
+	stripe.Lock()
+	defer stripe.Unlock()
 	hub.mu.Lock()
-	defer hub.mu.Unlock()
 	if hub.globalPaused || hub.closed {
+		hub.mu.Unlock()
 		return protocol.JobRecord{}, http.StatusConflict, errPaused
 	}
 	nodes := hub.schedulingNodes()
@@ -709,6 +934,7 @@ func (hub *Hub) dispatch(request protocol.JobRequest, fixedNode string, session 
 	if fixedNode != "" {
 		node, ok := hub.nodes[fixedNode]
 		if !ok {
+			hub.mu.Unlock()
 			return protocol.JobRecord{}, http.StatusConflict, errUnknownNode
 		}
 		nodes = []protocol.NodeInfo{hub.schedulingNode(node)}
@@ -716,22 +942,43 @@ func (hub *Hub) dispatch(request protocol.JobRequest, fixedNode string, session 
 	}
 	node, err := selectNode(nodes, selector, request.GUIExclusive)
 	if err != nil {
+		hub.mu.Unlock()
 		return protocol.JobRecord{}, http.StatusConflict, err
 	}
-	id := requestID()
 	request.JobID = id
 	now := hub.now().UTC()
+	session.ThreadRef = cmp.Or(session.ThreadRef, protocol.CleanSessionText(request.ThreadRef, 128))
+	request.ThreadRef = session.ThreadRef
 	session = hub.assignSessionLocked(id, now, session)
 	job := protocol.JobRecord{
 		JobResult: protocol.JobResult{JobID: id, Status: protocol.Dispatched},
 		NodeID:    node.NodeID, Request: request, CreatedAt: now, UpdatedAt: now,
 		Session: &session.JobSession,
 	}
-	if err := hub.store.save(job, session.sessionMetadata); err != nil {
+	pending := storedJob{JobRecord: job, sessionMetadata: session.sessionMetadata}
+	hub.trackInflight(job)
+	hub.pendingDispatch[id] = job
+	hub.addPendingAutoLocked(pending)
+	hub.mu.Unlock()
+
+	envelope, err := jobEnvelope(node.NodeID, request)
+	if err == nil {
+		err = hub.store.save(job, session.sessionMetadata)
+	}
+
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	delete(hub.pendingDispatch, id)
+	hub.removePendingAutoLocked(pending)
+	if err != nil {
+		hub.untrackInflight(job)
 		return protocol.JobRecord{}, http.StatusInternalServerError, err
 	}
-	hub.trackInflight(job)
-	hub.workers[node.NodeID].sendJob(node.NodeID, request)
+	hub.jobChangedLocked(job)
+	if worker := hub.workers[node.NodeID]; worker != nil && !hub.closed {
+		envelope.Timestamp = time.Now().UTC()
+		worker.enqueue(envelope)
+	}
 	return job, http.StatusAccepted, nil
 }
 
@@ -742,61 +989,93 @@ func requestID() string {
 }
 
 func (hub *Hub) cancel(id string) (protocol.JobRecord, bool, error) {
-	hub.mu.Lock()
-	defer hub.mu.Unlock()
-	job, ok := hub.store.Get(id)
-	if !ok || job.Terminal() {
-		return job, ok, nil
-	}
-	job, err := hub.cancelJobLocked(job)
-	return job, true, err
+	job, ok, _, err := hub.cancelJob(id, true)
+	return job, ok, err
 }
 
-func (hub *Hub) cancelJobLocked(job protocol.JobRecord) (protocol.JobRecord, error) {
-	job.Status, job.UpdatedAt = protocol.Cancelling, hub.now().UTC()
-	if err := hub.store.Save(job); err != nil {
-		return job, err
+func (hub *Hub) cancelJob(id string, notifyWorker bool) (protocol.JobRecord, bool, bool, error) {
+	stripe := &hub.jobTransitions[jobStripe(id)]
+	stripe.Lock()
+	defer stripe.Unlock()
+	hub.mu.Lock()
+	now := hub.now().UTC()
+	hub.mu.Unlock()
+	job, ok, changed, err := hub.store.Update(id, func(job protocol.JobRecord) (protocol.JobRecord, bool) {
+		if job.Terminal() || job.Status == protocol.Cancelling {
+			return job, false
+		}
+		job.Status, job.UpdatedAt = protocol.Cancelling, now
+		return job, true
+	})
+	if err != nil || !ok {
+		return job, ok, changed, err
 	}
-	hub.jobChangedLocked(job)
-	if worker := hub.workers[job.NodeID]; worker != nil {
-		worker.send(protocol.CancelJob, job.JobID, job.NodeID, protocol.JobAck{JobID: job.JobID})
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if changed {
+		hub.jobChangedLocked(job)
 	}
-	return job, nil
+	if worker := hub.workers[job.NodeID]; notifyWorker && !job.Terminal() && worker != nil && !hub.closed {
+		worker.send(protocol.CancelJob, id, job.NodeID, protocol.JobAck{JobID: id})
+	}
+	return hub.withJobTelemetryLocked(job), ok, changed, nil
 }
 
 func (hub *Hub) SetGlobalPaused(paused bool) error {
+	hub.pauseMu.Lock()
+	defer hub.pauseMu.Unlock()
 	hub.mu.Lock()
-	defer hub.mu.Unlock()
 	hub.globalPaused = paused
-	return hub.broadcastPause("")
+	jobs := hub.pauseJobsLocked("")
+	hub.mu.Unlock()
+	return hub.broadcastPause("", jobs)
 }
 
 func (hub *Hub) SetNodePaused(nodeID string, paused bool) error {
+	hub.pauseMu.Lock()
+	defer hub.pauseMu.Unlock()
 	hub.mu.Lock()
-	defer hub.mu.Unlock()
 	node, ok := hub.nodes[nodeID]
 	if !ok || nodeID == "" {
+		hub.mu.Unlock()
 		return errUnknownNode
 	}
 	node.Paused = paused
 	hub.nodes[nodeID] = node
-	return hub.broadcastPause(nodeID)
+	jobs := hub.pauseJobsLocked(nodeID)
+	hub.mu.Unlock()
+	return hub.broadcastPause(nodeID, jobs)
 }
 
-func (hub *Hub) broadcastPause(onlyNode string) error {
-	var saveErrors []error
+func (hub *Hub) pauseJobsLocked(onlyNode string) []string {
+	var ids []string
+	candidate := func(job protocol.JobRecord) bool {
+		return (job.Request.GUIExclusive || job.Request.Kind == protocol.PluginJob) && !job.Terminal() && job.Status != protocol.Cancelling &&
+			(onlyNode == "" || job.NodeID == onlyNode) && (hub.globalPaused || hub.nodes[job.NodeID].Paused)
+	}
 	for _, job := range hub.store.List() {
-		if (!job.Request.GUIExclusive && job.Request.Kind != protocol.PluginJob) || job.Terminal() || job.Status == protocol.Cancelling ||
-			(onlyNode != "" && job.NodeID != onlyNode) || !(hub.globalPaused || hub.nodes[job.NodeID].Paused) {
-			continue
-		}
-		job.Status, job.UpdatedAt = protocol.Cancelling, hub.now().UTC()
-		if err := hub.store.Save(job); err != nil {
-			saveErrors = append(saveErrors, err)
-		} else {
-			hub.jobChangedLocked(job)
+		if _, pending := hub.pendingDispatch[job.JobID]; !pending && candidate(job) {
+			ids = append(ids, job.JobID)
 		}
 	}
+	// A dispatch admitted before the pause may still be persisting its record.
+	for id, job := range hub.pendingDispatch {
+		if candidate(job) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func (hub *Hub) broadcastPause(onlyNode string, jobs []string) error {
+	var saveErrors []error
+	for _, id := range jobs {
+		if _, _, _, err := hub.cancelJob(id, false); err != nil {
+			saveErrors = append(saveErrors, err)
+		}
+	}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
 	for id, worker := range hub.workers {
 		if onlyNode == "" || onlyNode == id {
 			worker.send(protocol.KillSwitch, "", id, protocol.PauseState{
@@ -827,12 +1106,29 @@ func (hub *Hub) serveJobs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid session_id")
 		return
 	}
-	jobs := hub.store.List()
+	hub.mu.Lock()
+	var jobs []protocol.JobRecord
+	if filterSession {
+		matches := hub.store.jobsBySession(sessionID)
+		jobs = make([]protocol.JobRecord, len(matches))
+		for i, job := range matches {
+			jobs[i] = job.JobRecord
+		}
+	} else {
+		jobs = hub.store.List()
+	}
+	for i := range jobs {
+		jobs[i] = hub.withJobTelemetryLocked(jobs[i])
+	}
+	hub.mu.Unlock()
+	if filterSession {
+		// Keep the jobs endpoint's job-ID tie break for identical creation times.
+		slices.SortFunc(jobs, compareJobs)
+	}
 	filterNode, filterStatus := query.Has("node_id"), query.Has("status")
-	if filterNode || filterStatus || filterSession {
+	if filterNode || filterStatus {
 		jobs = slices.DeleteFunc(jobs, func(job protocol.JobRecord) bool {
-			return (filterNode && job.NodeID != nodeID) || (filterStatus && job.Status != status) ||
-				(filterSession && jobSessionID(job) != sessionID)
+			return (filterNode && job.NodeID != nodeID) || (filterStatus && job.Status != status)
 		})
 	}
 	w.Header().Set("X-Total-Count", strconv.Itoa(len(jobs)))
@@ -847,7 +1143,7 @@ func (hub *Hub) serveJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (hub *Hub) serveJob(w http.ResponseWriter, r *http.Request) {
-	job, ok := hub.store.Get(r.PathValue("id"))
+	job, ok := hub.jobWithTelemetry(r.PathValue("id"))
 	if !ok {
 		writeError(w, http.StatusNotFound, "job not found")
 		return

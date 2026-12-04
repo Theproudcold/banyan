@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -210,8 +211,12 @@ func TestCLIHelper(t *testing.T) {
 		os.Exit(2)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	if args[0] == "worker" {
+	if args[0] == "worker" && !slices.Contains(args, "--stdio") {
 		go func() { _, _ = io.Copy(io.Discard, os.Stdin); cancel() }()
+	}
+	if os.Getenv("AUDIT_CLI_CANCEL") == "1" {
+		timer := time.AfterFunc(2*time.Second, cancel)
+		defer timer.Stop()
 	}
 	err := run(ctx, args)
 	cancel()

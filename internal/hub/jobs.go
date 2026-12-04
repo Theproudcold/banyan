@@ -1,24 +1,34 @@
 package hub
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"banyan/internal/gitsync"
 	"banyan/internal/logclean"
 	"banyan/internal/protocol"
-	"banyan/internal/ws"
+	"banyan/internal/transport"
 )
 
-var errWorkerUnavailable = errors.New("worker is offline or disconnected")
+var (
+	errWorkerUnavailable = errors.New("worker is offline or disconnected")
+	agentNamePattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+)
+
+const headerParentJobID = "X-Banyan-Parent-Job-Id"
 
 const (
 	maxJobLogBytes   = 64 << 10
@@ -42,6 +52,43 @@ type jobLogStream struct {
 	bytes       int
 	subscribers map[*jobLogSubscriber]struct{}
 	closed      bool
+}
+
+type jobTelemetry struct {
+	lastOutputAt time.Time
+	outputBytes  uint64
+}
+
+func (hub *Hub) withJobTelemetryLocked(job protocol.JobRecord) protocol.JobRecord {
+	if live, ok := hub.jobTelemetry[job.JobID]; ok {
+		job.LastOutputAt, job.OutputBytes = live.lastOutputAt, live.outputBytes
+	}
+	return job
+}
+
+func (hub *Hub) jobWithTelemetry(id string) (protocol.JobRecord, bool) {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	job, ok := hub.store.Get(id)
+	return hub.withJobTelemetryLocked(job), ok
+}
+
+func prepareTerminalJob(job protocol.JobRecord, now time.Time, live jobTelemetry) protocol.JobRecord {
+	job.UpdatedAt = now
+	job.Request.Stdin = ""
+	if job.Request.Kind != protocol.Command {
+		job.Request.Payload = nil
+	}
+	if !live.lastOutputAt.IsZero() || live.outputBytes != 0 {
+		job.LastOutputAt, job.OutputBytes = live.lastOutputAt, live.outputBytes
+	}
+	return job
+}
+
+func (hub *Hub) finishTerminalJobLocked(job protocol.JobRecord) {
+	delete(hub.jobTelemetry, job.JobID)
+	hub.untrackInflight(job)
+	hub.jobChangedLocked(job)
 }
 
 func (hub *Hub) jobLogLocked(id string) *jobLogStream {
@@ -82,7 +129,41 @@ func (stream *jobLogStream) replay() []protocol.JobLogPayload {
 	return chunks
 }
 
+func (hub *Hub) liveLogTail(jobID string, maxLines, maxBytes int) string {
+	if maxLines <= 0 || maxBytes <= 0 {
+		return ""
+	}
+	hub.mu.Lock()
+	var chunks []protocol.JobLogPayload
+	if stream := hub.logStreams[jobID]; stream != nil {
+		chunks = stream.replay()
+	}
+	hub.mu.Unlock()
+
+	var log strings.Builder
+	for _, chunk := range chunks {
+		log.WriteString(chunk.Chunk)
+	}
+	tail := strings.TrimRight(strings.ToValidUTF8(log.String(), "\uFFFD"), "\r\n")
+	start := len(tail)
+	for range maxLines {
+		start = strings.LastIndexByte(tail[:start], '\n')
+		if start == -1 {
+			break
+		}
+	}
+	start = max(start+1, len(tail)-maxBytes)
+	for start < len(tail) && !utf8.RuneStart(tail[start]) {
+		start++
+	}
+	return strings.Clone(tail[start:])
+}
+
 func (hub *Hub) jobChangedLocked(job protocol.JobRecord) {
+	hub.publishEventLocked(protocol.ClusterEvent{
+		Type: "job.updated", JobID: job.JobID, NodeID: job.NodeID, SessionID: jobSessionID(job),
+		Status: job.Status, Summary: job.Summary,
+	})
 	hub.notifyJobLocked(job.JobID)
 	if job.Terminal() {
 		job = publicJob(job)
@@ -115,14 +196,12 @@ func (hub *Hub) closeJobLogLocked(id string, final *protocol.JobRecord) {
 	}
 }
 
-func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+func (hub *Hub) subscribeJobLog(id string) (protocol.JobRecord, bool, []protocol.JobLogPayload, *jobLogSubscriber) {
 	hub.mu.Lock()
+	defer hub.mu.Unlock()
 	job, ok := hub.store.Get(id)
 	if !ok {
-		hub.mu.Unlock()
-		writeError(w, http.StatusNotFound, "job not found")
-		return
+		return job, false, nil, nil
 	}
 	var subscriber *jobLogSubscriber
 	stream := hub.logStreams[id]
@@ -135,36 +214,30 @@ func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
 	if stream != nil {
 		buffered = stream.replay()
 	}
-	hub.mu.Unlock()
+	return hub.withJobTelemetryLocked(job), true, buffered, subscriber
+}
+
+func (hub *Hub) unsubscribeJobLog(id string, subscriber *jobLogSubscriber) {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if stream := hub.logStreams[id]; stream != nil {
+		delete(stream.subscribers, subscriber)
+	}
+}
+
+func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	job, ok, buffered, subscriber := hub.subscribeJobLog(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "job not found")
+		return
+	}
 	if subscriber != nil {
-		defer func() {
-			hub.mu.Lock()
-			delete(stream.subscribers, subscriber)
-			hub.mu.Unlock()
-		}()
+		defer hub.unsubscribeJobLog(id, subscriber)
 	}
 
-	controller := http.NewResponseController(w)
-	_ = controller.SetWriteDeadline(time.Time{})
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache, no-store")
-	w.Header().Set("X-Accel-Buffering", "no")
-	write := func(frame string) error {
-		// Idle streams have no deadline. Bound individual writes to slow clients.
-		_ = controller.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		defer controller.SetWriteDeadline(time.Time{})
-		if _, err := fmt.Fprint(w, frame); err != nil {
-			return err
-		}
-		return controller.Flush()
-	}
-	event := func(kind string, payload any) error {
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		return write("event: " + kind + "\ndata: " + string(data) + "\n\n")
-	}
+	write := newEventStream(w)
+	event := write.event
 	if event("status", publicJob(job)) != nil {
 		return
 	}
@@ -178,7 +251,7 @@ func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	keepalive := time.NewTicker(15 * time.Second)
+	keepalive := time.NewTicker(eventKeepalive)
 	defer keepalive.Stop()
 	for {
 		select {
@@ -188,7 +261,7 @@ func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				if subscriber.terminal != nil {
 					job = *subscriber.terminal
-				} else if current, exists := hub.store.Get(id); exists {
+				} else if current, exists := hub.jobWithTelemetry(id); exists {
 					job = current
 				}
 				_ = event("done", publicJob(job))
@@ -198,7 +271,7 @@ func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-subscriber.status:
-			if current, ok := hub.store.Get(id); ok && !current.Terminal() && current.Status != job.Status {
+			if current, ok := hub.jobWithTelemetry(id); ok && !current.Terminal() && current.Status != job.Status {
 				job = current
 				if event("status", publicJob(job)) != nil {
 					return
@@ -227,33 +300,227 @@ func (hub *Hub) serveJobWait(w http.ResponseWriter, r *http.Request) {
 		}
 		timeout = n
 	}
+	pattern := query.Get("wait_for_log")
+	if len(pattern) > 4096 {
+		writeError(w, http.StatusBadRequest, "wait_for_log must be at most 4096 bytes")
+		return
+	}
+	var port int
+	if query.Has("wait_for_port") {
+		port, err = strconv.Atoi(query.Get("wait_for_port"))
+		if err != nil || port < 1 || port > 65535 {
+			writeError(w, http.StatusBadRequest, "wait_for_port must be an integer between 1 and 65535")
+			return
+		}
+		if query.Has("wait_for_log") {
+			writeError(w, http.StatusBadRequest, "wait_for_log and wait_for_port cannot be combined")
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeout)*time.Second)
 	defer cancel()
-	job, ok, _ := hub.waitJob(ctx, r.PathValue("id"))
+	id := r.PathValue("id")
+	var job protocol.JobRecord
+	var ok, workerEnded bool
+	switch {
+	case pattern != "":
+		job, ok = hub.waitForJobLog(ctx, id, pattern)
+	case port != 0:
+		job, ok, workerEnded, err = hub.waitForJobPort(ctx, id, port, timeout)
+	default:
+		job, ok, _ = hub.waitJob(ctx, id)
+	}
+	if job.Ready == nil && (pattern != "" || port != 0) {
+		job.Ready = new(false)
+	}
 	switch {
 	case r.Context().Err() != nil:
 		return
 	case !ok:
 		writeError(w, http.StatusNotFound, "job not found")
-	case job.Terminal():
+	case err != nil:
+		writeError(w, http.StatusBadGateway, err.Error())
+	case job.Ready != nil && *job.Ready:
+		job.LiveTail = hub.liveLogTail(id, 20, 2048)
+		writeJSON(w, http.StatusOK, publicJob(job))
+	case job.Terminal() || workerEnded:
 		writeJSON(w, http.StatusOK, publicJob(job))
 	default:
+		job.LiveTail = hub.liveLogTail(id, 20, 2048)
 		writeJSON(w, http.StatusAccepted, publicJob(job))
 	}
 }
 
+func (hub *Hub) waitForJobLog(ctx context.Context, id, pattern string) (protocol.JobRecord, bool) {
+	re, err := regexp.Compile(pattern)
+	matches := func(line string) bool {
+		if err == nil {
+			return re.MatchString(line)
+		}
+		return strings.Contains(line, pattern)
+	}
+	job, ok, buffered, subscriber := hub.subscribeJobLog(id)
+	if !ok {
+		return job, false
+	}
+	if subscriber != nil {
+		defer hub.unsubscribeJobLog(id, subscriber)
+	}
+
+	var fragment strings.Builder
+	var lastSeq uint64
+	scan := func(chunk protocol.JobLogPayload) (string, bool) {
+		if lastSeq != 0 && chunk.Seq != 0 && chunk.Seq != lastSeq+1 {
+			fragment.Reset()
+		}
+		lastSeq = chunk.Seq
+		for text := chunk.Chunk; text != ""; {
+			head, rest, complete := strings.Cut(text, "\n")
+			if !complete {
+				fragment.WriteString(head)
+				break
+			}
+			line := head
+			if fragment.Len() > 0 {
+				fragment.WriteString(head)
+				line = fragment.String()
+				fragment.Reset()
+			}
+			line = strings.TrimSuffix(line, "\r")
+			if matches(line) {
+				return line, true
+			}
+			text = rest
+		}
+		return "", false
+	}
+	for _, chunk := range buffered {
+		if line, matched := scan(chunk); matched {
+			job.Ready, job.MatchedLine = new(true), line
+			return job, true
+		}
+	}
+	if subscriber != nil {
+	reading:
+		for {
+			select {
+			case chunk, open := <-subscriber.logs:
+				if !open {
+					if subscriber.terminal != nil {
+						job = *subscriber.terminal
+					}
+					break reading
+				}
+				if line, matched := scan(chunk); matched {
+					job, ok = hub.jobWithTelemetry(id)
+					job.Ready, job.MatchedLine = new(true), line
+					return job, ok
+				}
+			case <-subscriber.status:
+				job, ok = hub.jobWithTelemetry(id)
+				if !ok {
+					return job, false
+				}
+			case <-ctx.Done():
+				job, ok = hub.jobWithTelemetry(id)
+				break reading
+			}
+		}
+	}
+	if line := strings.TrimSuffix(fragment.String(), "\r"); job.Terminal() && fragment.Len() > 0 && matches(line) {
+		job.Ready, job.MatchedLine = new(true), line
+	}
+	return job, ok
+}
+
+func (hub *Hub) waitForJobPort(ctx context.Context, id string, port, timeout int) (job protocol.JobRecord, ok, workerEnded bool, err error) {
+	job, ok = hub.jobWithTelemetry(id)
+	if !ok || job.Terminal() {
+		return job, ok, false, nil
+	}
+
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type observedJob struct {
+		job protocol.JobRecord
+		ok  bool
+	}
+	finished := make(chan observedJob, 1)
+	go func() {
+		job, ok, _ := hub.waitJob(probeCtx, id)
+		finished <- observedJob{job, ok}
+	}()
+
+	type probeResult struct {
+		response protocol.ProbeReadyResponse
+		err      error
+	}
+	probed := make(chan probeResult, 1)
+	go func(nodeID string) {
+		request := protocol.ProbeReadyRequest{JobID: id, Port: port, TimeoutSec: timeout}
+		envelope, err := hub.callWorker(probeCtx, nodeID, protocol.ProbeReady, protocol.ProbeReadyResult, request)
+		var response protocol.ProbeReadyResponse
+		if err == nil {
+			err = json.Unmarshal(envelope.Payload, &response)
+		}
+		probed <- probeResult{response, err}
+	}(job.NodeID)
+
+	select {
+	case result := <-finished:
+		return result.job, result.ok, false, nil
+	case probe := <-probed:
+		job, ok = hub.jobWithTelemetry(id)
+		if !ok || job.Terminal() || ctx.Err() != nil {
+			return job, ok, false, nil
+		}
+		switch {
+		case probe.err != nil:
+			return job, ok, false, probe.err
+		case probe.response.JobID != id:
+			return job, ok, false, errors.New("worker replied with an unexpected job_id")
+		case probe.response.Error != "":
+			return job, ok, false, errors.New(probe.response.Error)
+		case probe.response.Ready:
+			job.Ready, job.ReadyPort = new(true), port
+			return job, ok, false, nil
+		case probe.response.JobEnded:
+			grace, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			select {
+			case result := <-finished:
+				return result.job, result.ok, true, nil
+			case <-grace.Done():
+				// The Worker confirmed exit. The latest Hub record may still
+				// be nonterminal when the grace period expires.
+				job, ok = hub.jobWithTelemetry(id)
+				return job, ok, true, nil
+			}
+		default:
+			result := <-finished
+			return result.job, result.ok, false, nil
+		}
+	}
+}
+
 func (hub *Hub) callWorker(ctx context.Context, nodeID string, kind, want protocol.MessageType, payload any) (protocol.Envelope, error) {
+	envelope, _, err := hub.callWorkerPeer(ctx, nodeID, kind, want, payload)
+	return envelope, err
+}
+
+// callWorkerPeer also identifies the registration that produced the reply.
+func (hub *Hub) callWorkerPeer(ctx context.Context, nodeID string, kind, want protocol.MessageType, payload any) (protocol.Envelope, *peer, error) {
 	id := requestID()
 	response := make(chan protocol.Envelope, 1)
 	hub.mu.Lock()
 	worker := hub.workers[nodeID]
 	if worker == nil || hub.closed {
 		hub.mu.Unlock()
-		return protocol.Envelope{}, errWorkerUnavailable
+		return protocol.Envelope{}, nil, errWorkerUnavailable
 	}
 	if len(worker.calls) >= 32 {
 		hub.mu.Unlock()
-		return protocol.Envelope{}, errors.New("worker has too many pending requests")
+		return protocol.Envelope{}, nil, errors.New("worker has too many pending requests")
 	}
 	worker.calls[id] = response
 	worker.send(kind, id, nodeID, payload)
@@ -266,14 +533,14 @@ func (hub *Hub) callWorker(ctx context.Context, nodeID string, kind, want protoc
 
 	select {
 	case <-ctx.Done():
-		return protocol.Envelope{}, ctx.Err()
+		return protocol.Envelope{}, nil, ctx.Err()
 	case <-worker.done:
-		return protocol.Envelope{}, errWorkerUnavailable
+		return protocol.Envelope{}, nil, errWorkerUnavailable
 	case envelope := <-response:
 		if envelope.Type != want {
-			return protocol.Envelope{}, errors.New("worker replied with an unexpected message type")
+			return protocol.Envelope{}, nil, errors.New("worker replied with an unexpected message type")
 		}
-		return envelope, nil
+		return envelope, worker, nil
 	}
 }
 
@@ -383,6 +650,150 @@ func (hub *Hub) serveCodex(w http.ResponseWriter, r *http.Request) {
 	hub.acceptPayload(w, protocol.RemoteCodex, input.Selector, false, nodeID, input, session)
 }
 
+func (hub *Hub) serveAgent(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		protocol.RemoteAgentRequest
+		ParentJobID  string          `json:"parent_job_id"`
+		ThreadRef    string          `json:"thread_ref"`
+		SessionID    json.RawMessage `json:"session_id"`
+		SessionTitle string          `json:"session_title"`
+	}
+	if err := readJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	session, ok := readJobSession(w, r, input.SessionID, input.SessionTitle)
+	if !ok {
+		return
+	}
+	if err := validateAgentJob(input.RemoteAgentRequest); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if input.ParentJobID != "" && !protocol.ValidJobID(input.ParentJobID) {
+		writeError(w, http.StatusBadRequest, "invalid parent_job_id")
+		return
+	}
+	for _, id := range r.Header.Values(headerParentJobID) {
+		if id != "" && !protocol.ValidJobID(id) {
+			writeError(w, http.StatusBadRequest, "invalid parent_job_id")
+			return
+		}
+	}
+	parentID := cmp.Or(r.Header.Get(headerParentJobID), input.ParentJobID)
+	if input.ContinueJobID != "" {
+		if !protocol.ValidJobID(input.ContinueJobID) {
+			writeError(w, http.StatusBadRequest, "invalid continue_job_id")
+			return
+		}
+		prior, ok := hub.store.Get(input.ContinueJobID)
+		if !ok {
+			writeError(w, http.StatusNotFound, "continuation job not found")
+			return
+		}
+		if prior.Sync != nil {
+			input.BaseBranch = cmp.Or(input.BaseBranch, prior.Sync.Branch)
+		}
+		if input.BaseBranch == "" {
+			writeError(w, http.StatusConflict, "continuation job has no saved branch")
+			return
+		}
+		input.Selector.TargetNode = cmp.Or(input.Selector.TargetNode, prior.NodeID)
+		parentID = cmp.Or(parentID, prior.JobID)
+	}
+	input.Selector = agentSelector(input.Agent, input.Selector)
+	titleHint := strings.TrimSpace(input.Prompt)
+	if end := strings.IndexAny(titleHint, "\r\n"); end >= 0 {
+		titleHint = titleHint[:end]
+	}
+	session.setHints(input.RepoPath, titleHint)
+	snapshot, nodeID, ok := hub.snapshotFor(w, r, input.RepoPath, input.IncludeOverlay, input.Selector, false)
+	if !ok {
+		return
+	}
+	input.Snapshot = snapshot
+	job, status, err := hub.dispatchAgentJob(input.RemoteAgentRequest, nodeID, parentID, input.ThreadRef, session)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, status, publicJob(job))
+}
+
+func validateAgentJob(input protocol.RemoteAgentRequest) error {
+	if !agentNamePattern.MatchString(input.Agent) || strings.Contains(input.Agent, "..") {
+		return errors.New("agent must be a valid identifier")
+	}
+	if strings.TrimSpace(input.Prompt) == "" || input.TimeoutSec < 0 || input.TimeoutSec > 86400 {
+		return errors.New("remote agent requires a prompt and a timeout between 0 and 86400 seconds")
+	}
+	_, err := input.SandboxMode()
+	return err
+}
+
+func agentSelector(agent string, selector protocol.ScheduleSelector) protocol.ScheduleSelector {
+	capability := "agent:" + agent
+	if !slices.Contains(selector.RequireCaps, capability) {
+		selector.RequireCaps = append(slices.Clone(selector.RequireCaps), capability)
+	}
+	return selector
+}
+
+func (hub *Hub) dispatchAgentJob(input protocol.RemoteAgentRequest, nodeID, parentID, threadRef string, session sessionInput) (protocol.JobRecord, int, error) {
+	input.RepoPath = ""
+	payload, err := json.Marshal(input)
+	if err != nil {
+		return protocol.JobRecord{}, http.StatusInternalServerError, err
+	}
+	return hub.dispatch(protocol.JobRequest{
+		Kind: protocol.RemoteAgent, Selector: input.Selector, Payload: payload,
+		ParentJobID: parentID, ThreadRef: threadRef,
+	}, nodeID, session)
+}
+
+func (hub *Hub) serveRefreshNode(w http.ResponseWriter, r *http.Request) {
+	request := &protocol.RefreshNodeRequest{Deep: true}
+	if err := readJSON(w, r, &request); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if request == nil {
+		writeError(w, http.StatusBadRequest, "refresh requires a JSON object")
+		return
+	}
+	nodeID := r.PathValue("id")
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	envelope, worker, err := hub.callWorkerPeer(ctx, nodeID, protocol.RefreshNode, protocol.RefreshNodeResult, request)
+	if err != nil {
+		writeRPCError(w, err)
+		return
+	}
+	var response protocol.RefreshNodeResponse
+	if json.Unmarshal(envelope.Payload, &response) != nil || response.NodeID != nodeID {
+		writeError(w, http.StatusBadGateway, "worker returned an invalid refresh response")
+		return
+	}
+	if response.Error != "" {
+		writeError(w, http.StatusBadGateway, response.Error)
+		return
+	}
+	hub.mu.Lock()
+	if hub.closed || hub.workers[nodeID] != worker {
+		hub.mu.Unlock()
+		writeRPCError(w, errWorkerUnavailable)
+		return
+	}
+	node := hub.nodes[nodeID]
+	hub.applyNodeUpdateLocked(&node, protocol.NodeUpdatePayload{
+		Capabilities: response.Capabilities, Agents: response.Agents, Env: response.Env, CapabilityRev: response.CapabilityRev,
+	})
+	hub.nodes[nodeID] = node
+	node.Paused = node.Paused || hub.globalPaused
+	hub.mu.Unlock()
+	writeJSON(w, http.StatusOK, node)
+}
+
 func (hub *Hub) acceptPayload(w http.ResponseWriter, kind string, selector protocol.ScheduleSelector, gui bool, nodeID string, input any, session sessionInput) {
 	payload, err := json.Marshal(input)
 	if err != nil {
@@ -419,38 +830,44 @@ func (hub *Hub) snapshotFor(w http.ResponseWriter, r *http.Request, path string,
 		writeError(w, http.StatusBadRequest, err.Error())
 		return nil, "", false
 	}
+	snapshot, status, err := hub.snapshotForNode(ctx, path, snapshot, node.NodeID)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return nil, "", false
+	}
+	return snapshot, node.NodeID, true
+}
+
+// snapshotForNode shares the immutable base snapshot and attaches a node-specific bundle.
+func (hub *Hub) snapshotForNode(ctx context.Context, path string, base *protocol.SyncPayload, nodeID string) (*protocol.SyncPayload, int, error) {
+	snapshot := *base
 	probeCtx, stopProbe := context.WithTimeout(ctx, 15*time.Second)
-	envelope, err := hub.callWorker(probeCtx, node.NodeID, protocol.SyncRepo, protocol.SyncResult,
+	envelope, err := hub.callWorker(probeCtx, nodeID, protocol.SyncRepo, protocol.SyncResult,
 		protocol.SyncProbe{RepoID: snapshot.RepoID, HEAD: snapshot.HEAD})
 	stopProbe()
 	if err != nil {
-		writeRPCError(w, err)
-		return nil, "", false
+		return nil, rpcErrorStatus(err), err
 	}
 	var response protocol.SyncResponse
 	if json.Unmarshal(envelope.Payload, &response) != nil || response.RepoID != snapshot.RepoID || response.HEAD != snapshot.HEAD {
-		writeError(w, http.StatusBadGateway, "worker returned an invalid Git probe response")
-		return nil, "", false
+		return nil, http.StatusBadGateway, errors.New("worker returned an invalid Git probe response")
 	}
 	if response.Error != "" {
-		writeError(w, http.StatusBadGateway, response.Error)
-		return nil, "", false
+		return nil, http.StatusBadGateway, errors.New(response.Error)
 	}
 	if !response.HasHEAD {
-		if err := gitsync.AddIncrementalBundle(ctx, path, snapshot, response.KnownCommits); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return nil, "", false
+		if err := gitsync.AddIncrementalBundle(ctx, path, &snapshot, response.KnownCommits); err != nil {
+			return nil, http.StatusBadRequest, err
 		}
 	}
 	estimate := len(snapshot.Bundle) + len(snapshot.DiffPatch)*4/3
 	for _, file := range snapshot.Untracked {
 		estimate += len(file.Data)*4/3 + len(file.Path) + 32
 	}
-	if estimate > ws.MaxMessageSize {
-		writeError(w, http.StatusRequestEntityTooLarge, "snapshot exceeds the 64 MiB worker transport limit")
-		return nil, "", false
+	if estimate > transport.MaxMessageSize {
+		return nil, http.StatusRequestEntityTooLarge, errors.New("snapshot exceeds the 64 MiB worker transport limit")
 	}
-	return snapshot, node.NodeID, true
+	return &snapshot, http.StatusOK, nil
 }
 
 func (hub *Hub) serveArtifact(w http.ResponseWriter, r *http.Request) {
@@ -506,14 +923,9 @@ func (hub *Hub) serveArtifactRaw(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if result.Lines != nil || result.SizeBytes < 0 || result.SizeBytes > logclean.MaxRawArtifactBytes ||
-		len(result.Data) != base64.StdEncoding.EncodedLen(result.SizeBytes) {
-		writeError(w, http.StatusBadGateway, "worker returned invalid raw artifact data")
-		return
-	}
-	data, err := base64.StdEncoding.Strict().DecodeString(result.Data)
-	if err != nil || len(data) != result.SizeBytes {
-		writeError(w, http.StatusBadGateway, "worker returned invalid raw artifact data")
+	data, err := decodeRawArtifact(result)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	w.Header().Set("Content-Type", logclean.RawArtifactMIME(result.MIMEType))
@@ -522,6 +934,16 @@ func (hub *Hub) serveArtifactRaw(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+func decodeRawArtifact(result protocol.ReadArtifactResponse) ([]byte, error) {
+	if result.Lines == nil && result.SizeBytes >= 0 && result.SizeBytes <= logclean.MaxRawArtifactBytes &&
+		len(result.Data) == base64.StdEncoding.EncodedLen(result.SizeBytes) {
+		if data, err := base64.StdEncoding.Strict().DecodeString(result.Data); err == nil && len(data) == result.SizeBytes {
+			return data, nil
+		}
+	}
+	return nil, errors.New("worker returned invalid raw artifact data")
 }
 
 func (hub *Hub) readArtifact(w http.ResponseWriter, r *http.Request, input protocol.ReadArtifactRequest, timeout time.Duration) (protocol.ReadArtifactResponse, bool) {
@@ -558,6 +980,10 @@ func (hub *Hub) readArtifact(w http.ResponseWriter, r *http.Request, input proto
 }
 
 func writeRPCError(w http.ResponseWriter, err error) {
+	writeError(w, rpcErrorStatus(err), err.Error())
+}
+
+func rpcErrorStatus(err error) int {
 	status := http.StatusBadGateway
 	if errors.Is(err, context.DeadlineExceeded) {
 		status = http.StatusGatewayTimeout
@@ -565,5 +991,5 @@ func writeRPCError(w http.ResponseWriter, err error) {
 	if errors.Is(err, errWorkerUnavailable) {
 		status = http.StatusServiceUnavailable
 	}
-	writeError(w, status, err.Error())
+	return status
 }

@@ -190,8 +190,26 @@ func TestPipelineSessionUsesStepWorkspaceAndFriendlyTitle(t *testing.T) {
 	headers[headerOrigin], headers[headerClient] = protocol.OriginMCP, "Codex"
 	job = submitSessionJob(t, hub, "/api/jobs/run", `{"command":"go","dir":"/long/workspace/project"}`, headers)
 	sessionRequest(t, hub, http.MethodGet, "/api/sessions/"+job.Session.ID, "", nil, 200, &detail)
-	if detail.Title != "Codex · project" || detail.Workspace != "/long/workspace/project" {
-		t.Fatalf("workspace title was not shortened: %+v", detail.SessionSummary)
+	if detail.Title != "project" || detail.Workspace != "/long/workspace/project" || detail.ClientName != "Codex" {
+		t.Fatalf("workspace title or client metadata = %+v", detail.SessionSummary)
+	}
+}
+
+func TestFallbackSessionTitleWithClient(t *testing.T) {
+	for _, tc := range []struct {
+		workspace, hint, kind, want string
+	}{
+		{`E:\work\lanmesh\desktop`, "Build", protocol.Pipeline, "desktop"},
+		{"", "Build", protocol.Pipeline, "Build"},
+		{"", "", protocol.Command, protocol.Command},
+		{"", "", "", "Antigravity"},
+	} {
+		summary := protocol.SessionSummary{
+			Origin: protocol.OriginMCP, ClientName: "Antigravity", Workspace: tc.workspace, LatestKind: tc.kind,
+		}
+		if got := fallbackSessionTitle(summary, tc.hint); got != tc.want {
+			t.Errorf("title for workspace %q, hint %q and kind %q = %q, want %q", tc.workspace, tc.hint, tc.kind, got, tc.want)
+		}
 	}
 }
 

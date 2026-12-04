@@ -3,7 +3,6 @@ package worker
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,7 +11,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -154,10 +152,11 @@ func (worker *Worker) resolveTransferTarget(target string) (*os.Root, string, st
 }
 
 func openTransferTarget(allowed *os.Root, relative string) (*os.Root, error) {
-	if err := transfer.CheckDirectories(allowed, relative); err != nil {
+	root, err := transfer.OpenDirectory(allowed, relative, false)
+	if err != nil {
 		return nil, fmt.Errorf("target_dir: %w", err)
 	}
-	return allowed.OpenRoot(relative)
+	return root, nil
 }
 
 type preparedFile struct {
@@ -205,16 +204,13 @@ func applyTransferFiles(ctx context.Context, allowed *os.Root, relative string, 
 		switch entry.result.Action {
 		case "written":
 			if root == nil {
-				if err := allowed.MkdirAll(relative, 0o755); err != nil {
-					return err
-				}
-				root, err = openTransferTarget(allowed, relative)
+				root, err = transfer.OpenDirectory(allowed, relative, true)
 				if err != nil {
 					return err
 				}
 				defer root.Close()
 			}
-			if err := writeTransferFile(root, name, bytes.NewReader(entry.data), entry.mode); err != nil {
+			if err := transfer.WriteFile(root, name, bytes.NewReader(entry.data), entry.mode); err != nil {
 				return err
 			}
 		case "deleted":
@@ -268,42 +264,6 @@ func preflightTransferFile(root *os.Root, file protocol.TransferFile, dryRun boo
 		entry.result.Action = "would_write"
 	}
 	return entry, nil
-}
-
-func writeTransferFile(root *os.Root, name string, source io.Reader, mode fs.FileMode) error {
-	if _, err := transfer.LstatFile(root, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	parent := path.Dir(name)
-	if err := root.MkdirAll(parent, 0o755); err != nil {
-		return err
-	}
-	if err := transfer.CheckDirectories(root, parent); err != nil {
-		return err
-	}
-	dir, err := root.OpenRoot(parent)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	temp := ".banyan-transfer-" + rand.Text()
-	file, err := dir.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	defer dir.Remove(temp)
-	_, err = io.Copy(file, source)
-	if err == nil && runtime.GOOS != "windows" {
-		err = file.Chmod(mode)
-	}
-	if err := errors.Join(err, file.Close()); err != nil {
-		return err
-	}
-	base := path.Base(name)
-	if _, err := transfer.LstatFile(dir, base); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	return dir.Rename(temp, base)
 }
 
 func deleteTransferFile(root *os.Root, name string) error {
@@ -418,7 +378,7 @@ func copyTransferFile(destination, source *os.Root, name string, info fs.FileInf
 		return err
 	}
 	defer file.Close()
-	return writeTransferFile(destination, name, file, info.Mode().Perm())
+	return transfer.WriteFile(destination, name, file, info.Mode().Perm())
 }
 
 func patchPaths(ctx context.Context, dir string, patch []byte) ([]string, error) {

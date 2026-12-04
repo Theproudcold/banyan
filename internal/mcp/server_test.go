@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -26,6 +28,7 @@ import (
 	"banyan/internal/hub"
 	"banyan/internal/logclean"
 	"banyan/internal/protocol"
+	"banyan/internal/transfer"
 	"banyan/internal/worker"
 )
 
@@ -50,14 +53,18 @@ func TestRunJobUsesLongPoll(t *testing.T) {
 			if len(calls) == 3 {
 				status, code = protocol.Succeeded, http.StatusOK
 			}
+			var tail string
+			if len(calls) == 2 {
+				tail = `,"live_tail":"starting"`
+			}
 			return &http.Response{
 				StatusCode: code,
-				Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"job_id":%q,"status":%q}`, id, status))),
+				Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"job_id":%q,"status":%q%s}`, id, status, tail))),
 			}, nil
 		})
 		start := time.Now()
 		job, err := gateway.runJob(t.Context(), "api/jobs/run", nil, false)
-		if err != nil || job.Status != protocol.Succeeded {
+		if err != nil || job.Status != protocol.Succeeded || job.LiveTail != "" {
 			t.Fatalf("runJob = %+v, %v", job, err)
 		}
 		if spent := time.Since(start); spent != 0 {
@@ -68,6 +75,82 @@ func TestRunJobUsesLongPoll(t *testing.T) {
 			t.Fatalf("requests = %v, want %v", calls, want)
 		}
 	})
+}
+
+func TestInspectReadinessWait(t *testing.T) {
+	const id = "1234567890abcdef1234567890abcdef"
+	for _, tc := range []struct {
+		name, timeout, pattern, port, response string
+		input                                  map[string]any
+	}{
+		{"log default", "30", "^server ready$", "", `{"ready":true,"matched_line":"server ready","live_tail":"server ready"}`,
+			map[string]any{"wait_for_log": "^server ready$"}},
+		{"port explicit timeout", "120", "", "65535", `{"ready":true,"ready_port":65535}`,
+			map[string]any{"wait_for_port": 65535, "wait_sec": 120}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gateway, err := New("http://hub.invalid", "token", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gateway.client.Transport = jobWaitTransport(func(r *http.Request) (*http.Response, error) {
+				query := r.URL.Query()
+				if r.Method != http.MethodGet || r.URL.Path != "/api/jobs/"+id+"/wait" || len(query) != 2 ||
+					query.Get("timeout_sec") != tc.timeout || query.Get("wait_for_log") != tc.pattern || query.Get("wait_for_port") != tc.port {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.response))}, nil
+			})
+			tc.input["job_id"] = id
+			raw, err := json.Marshal(tc.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := gateway.inspect(t.Context(), raw)
+			if err != nil || result.IsError || len(result.Content) != 1 {
+				t.Fatalf("inspect = %+v, %v", result, err)
+			}
+			var got protocol.JobResult
+			if err := json.Unmarshal([]byte(result.Content[0].Text), &got); err != nil || got.Ready == nil || !*got.Ready ||
+				(tc.port != "" && got.ReadyPort != 65535) || (tc.pattern != "" && (got.MatchedLine != "server ready" || got.LiveTail != got.MatchedLine)) {
+				t.Fatalf("readiness result = %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestInspectReadinessValidation(t *testing.T) {
+	gateway, err := New("http://hub.invalid", "token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway.client.Transport = jobWaitTransport(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("invalid arguments reached the Hub: %s", r.URL)
+		return nil, errors.New("unexpected request")
+	})
+	const job = `"job_id":"1234567890abcdef1234567890abcdef"`
+	for _, tc := range []struct{ input, want string }{
+		{job + `,"wait_for_port":0`, "wait_for_port"},
+		{job + `,"wait_for_port":65536`, "wait_for_port"},
+		{job + `,"wait_for_port":1.5`, "wait_for_port"},
+		{job + `,"wait_for_port":80,"wait_for_log":"ready"`, "cannot be combined"},
+		{job + `,"wait_for_port":80,"cancel":true`, "cancel"},
+		{job + `,"wait_for_port":80,"artifact_id":"artifact"`, "artifact_id"},
+		{`"list":"jobs","wait_for_log":"ready"`, "list"},
+		{`"session_id":"session","wait_for_log":"ready"`, "session"},
+		{job + `,"wait_for_port":80,"wait_sec":0`, "wait_sec"},
+		{job + `,"wait_for_log":"ready","wait_sec":121`, "wait_sec"},
+		{job + `,"wait_for_log":"` + strings.Repeat("界", 1366) + `"`, "4096"},
+		{job + `,"wait_for_log":"ready","offset":0`, "log slicing"},
+		{job + `,"wait_for_log":"ready","limit":1`, "log slicing"},
+		{job + `,"wait_for_log":"ready","grep":"ready"`, "log slicing"},
+		{job + `,"wait_for_port":80,"tail":true`, "log slicing"},
+		{job + `,"wait_for_port":80,"raw":true`, "log slicing"},
+	} {
+		if _, err := gateway.inspect(t.Context(), json.RawMessage("{"+tc.input+"}")); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("inspect(%s) = %v, want %q", logclean.Limit(tc.input, 120), err, tc.want)
+		}
+	}
 }
 
 func TestRunJobCancelsRemoteJobDuringWait(t *testing.T) {
@@ -166,9 +249,21 @@ func TestStdioProtocolAndFixedCatalog(t *testing.T) {
 	var initialization struct{ Instructions string }
 	if string(init.ID) != `"init"` || !bytes.Contains(init.Result, []byte("2025-11-25")) ||
 		json.Unmarshal(init.Result, &initialization) != nil || len(initialization.Instructions) < 1000 ||
-		len(initialization.Instructions) > 1500 || !strings.Contains(initialization.Instructions, "transfer_files") ||
-		!strings.Contains(initialization.Instructions, "session_id") || !strings.Contains(initialization.Instructions, "session_title") {
+		len(initialization.Instructions) > 2000 || !strings.Contains(initialization.Instructions, "transfer_files") ||
+		!strings.Contains(initialization.Instructions, "fetch_files") ||
+		!strings.Contains(initialization.Instructions, "cluster_status(refresh: true)") ||
+		!strings.Contains(initialization.Instructions, "run_remote_agent") {
 		t.Fatalf("bad negotiation: %+v", init)
+	}
+	for _, guidance := range []string{
+		"first Banyan call", "stable session_id", "prefer the current conversation ID",
+		"short session_title", "user's goal in their language", "Reuse that session_id",
+		"concurrent conversations sharing one MCP process", "omit session_title and inherit it",
+		"Without session_id, the Hub groups calls by MCP connection, workspace, and idle window",
+	} {
+		if !strings.Contains(initialization.Instructions, guidance) {
+			t.Errorf("initialize.instructions is missing %q", guidance)
+		}
 	}
 	reply := next()
 	assertCatalog(t, reply.Result)
@@ -187,37 +282,61 @@ func TestStdioProtocolAndFixedCatalog(t *testing.T) {
 
 func assertCatalog(t *testing.T, raw json.RawMessage) {
 	t.Helper()
-	want := []string{"cluster_status", "discover_plugins", "call_plugin_tool", "run_command", "run_pipeline", "run_remote_codex", "job_inspect", "transfer_files"}
+	want := []string{"cluster_status", "discover_plugins", "call_plugin_tool", "run_command", "run_pipeline", "run_remote_codex", "job_inspect", "transfer_files", "fetch_files", "run_remote_agent"}
 	var catalog struct {
 		Tools []protocol.MCPTool `json:"tools"`
 	}
-	if err := json.Unmarshal(raw, &catalog); err != nil || len(raw) >= 4700 || len(catalog.Tools) != len(want) {
-		t.Fatalf("unexpected catalog (%d bytes) %s (%v)", len(raw), raw, err)
+	if err := json.Unmarshal(raw, &catalog); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) >= 8<<10 || len(catalog.Tools) != len(want) {
+		t.Fatalf("unexpected catalog: %d tools, %d bytes", len(catalog.Tools), len(raw))
 	}
 	for i, tool := range catalog.Tools {
 		if tool.Name != want[i] || !json.Valid(tool.InputSchema) {
 			t.Fatalf("tool %d is %+v, expected %q", i, tool, want[i])
 		}
 		switch tool.Name {
-		case "call_plugin_tool", "run_command", "run_pipeline", "run_remote_codex", "transfer_files":
+		case "call_plugin_tool", "run_command", "run_pipeline", "run_remote_codex", "run_remote_agent", "transfer_files":
 			var schema struct {
-				Properties map[string]struct{ Type string } `json:"properties"`
-				Required   []string                         `json:"required"`
+				Properties map[string]struct {
+					Type, Description string
+				} `json:"properties"`
+				Required []string `json:"required"`
 			}
 			if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
 				t.Fatal(err)
 			}
-			for _, field := range []string{"session_id", "session_title"} {
-				if schema.Properties[field].Type != "string" || slices.Contains(schema.Required, field) {
+			if tool.Name == "call_plugin_tool" &&
+				(schema.Properties["timeout_sec"].Type != "integer" || slices.Contains(schema.Required, "timeout_sec")) {
+				t.Fatal("call_plugin_tool must have optional integer timeout_sec")
+			}
+			for field, guidance := range map[string][]string{
+				"session_id":    {"conversation or task ID", "Reuse it", "MCP connection, workspace, and idle window"},
+				"session_title": {"desktop Tasks view", "user's goal", "same session_id", "inherit the title"},
+			} {
+				property := schema.Properties[field]
+				if property.Type != "string" || slices.Contains(schema.Required, field) {
 					t.Fatalf("%s must have optional string %s", tool.Name, field)
+				}
+				for _, phrase := range guidance {
+					if !strings.Contains(property.Description, phrase) {
+						t.Errorf("%s.%s description is missing %q", tool.Name, field, phrase)
+					}
 				}
 			}
 		}
 	}
 	for i, fields := range map[int][]string{
+		0: {`"refresh":{"type":"boolean"}`, `"node_id":{"type":"string"}`},
 		3: {`"shell":{"enum":["auto","pwsh","powershell","cmd","sh","bash"]}`, `"stdin":{"type":"string"}`, `"gui_exclusive":{"type":"boolean"}`},
-		4: {`"shell":{"enum":["auto","pwsh","powershell","cmd","sh","bash"]}`, `"stdin":{"type":"string"}`},
-		6: {`"raw":{"type":"boolean"}`, `"tail":{"type":"boolean"}`, `"list":{"enum":["jobs","sessions"]}`, `"session_id":{"type":"string"}`, `"status":{"type":"string"}`},
+		4: {`"shell":{"enum":["auto","pwsh","powershell","cmd","sh","bash"]}`, `"stdin":{"type":"string"}`, `"gui_exclusive":{"type":"boolean"}`},
+		6: {`"raw":{"type":"boolean"}`, `"tail":{"type":"boolean"}`, `"list":{"enum":["jobs","sessions"]}`, `"session_id":{"type":"string"}`, `"status":{"type":"string"}`,
+			`"wait_for_log":{"type":"string"}`, `"wait_for_port":{"type":"integer"}`},
+		8: {`"mode":{"enum":["list","read","pull"]}`, `"required":["mode","source_dir"]`, `"target_node":{"type":"string"}`,
+			`"os":{"type":"string"}`, `"require_caps":{"type":"array"`, `"strategy":{"type":"string"}`},
+		9: {`"required":["agent","repo_path","prompt"]`, `"model":{"type":"string"}`, `"include_overlay":{"type":"boolean"}`,
+			`"continue_job_id":{"type":"string"}`, `"base_branch":{"type":"string"}`, `"parent_job_id":{"type":"string"}`, `"thread_ref":{"type":"string"}`},
 	} {
 		for _, field := range fields {
 			if !bytes.Contains(catalog.Tools[i].InputSchema, []byte(field)) {
@@ -227,6 +346,115 @@ func assertCatalog(t *testing.T, raw json.RawMessage) {
 	}
 	if !bytes.Contains(catalog.Tools[7].InputSchema, []byte(`"required":["target_dir"]`)) {
 		t.Fatal("transfer_files schema must require target_dir")
+	}
+}
+
+func TestGatewayRemoteAgentAndCapabilityRefresh(t *testing.T) {
+	var mobile atomic.Bool
+	_, endpoint, cfg := fixtureMesh(t, worker.WithCapabilityProbes(
+		func(context.Context, string, []string, map[string]string) (string, error) { return "fixture 1.0", nil },
+		func(context.Context) protocol.DeviceCapabilities {
+			if mobile.Load() {
+				return protocol.DeviceCapabilities{ADBAuthorized: 1}
+			}
+			return protocol.DeviceCapabilities{}
+		},
+	))
+	gateway, err := New(endpoint.URL, cfg.Token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := connect(t, gateway)
+	client.send(t, 1, "initialize", map[string]string{"protocolVersion": protocol.MCPVersion})
+	if reply := client.receive(t, 1); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	client.send(t, 0, "notifications/initialized", nil)
+
+	repo := gatewayRepo(t)
+	for name, content := range map[string]string{"base.txt": "dirty source\n", "source-only.txt": "untracked source\n"} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	parent := strings.Repeat("b", 32)
+	var result struct {
+		protocol.JobResult
+		NodeID      string              `json:"node_id"`
+		Kind        string              `json:"kind"`
+		ParentJobID string              `json:"parent_job_id"`
+		ThreadRef   string              `json:"thread_ref"`
+		Session     protocol.JobSession `json:"session"`
+	}
+	parseText(t, client.call(t, 2, "run_remote_agent", map[string]any{
+		"agent": "codex", "repo_path": repo, "prompt": "mock remote agent", "model": "fixture-model",
+		"thread_ref": "thread-42", "parent_job_id": parent, "session_id": "fixture-agent-session", "include_overlay": true,
+	}), &result)
+	if result.Status != protocol.Succeeded || result.Kind != protocol.RemoteAgent || result.Agent != "codex" ||
+		result.NodeID != cfg.NodeID || result.Model != "fixture-model" || result.ThreadRef != "thread-42" ||
+		result.ParentJobID != parent || result.Session.ThreadRef != "thread-42" || result.Session.ID != "fixture-agent-session" ||
+		!strings.Contains(result.DiffPatch, "+changed by gateway Codex") ||
+		!strings.Contains(result.DiffPatch, "+untracked source") {
+		t.Fatalf("remote agent result = %+v", result)
+	}
+
+	var continued protocol.JobResult
+	parseText(t, client.call(t, 5, "run_remote_agent", map[string]any{
+		"agent": "codex", "repo_path": repo, "prompt": "mock continued agent", "continue_job_id": result.JobID,
+	}), &continued)
+	if continued.Status != protocol.Succeeded || !slices.Equal(continued.ChangedFiles, []string{"base.txt"}) ||
+		!strings.Contains(continued.DiffPatch, "-changed by gateway Codex\n+continued by gateway agent") {
+		t.Fatalf("continuation did not return an incremental diff: %+v", continued)
+	}
+
+	var before, after hub.Status
+	parseText(t, client.call(t, 3, "cluster_status", nil), &before)
+	mobile.Store(true)
+	parseText(t, client.call(t, 4, "cluster_status", map[string]any{"refresh": true, "node_id": cfg.NodeID}), &after)
+	if len(after.Nodes) != 1 || !slices.Contains(after.Nodes[0].Capabilities, "mobile") ||
+		after.Nodes[0].Env.Devices.ADBAuthorized != 1 || after.Nodes[0].CapabilityRev <= before.Nodes[0].CapabilityRev {
+		t.Fatalf("refresh did not return new device capabilities: before %+v, after %+v", before, after)
+	}
+}
+
+func TestGatewayRefreshAllOnlineNodesBestEffort(t *testing.T) {
+	var refreshed, failed atomic.Bool
+	var statusCalls atomic.Int32
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/status":
+			statusCalls.Add(1)
+			nodes := []protocol.NodeInfo{{NodeID: "runner/one", Online: true}, {NodeID: "runner-two", Online: true}, {NodeID: "offline"}}
+			if refreshed.Load() {
+				nodes[0].Capabilities = []string{"agent:fixture"}
+			}
+			_ = json.NewEncoder(w).Encode(hub.Status{Nodes: nodes})
+		case "POST /api/nodes/runner/one/refresh":
+			if r.URL.EscapedPath() != "/api/nodes/runner%2Fone/refresh" {
+				t.Errorf("worker ID escaped as %q", r.URL.EscapedPath())
+			}
+			refreshed.Store(true)
+			_, _ = io.WriteString(w, "{}")
+		case "POST /api/nodes/runner-two/refresh":
+			failed.Store(true)
+			http.Error(w, "probe failed", http.StatusBadGateway)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(endpoint.Close)
+	gateway, err := New(endpoint.URL, "refresh-fixture", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status hub.Status
+	parseText(t, gateway.call(t.Context(), toolInvocation{
+		Name: "cluster_status", Arguments: json.RawMessage(`{"refresh":true}`),
+	}), &status)
+	if !refreshed.Load() || !failed.Load() || statusCalls.Load() != 2 ||
+		len(status.Nodes) != 3 || !slices.Contains(status.Nodes[0].Capabilities, "agent:fixture") {
+		t.Fatalf("cluster status after refresh = %+v, GET count %d", status, statusCalls.Load())
 	}
 }
 
@@ -296,6 +524,45 @@ func TestGatewaySessionHeaders(t *testing.T) {
 }
 
 const gatewayArtifactPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGOw/w8AAYABP9XTFikAAAAASUVORK5CYII="
+
+func TestGatewayPluginCallTimeout(t *testing.T) {
+	_, endpoint, cfg := fixtureMesh(t)
+	gateway, err := New(endpoint.URL, cfg.Token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, timeout := range []int{-1, 86401} {
+		result := gateway.call(t.Context(), toolInvocation{
+			Name:      "call_plugin_tool",
+			Arguments: json.RawMessage(fmt.Sprintf(`{"plugin":"fixture","tool":"emit","timeout_sec":%d}`, timeout)),
+		})
+		if !result.IsError || len(result.Content) != 1 ||
+			!strings.Contains(result.Content[0].Text, "timeout_sec must be between 0 and 86400") {
+			t.Errorf("timeout_sec=%d: expected validation error, got %+v", timeout, result)
+		}
+	}
+	valid := gateway.call(t.Context(), toolInvocation{
+		Name:      "call_plugin_tool",
+		Arguments: json.RawMessage(`{"plugin":"fixture","tool":"emit","timeout_sec":86400}`),
+	})
+	var job protocol.JobResult
+	parseText(t, valid, &job)
+	if job.Status != protocol.Succeeded {
+		t.Fatalf("maximum timeout was rejected: %+v", job)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result := gateway.call(ctx, toolInvocation{
+		Name:      "call_plugin_tool",
+		Arguments: json.RawMessage(`{"plugin":"fixture","tool":"hang","timeout_sec":1}`),
+	})
+	job = protocol.JobResult{}
+	if !result.IsError || len(result.Content) != 1 || json.Unmarshal([]byte(result.Content[0].Text), &job) != nil ||
+		job.Status != protocol.Failed || !strings.Contains(job.Summary, "context deadline exceeded") || ctx.Err() != nil {
+		t.Fatalf("expected plugin job to fail at its per-call deadline, got %+v (parent: %v)", result, ctx.Err())
+	}
+}
 
 func TestGatewayEndToEnd(t *testing.T) {
 	mesh, endpoint, cfg := fixtureMesh(t)
@@ -951,6 +1218,103 @@ func TestGatewayTransferFiles(t *testing.T) {
 	}
 }
 
+func TestGatewayFetchFiles(t *testing.T) {
+	_, endpoint, cfg := fixtureMesh(t)
+	gateway, err := New(endpoint.URL, cfg.Token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := connect(t, gateway)
+	client.send(t, 1, "initialize", map[string]string{"protocolVersion": protocol.MCPVersion})
+	if reply := client.receive(t, 1); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGOw/w8AAYABP9XTFikAAAAASUVORK5CYII="
+	image, err := base64.StdEncoding.DecodeString(png)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const log = "start\nmatch 1\nnoise\nmatch 2\nmatch 3\n"
+	for name, data := range map[string][]byte{"preview.png": image, "output.log": []byte(log)} {
+		if err := os.WriteFile(filepath.Join(cfg.WorkspaceRoot, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := map[string]any{"mode": "list", "source_dir": ".", "glob": "*.log", "target_node": cfg.NodeID,
+		"os": runtime.GOOS, "require_caps": []string{"shell"}, "strategy": protocol.LeastLoaded}
+	var listing protocol.FetchFilesResponse
+	parseText(t, client.call(t, 2, "fetch_files", args), &listing)
+	if listing.NodeID != cfg.NodeID || len(listing.Entries) != 1 || listing.Entries[0].Path != "output.log" {
+		t.Fatalf("list result: %+v", listing)
+	}
+	delete(args, "glob")
+	args["mode"], args["path"], args["offset"], args["limit"], args["grep"] = "read", "output.log", 3, 1, "match"
+	var page protocol.FetchFilesResponse
+	parseText(t, client.call(t, 3, "fetch_files", args), &page)
+	if !slices.Equal(page.Lines, []string{"match 2"}) || page.StartOffset != 4 || page.NextOffset != 5 || !page.Truncated ||
+		page.TotalLines != 5 || page.SHA256 != transfer.Digest([]byte(log)) {
+		t.Fatalf("read result: %+v", page)
+	}
+	delete(args, "offset")
+	args["tail"] = true
+	var tail protocol.FetchFilesResponse
+	parseText(t, client.call(t, 4, "fetch_files", args), &tail)
+	if !slices.Equal(tail.Lines, []string{"match 3"}) || tail.StartOffset != 5 || tail.NextOffset != 0 || !tail.Truncated {
+		t.Fatalf("tail result: %+v", tail)
+	}
+	delete(args, "limit")
+	delete(args, "grep")
+	delete(args, "tail")
+	args["raw"] = true
+	var raw protocol.FetchFilesResponse
+	parseText(t, client.call(t, 5, "fetch_files", args), &raw)
+	if raw.Encoding != "utf8" || raw.MIMEType != "text/plain" || raw.Data != log || raw.SizeBytes != int64(len(log)) {
+		t.Fatalf("raw text result: %+v", raw)
+	}
+	args["path"] = "preview.png"
+	got := client.call(t, 6, "fetch_files", args)
+	if got.IsError || len(got.Content) != 2 || got.Content[0].Type != "text" {
+		t.Fatalf("raw image result: %+v", got)
+	}
+	var metadata protocol.FetchFilesResponse
+	if err := json.Unmarshal([]byte(got.Content[0].Text), &metadata); err != nil ||
+		metadata.NodeID != cfg.NodeID || metadata.Path != "preview.png" || metadata.MIMEType != "image/png" ||
+		metadata.Encoding != "base64" || metadata.Data != "" || metadata.SHA256 != transfer.Digest(image) {
+		t.Fatalf("raw image metadata: %+v (%v)", metadata, err)
+	}
+	if content := got.Content[1]; content.Type != "image" || content.MIMEType != "image/png" || content.Data != png {
+		t.Fatalf("native image block: %+v", content)
+	}
+	args["path"] = "missing"
+	if got := client.call(t, 7, "fetch_files", args); !got.IsError || !strings.Contains(got.Content[0].Text, "HTTP 404") {
+		t.Fatalf("missing read: %+v", got)
+	}
+	delete(args, "raw")
+	delete(args, "path")
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(parent, "new")
+	args["mode"], args["paths"], args["dest_dir"] = "pull", []string{"preview.png"}, dest
+	for i, action := range []string{"would_write", "written", "unchanged"} {
+		args["dry_run"] = i == 0
+		var pull protocol.FetchFilesResponse
+		parseText(t, client.call(t, 8+i, "fetch_files", args), &pull)
+		if pull.DestDir != dest || len(pull.Files) != 1 || pull.Files[0].Action != action ||
+			pull.Files[0].Data != "" || pull.Files[0].Encoding != "" {
+			t.Fatalf("pull %s: %+v", action, pull)
+		}
+		if i == 0 {
+			if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("dry-run destination %q should be missing: %v", dest, err)
+			}
+		} else if data, err := os.ReadFile(filepath.Join(dest, "preview.png")); err != nil || !bytes.Equal(data, image) {
+			t.Fatalf("pulled image differs: %v", err)
+		}
+	}
+}
+
 func TestInspectRejectsOversizedRawArtifact(t *testing.T) {
 	for _, withLength := range []bool{true, false} {
 		t.Run(strconv.FormatBool(withLength), func(t *testing.T) {
@@ -1067,7 +1431,7 @@ func parseContent(t *testing.T, result toolResult, destination any) {
 	}
 }
 
-func fixtureMesh(t *testing.T) (*hub.Hub, *httptest.Server, config.Config) {
+func fixtureMesh(t *testing.T, options ...worker.Option) (*hub.Hub, *httptest.Server, config.Config) {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.Token, cfg.NodeID, cfg.NodeName = "mcp-fixture-token", "local-runner", "Fixture workstation"
@@ -1094,7 +1458,7 @@ func fixtureMesh(t *testing.T) (*hub.Hub, *httptest.Server, config.Config) {
 	gui := item
 	gui.Name, gui.GUIExclusive = "gui-fixture", true
 	cfg.Plugins = []config.PluginConfig{item, gui}
-	node, err := worker.New(cfg)
+	node, err := worker.New(cfg, options...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1233,9 +1597,30 @@ func TestMain(m *testing.M) {
 			"mock Codex change\nDetails for Codex": {"exec", "-s", "workspace-write", prompt},
 			"mock read-only":                       {"exec", "-s", "read-only", "--mock-option", "fixture", prompt},
 			"mock sandbox override":                {"exec", "--sandbox=danger-full-access", prompt},
+			"mock remote agent":                    {"exec", "-s", "workspace-write", "-m", "fixture-model", prompt},
+			"mock continued agent":                 {"exec", "-s", "workspace-write", prompt},
 		}
-		if !slices.Equal(os.Args[1:], want[prompt]) || os.WriteFile("base.txt", []byte("changed by gateway Codex\n"), 0o600) != nil {
+		if !slices.Equal(os.Args[1:], want[prompt]) {
 			fmt.Fprintln(os.Stderr, "unexpected mock Codex arguments", os.Args[1:])
+			os.Exit(3)
+		}
+		input, output := "", "changed by gateway Codex\n"
+		switch prompt {
+		case "mock remote agent":
+			input = "dirty source\n"
+		case "mock continued agent":
+			input, output = "changed by gateway Codex\n", "continued by gateway agent\n"
+		}
+		if input != "" {
+			tracked, trackedErr := os.ReadFile("base.txt")
+			overlay, overlayErr := os.ReadFile("source-only.txt")
+			if trackedErr != nil || string(tracked) != input || overlayErr != nil || string(overlay) != "untracked source\n" {
+				fmt.Fprintln(os.Stderr, "unexpected agent workspace", string(tracked), trackedErr, string(overlay), overlayErr)
+				os.Exit(3)
+			}
+		}
+		if err := os.WriteFile("base.txt", []byte(output), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
 			os.Exit(3)
 		}
 		fmt.Println("mock Codex finished")

@@ -25,6 +25,7 @@ const (
 	headerConnectionID = "X-Banyan-Connection-Id"
 	headerSessionID    = "X-Banyan-Session-Id"
 	headerSessionTitle = "X-Banyan-Session-Title"
+	headerThreadRef    = "X-Banyan-Thread-Ref"
 
 	sessionIdleWindow = 20 * time.Minute
 )
@@ -57,6 +58,7 @@ func readJobSession(w http.ResponseWriter, r *http.Request, bodyID json.RawMessa
 	session.ID = cmp.Or(r.Header.Get(headerSessionID), session.ID)
 	session.Explicit = session.ID != ""
 	session.Title = protocol.CleanSessionText(cmp.Or(r.Header.Get(headerSessionTitle), bodyTitle), 120)
+	session.ThreadRef = protocol.CleanSessionText(r.Header.Get(headerThreadRef), 128)
 	session.Origin = strings.ToLower(strings.TrimSpace(r.Header.Get(headerOrigin)))
 	switch session.Origin {
 	case protocol.OriginMCP, protocol.OriginDesktop, protocol.OriginWeb, protocol.OriginCLI, protocol.OriginAPI:
@@ -115,8 +117,8 @@ func jobSessionID(job protocol.JobRecord) string {
 	return "legacy-" + job.JobID
 }
 
-// assignSessionLocked chooses the session while dispatch holds hub.mu, so
-// concurrent submissions see the previously saved job before choosing a group.
+// assignSessionLocked chooses a session using committed jobs and reservations
+// from concurrent dispatches.
 func (hub *Hub) assignSessionLocked(jobID string, now time.Time, input sessionInput) sessionInput {
 	switch {
 	case input.Explicit:
@@ -147,10 +149,11 @@ func (hub *Hub) assignSessionLocked(jobID string, now time.Time, input sessionIn
 }
 
 func (hub *Hub) reuseAutomaticSessionLocked(now time.Time, input *sessionInput) {
-	jobs := hub.store.sessionJobs(func(job storedJob) bool {
-		return job.Session != nil && job.Session.ID != "" && !job.Session.Explicit &&
-			job.Session.Origin == input.Origin && job.SessionOwner == input.SessionOwner
-	})
+	jobs := hub.store.latestAutoSession(input.Origin, input.SessionOwner)
+	key := autoOwnerKey{input.Origin, input.SessionOwner}
+	if pending := hub.pendingAuto[key]; len(pending) > 0 {
+		jobs = hub.mergePendingAutoLocked(key, jobs, pending)
+	}
 	if len(jobs) == 0 {
 		return
 	}
@@ -159,9 +162,6 @@ func (hub *Hub) reuseAutomaticSessionLocked(now time.Time, input *sessionInput) 
 	var updatedAt time.Time
 	var workspace, workspaceKey, title string
 	for _, job := range jobs {
-		if job.Session.ID != last {
-			continue
-		}
 		active = active || !job.Terminal()
 		updatedAt = updatedAtFromJob(updatedAt, job.JobRecord)
 		title = cmp.Or(title, job.Session.Title)
@@ -181,8 +181,57 @@ func (hub *Hub) reuseAutomaticSessionLocked(now time.Time, input *sessionInput) 
 	input.Title = cmp.Or(input.Title, title)
 }
 
+func (hub *Hub) addPendingAutoLocked(job storedJob) {
+	if key, ok := automaticOwner(job); ok {
+		hub.pendingAuto[key] = append(hub.pendingAuto[key], job)
+	}
+}
+
+func (hub *Hub) removePendingAutoLocked(job storedJob) {
+	if key, ok := automaticOwner(job); ok {
+		pending := slices.DeleteFunc(hub.pendingAuto[key], func(other storedJob) bool { return other.JobID == job.JobID })
+		if len(pending) == 0 {
+			delete(hub.pendingAuto, key)
+		} else {
+			hub.pendingAuto[key] = pending
+		}
+	}
+}
+
+func (hub *Hub) mergePendingAutoLocked(key autoOwnerKey, saved, pending []storedJob) []storedJob {
+	// Pending jobs have no durable SessionOrder yet. At equal timestamps,
+	// consider them in reverse reservation order, before committed jobs.
+	latest := pending[len(pending)-1]
+	for _, job := range slices.Backward(pending) {
+		if job.CreatedAt.After(latest.CreatedAt) {
+			latest = job
+		}
+	}
+	id := latest.Session.ID
+	if len(saved) > 0 {
+		switch {
+		case saved[0].CreatedAt.After(latest.CreatedAt):
+			id = saved[0].Session.ID
+		case saved[0].Session.ID != id:
+			saved = slices.DeleteFunc(hub.store.jobsBySession(id), func(job storedJob) bool {
+				owner, auto := automaticOwner(job)
+				return !auto || owner != key
+			})
+		}
+	}
+	jobs := make([]storedJob, 0, len(saved)+len(pending))
+	for _, job := range slices.Backward(pending) {
+		if job.Session.ID == id {
+			jobs = append(jobs, job)
+		}
+	}
+	jobs = append(jobs, saved...)
+	slices.SortStableFunc(jobs, func(a, b storedJob) int { return b.CreatedAt.Compare(a.CreatedAt) })
+	return jobs
+}
+
 func (hub *Hub) jobsInSession(id string) []storedJob {
-	return hub.store.sessionJobs(func(job storedJob) bool { return jobSessionID(job.JobRecord) == id })
+	return hub.store.jobsBySession(id)
 }
 
 func updatedAtFromJob(updatedAt time.Time, job protocol.JobRecord) time.Time {
@@ -202,7 +251,7 @@ func summarizeSession(id string, jobs []storedJob) protocol.SessionSummary {
 	statuses := make(map[string]int)
 	nodes := make(map[string]struct{})
 	files := make(map[string]struct{})
-	var codexTitle string
+	var agentTitle string
 	for _, job := range jobs {
 		if meta := job.Session; meta != nil {
 			summary.Explicit = summary.Explicit || meta.Explicit
@@ -210,9 +259,10 @@ func summarizeSession(id string, jobs []storedJob) protocol.SessionSummary {
 			summary.ClientName = cmp.Or(summary.ClientName, meta.ClientName)
 			summary.Title = cmp.Or(summary.Title, meta.Title)
 			summary.Workspace = cmp.Or(summary.Workspace, meta.Workspace)
+			summary.ThreadRef = cmp.Or(summary.ThreadRef, meta.ThreadRef)
 		}
-		if job.Request.Kind == protocol.RemoteCodex {
-			codexTitle = cmp.Or(codexTitle, job.SessionTitleHint)
+		if job.Request.Kind == protocol.RemoteCodex || job.Request.Kind == protocol.RemoteAgent {
+			agentTitle = cmp.Or(agentTitle, job.SessionTitleHint)
 		}
 		if job.NodeID != "" {
 			nodes[job.NodeID] = struct{}{}
@@ -258,7 +308,7 @@ func summarizeSession(id string, jobs []storedJob) protocol.SessionSummary {
 	default:
 		summary.Status = protocol.Succeeded
 	}
-	summary.Title = cmp.Or(summary.Title, codexTitle, fallbackSessionTitle(summary, latest.SessionTitleHint))
+	summary.Title = cmp.Or(summary.Title, agentTitle, fallbackSessionTitle(summary, latest.SessionTitleHint))
 	return summary
 }
 
@@ -272,7 +322,7 @@ func fallbackSessionTitle(summary protocol.SessionSummary, hint string) string {
 		}
 		parts = []string{summary.LatestKind, cmp.Or(summary.LatestCommand, workspace)}
 	case summary.ClientName != "":
-		parts = []string{summary.ClientName, cmp.Or(workspace, summary.LatestKind)}
+		return protocol.CleanSessionText(cmp.Or(workspace, hint, summary.LatestKind, summary.ClientName), 120)
 	default:
 		parts = []string{summary.LatestKind, cmp.Or(summary.LatestCommand, hint, workspace)}
 	}
@@ -310,11 +360,7 @@ func (hub *Hub) serveSessions(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	groups := make(map[string][]storedJob)
-	for _, job := range hub.store.sessionJobs(nil) {
-		id := jobSessionID(job.JobRecord)
-		groups[id] = append(groups[id], job)
-	}
+	groups := hub.store.groupedSessions()
 	sessions := make([]protocol.SessionSummary, 0, len(groups))
 	for id, jobs := range groups {
 		summary := summarizeSession(id, jobs)
@@ -345,7 +391,12 @@ func (hub *Hub) serveSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid session_id")
 		return
 	}
+	hub.mu.Lock()
 	jobs := hub.jobsInSession(id)
+	for i := range jobs {
+		jobs[i].JobRecord = hub.withJobTelemetryLocked(jobs[i].JobRecord)
+	}
+	hub.mu.Unlock()
 	if len(jobs) == 0 {
 		writeError(w, http.StatusNotFound, "session not found")
 		return
@@ -372,8 +423,6 @@ func (hub *Hub) serveCancelSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (hub *Hub) cancelSession(id string) (protocol.CancelSessionResponse, int, error) {
-	hub.mu.Lock()
-	defer hub.mu.Unlock()
 	jobs := hub.jobsInSession(id)
 	if len(jobs) == 0 {
 		return protocol.CancelSessionResponse{}, http.StatusNotFound, errSessionNotFound
@@ -384,12 +433,14 @@ func (hub *Hub) cancelSession(id string) (protocol.CancelSessionResponse, int, e
 		if job.Terminal() || job.Status == protocol.Cancelling {
 			continue
 		}
-		cancelled, err := hub.cancelJobLocked(job.JobRecord)
+		cancelled, _, changed, err := hub.cancelJob(job.JobID, true)
 		if err != nil {
 			saveErrors = append(saveErrors, err)
 			continue
 		}
-		result.Cancelled = append(result.Cancelled, publicJob(cancelled))
+		if changed {
+			result.Cancelled = append(result.Cancelled, publicJob(cancelled))
+		}
 	}
 	if err := errors.Join(saveErrors...); err != nil {
 		return result, http.StatusInternalServerError, err

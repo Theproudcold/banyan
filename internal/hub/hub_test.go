@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"banyan/internal/config"
 	"banyan/internal/logclean"
@@ -106,6 +108,29 @@ func TestSelectNodePrefersIdleGUI(t *testing.T) {
 	nodes[1].Metrics.GUIBusy = true
 	if got, err := selectNode(nodes, protocol.ScheduleSelector{}, true); err != nil || got.NodeID != "busy" {
 		t.Fatalf("queueing with all GUI nodes busy: %q, %v", got.NodeID, err)
+	}
+}
+
+func TestPluginCallRejectsInvalidTimeout(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir = "plugin-timeout-test", t.TempDir()
+	mesh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mesh.Close)
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	for _, timeout := range []int{-1, 86401} {
+		var response struct {
+			Error string `json:"error"`
+		}
+		apiRequest(t, server, cfg.Token, http.MethodPost, "/api/plugins/call", protocol.PluginCallRequest{
+			Plugin: "fixture", Tool: "inspect", TimeoutSec: timeout,
+		}, http.StatusBadRequest, &response)
+		if response.Error != "timeout_sec must be between 0 and 86400" {
+			t.Errorf("timeout_sec=%d: unexpected error %q", timeout, response.Error)
+		}
 	}
 }
 
@@ -413,6 +438,202 @@ func TestJobStreamStatusAndShutdown(t *testing.T) {
 	}
 	if _, err := stream.ReadByte(); !errors.Is(err, io.EOF) {
 		t.Fatalf("stream did not shut down: %v", err)
+	}
+}
+
+func TestJobWaitReadiness(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir = "job-readiness-test", t.TempDir()
+	mesh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	t.Cleanup(mesh.Close)
+	const node = "readiness-worker"
+	conn, _ := registerTestWorker(t, server, cfg.Token, protocol.NodeInfo{NodeID: node, Role: protocol.Runner})
+	readWorker := func(t *testing.T, kind protocol.MessageType) protocol.Envelope {
+		t.Helper()
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		envelope, err := readEnvelope(conn)
+		if err != nil || envelope.Type != kind {
+			t.Fatalf("worker message = %+v, %v, want %s", envelope, err, kind)
+		}
+		return envelope
+	}
+	start := func(t *testing.T) string {
+		t.Helper()
+		var job protocol.JobRecord
+		apiRequest(t, server, cfg.Token, http.MethodPost, "/api/jobs/run", protocol.JobRequest{
+			Command: "unused", Selector: protocol.ScheduleSelector{TargetNode: node},
+		}, http.StatusAccepted, &job)
+		readWorker(t, protocol.DispatchJob)
+		sendTestWorker(t, conn, protocol.JobAckMessage, job.JobID, node, protocol.JobAck{JobID: job.JobID})
+		return job.JobID
+	}
+	sendLog := func(t *testing.T, id string, seq uint64, chunk string) {
+		t.Helper()
+		sendTestWorker(t, conn, protocol.JobLogChunk, id, node, protocol.JobLogPayload{JobID: id, Seq: seq, Chunk: chunk})
+	}
+	finish := func(t *testing.T, id string) {
+		t.Helper()
+		sendTestWorker(t, conn, protocol.JobResultMessage, id, node, protocol.JobResult{
+			JobID: id, Status: protocol.Failed, Ready: new(true), ReadyPort: 8080, MatchedLine: "worker data", LiveTail: "worker data",
+		})
+		readWorker(t, protocol.JobAckMessage)
+	}
+	startWait := func(t *testing.T, id, query string) <-chan *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/jobs/"+id+"/wait?"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+cfg.Token)
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			recorder := httptest.NewRecorder()
+			mesh.ServeHTTP(recorder, req)
+			done <- recorder
+		}()
+		return done
+	}
+	awaitWait := func(t *testing.T, done <-chan *httptest.ResponseRecorder) protocol.JobRecord {
+		t.Helper()
+		select {
+		case response := <-done:
+			var job protocol.JobRecord
+			if err := json.Unmarshal(response.Body.Bytes(), &job); response.Code != http.StatusOK || err != nil {
+				t.Fatalf("wait: HTTP %d, %s, %v", response.Code, response.Body, err)
+			}
+			return job
+		case <-time.After(4 * time.Second):
+			t.Fatal("wait did not return promptly")
+			return protocol.JobRecord{}
+		}
+	}
+	awaitSubscriber := func(t *testing.T, id string) {
+		t.Helper()
+		waitUntil(t, "readiness log subscription", func() bool {
+			mesh.mu.Lock()
+			defer mesh.mu.Unlock()
+			stream := mesh.logStreams[id]
+			return stream != nil && len(stream.subscribers) == 1
+		})
+	}
+	logQuery := func(pattern string) string {
+		return url.Values{"wait_for_log": {pattern}}.Encode()
+	}
+
+	t.Run("buffered regex and literal fallback", func(t *testing.T) {
+		id := start(t)
+		sendLog(t, id, 1, "starting\nready [")
+		sendLog(t, id, 2, "ok]\r\n\n")
+		waitUntil(t, "buffered logs", func() bool {
+			return mesh.liveLogTail(id, 20, 2048) == "starting\nready [ok]"
+		})
+		for _, pattern := range []string{`^ready \[ok\]$`, "["} {
+			got := awaitWait(t, startWait(t, id, logQuery(pattern)))
+			if got.Ready == nil || !*got.Ready || got.MatchedLine != "ready [ok]" || got.LiveTail != "starting\nready [ok]" {
+				t.Fatalf("buffered match = %+v", got)
+			}
+		}
+		finish(t, id)
+	})
+
+	t.Run("split across buffered and live chunks", func(t *testing.T) {
+		id := start(t)
+		sendLog(t, id, 1, "starting\nlist")
+		waitUntil(t, "buffered fragment", func() bool { return mesh.liveLogTail(id, 20, 2048) == "starting\nlist" })
+		done := startWait(t, id, logQuery("^listening$"))
+		awaitSubscriber(t, id)
+		sendLog(t, id, 2, "en")
+		sendLog(t, id, 3, "ing\n")
+		got := awaitWait(t, done)
+		if got.Ready == nil || !*got.Ready || got.MatchedLine != "listening" || got.LiveTail != "starting\nlistening" {
+			t.Fatalf("live match = %+v", got)
+		}
+		finish(t, id)
+	})
+
+	t.Run("failure wakes log wait", func(t *testing.T) {
+		id := start(t)
+		done := startWait(t, id, logQuery("ready"))
+		awaitSubscriber(t, id)
+		sendLog(t, id, 1, "startup failed\n")
+		finish(t, id)
+		got := awaitWait(t, done)
+		if got.Ready == nil || *got.Ready || got.Status != protocol.Failed || got.MatchedLine != "" || got.ReadyPort != 0 || got.LiveTail != "" {
+			t.Fatalf("failed log wait = %+v", got)
+		}
+		var stored protocol.JobRecord
+		apiRequest(t, server, cfg.Token, http.MethodGet, "/api/jobs/"+id, nil, http.StatusOK, &stored)
+		if stored.Ready != nil || stored.ReadyPort != 0 || stored.MatchedLine != "" || stored.LiveTail != "" {
+			t.Fatalf("stored job contains wait fields: %+v", stored)
+		}
+	})
+
+	for _, workerEndsFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("port wait with job ended reply %t", workerEndsFirst), func(t *testing.T) {
+			id := start(t)
+			done := startWait(t, id, "wait_for_port=8080")
+			probe := readWorker(t, protocol.ProbeReady)
+			var request protocol.ProbeReadyRequest
+			if err := json.Unmarshal(probe.Payload, &request); err != nil || request.JobID != id || request.Port != 8080 || request.TimeoutSec != 30 {
+				t.Fatalf("readiness probe = %+v, %v", request, err)
+			}
+			if workerEndsFirst {
+				sendTestWorker(t, conn, protocol.ProbeReadyResult, probe.RequestID, node, protocol.ProbeReadyResponse{JobID: id, JobEnded: true})
+			}
+			finish(t, id)
+			got := awaitWait(t, done)
+			if got.Ready == nil || *got.Ready || got.Status != protocol.Failed {
+				t.Fatalf("failed port wait = %+v", got)
+			}
+			got = awaitWait(t, startWait(t, id, "wait_for_port=8080"))
+			if got.Ready == nil || *got.Ready || got.Status != protocol.Failed {
+				t.Fatalf("already terminal port wait = %+v", got)
+			}
+		})
+	}
+
+	t.Run("worker ended before terminal record arrives", func(t *testing.T) {
+		id := start(t)
+		done := startWait(t, id, "wait_for_port=8080")
+		probe := readWorker(t, protocol.ProbeReady)
+		sendTestWorker(t, conn, protocol.ProbeReadyResult, probe.RequestID, node, protocol.ProbeReadyResponse{JobID: id, JobEnded: true})
+		got := awaitWait(t, done)
+		if got.Ready == nil || *got.Ready || got.Status != protocol.Running {
+			t.Fatalf("port wait while awaiting terminal record = %+v", got)
+		}
+		finish(t, id)
+	})
+
+	t.Run("timeouts, tail and validation", func(t *testing.T) {
+		id := start(t)
+		path := "/api/jobs/" + id + "/wait?"
+		sendLog(t, id, 1, strings.Repeat("old\n", 21)+"booting\n\n")
+		for _, query := range []string{"wait_for_port=0", "wait_for_port=65536", "wait_for_port=text", "wait_for_port=80&wait_for_log=ready", logQuery(strings.Repeat("界", 1366))} {
+			apiRequest(t, server, cfg.Token, http.MethodGet, path+query, nil, http.StatusBadRequest, nil)
+		}
+		apiRequest(t, server, cfg.Token, http.MethodGet, "/api/jobs/missing/wait?wait_for_port=80", nil, http.StatusNotFound, nil)
+		for _, query := range []string{"timeout_sec=1", "timeout_sec=1&wait_for_log=ready", "timeout_sec=1&wait_for_port=8080"} {
+			var got protocol.JobRecord
+			apiRequest(t, server, cfg.Token, http.MethodGet, path+query, nil, http.StatusAccepted, &got)
+			if got.Status != protocol.Running || got.LiveTail != strings.Repeat("old\n", 19)+"booting" ||
+				(got.Ready != nil) != strings.Contains(query, "wait_for_") || (got.Ready != nil && *got.Ready) {
+				t.Fatalf("timed-out wait for %s = %+v", query, got)
+			}
+		}
+		readWorker(t, protocol.ProbeReady)
+		finish(t, id)
+	})
+}
+
+func TestLiveLogTailByteLimit(t *testing.T) {
+	mesh := &Hub{logStreams: make(map[string]*jobLogStream)}
+	stream := mesh.jobLogLocked("test")
+	stream.append(protocol.JobLogPayload{Chunk: "ignored\n" + strings.Repeat("界", 683) + "z\n\n"})
+	got := mesh.liveLogTail("test", 20, 2048)
+	if !utf8.ValidString(got) || got != strings.Repeat("界", 682)+"z" {
+		t.Fatalf("tail = %d bytes, valid UTF-8: %t", len(got), utf8.ValidString(got))
 	}
 }
 

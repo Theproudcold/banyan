@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -40,7 +41,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprintln(os.Stdout, "Usage: banyan <init|hub|worker|status|mcp|version|doctor|service> [flags]\n       banyan plugin ego-lite")
+		fmt.Fprintln(os.Stdout, "Usage: banyan <init|hub|worker|status|ssh|mcp|version|doctor|service> [flags]\n       banyan plugin ego-lite")
 		return nil
 	}
 	flags := flag.NewFlagSet("banyan "+args[0], flag.ContinueOnError)
@@ -63,6 +64,8 @@ func run(ctx context.Context, args []string) error {
 		return runDoctor(ctx, flags, args[1:], os.Stdout)
 	case "service":
 		return runService(ctx, args[1:], os.Stdout)
+	case "ssh":
+		return runSSH(ctx, args[1:], os.Stdin, os.Stdout, os.Stderr)
 	case "plugin":
 		if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
 			fmt.Fprintln(os.Stdout, "Usage: banyan plugin ego-lite")
@@ -142,6 +145,10 @@ func run(ctx context.Context, args []string) error {
 		address := flags.String("hub-url", "", "hub URL")
 		token := flags.String("token", "", "shared bearer token")
 		tlsCA := flags.String("tls-ca", "", "custom TLS CA PEM path")
+		var stdio bool
+		if args[0] == "worker" {
+			flags.BoolVar(&stdio, "stdio", false, "serve the worker protocol over stdin and stdout")
+		}
 		if err := parseFlags(flags, args[1:]); err != nil {
 			return err
 		}
@@ -165,7 +172,18 @@ func run(ctx context.Context, args []string) error {
 			}
 			return nil
 		}
-		node, err := worker.New(cfg, worker.WithLogger(log.New(os.Stderr, "worker: ", log.LstdFlags)))
+		logger := worker.WithLogger(log.New(os.Stderr, "worker: ", log.LstdFlags))
+		if stdio {
+			node, err := worker.NewStdio(cfg, logger)
+			if err != nil {
+				return err
+			}
+			if err := runStdioWorker(ctx, node); !errors.Is(err, context.Canceled) {
+				return err
+			}
+			return nil
+		}
+		node, err := worker.New(cfg, logger)
 		if err != nil {
 			return err
 		}
@@ -281,6 +299,10 @@ func showStatus(ctx context.Context, cfg config.Config) error {
 }
 
 func hubStatusRequest(ctx context.Context, cfg config.Config) (*http.Request, error) {
+	return hubAPIRequest(ctx, cfg, http.MethodGet, "api/status", nil)
+}
+
+func hubAPIRequest(ctx context.Context, cfg config.Config, method, path string, body io.Reader) (*http.Request, error) {
 	address, err := url.Parse(cfg.HubURL)
 	if err != nil || address.Hostname() == "" || address.User != nil || address.Fragment != "" {
 		return nil, errors.New("invalid hub URL")
@@ -297,7 +319,7 @@ func hubStatusRequest(ctx context.Context, cfg config.Config) (*http.Request, er
 	if base, ok := strings.CutSuffix(address.Path, "/ws/worker"); ok {
 		address.Path, address.RawPath = base, ""
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address.JoinPath("api", "status").String(), nil)
+	request, err := http.NewRequestWithContext(ctx, method, address.JoinPath(path).String(), body)
 	if err != nil {
 		return nil, err
 	}

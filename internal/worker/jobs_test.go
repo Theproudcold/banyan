@@ -2,7 +2,10 @@ package worker
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -45,6 +48,157 @@ func TestCodexSandboxArguments(t *testing.T) {
 	}
 	if _, err := codexExecArgs(nil, protocol.RemoteCodexRequest{Sandbox: "unknown"}); err == nil {
 		t.Fatal("unknown sandbox accepted")
+	}
+}
+
+func TestRemoteAgentJob(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := integrationConfig(t)
+	cfg.Agents = disabledBuiltinAgents()
+	cfg.Agents["fixture"] = config.AgentConfig{
+		Adapter: "custom", Bin: exe, PromptMode: "stdin",
+		Args: []string{"-test.run=^TestRemoteAgentProcess$", "--", "{{model}}", "{{sandbox}}"},
+		Env:  map[string]string{"BANYAN_REMOTE_AGENT_FIXTURE": "configured"},
+	}
+	t.Setenv("BANYAN_REMOTE_AGENT_FIXTURE", "ambient")
+	t.Setenv("BANYAN_REMOTE_AGENT_INHERITED", "preserved")
+	node, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(node.plugins.Close)
+	source := integrationRepo(t)
+	snapshot, err := gitsync.PrepareSnapshot(source, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gitsync.AddBundle(t.Context(), source, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	for i, action := range []string{"inline", "large", "auth-fail"} {
+		t.Run(action, func(t *testing.T) {
+			raw, err := json.Marshal(protocol.RemoteAgentRequest{
+				Agent: "fixture", Prompt: "line one\nline two", Model: "fixture-model",
+				Sandbox: "read-only", Snapshot: snapshot, ExtraArgs: []string{action},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := fmt.Sprintf("%032x", i+1)
+			node.start(t.Context(), protocol.JobRequest{JobID: id, Kind: protocol.RemoteAgent, Payload: raw})
+			node.jobs.Wait()
+			result := node.pending[id]
+			if result.Agent != "fixture" || result.Model != "fixture-model" || result.ArtifactID != id ||
+				result.Sync == nil || result.Sync.Branch != "banyan/"+id {
+				t.Fatalf("unexpected result metadata: %+v", result)
+			}
+			if action == "auth-fail" {
+				if result.Status != protocol.Failed || result.ExitCode != 12 {
+					t.Fatalf("failed agent result: %+v", result)
+				}
+				select {
+				case <-node.discovery.probeNow:
+				default:
+					t.Fatal("auth failure did not schedule discovery")
+				}
+				return
+			}
+			if result.Status != protocol.Succeeded || result.ExitCode != 0 ||
+				!slices.Equal(result.ChangedFiles, []string{"change.txt"}) || !strings.Contains(result.Summary, "fixture finished") {
+				t.Fatalf("remote agent result: %+v", result)
+			}
+			if action == "inline" {
+				if !strings.Contains(result.DiffPatch, "+changed by agent") || result.DiffArtifactID != "" {
+					t.Fatalf("inline result: %+v", result)
+				}
+				dir := filepath.Join(cfg.WorkspaceRoot, result.Sync.RepoID)
+				if saved, err := fixtureGit(dir, "show", result.Sync.Branch+":change.txt"); err != nil || saved != "changed by agent" {
+					t.Fatalf("agent edit was not saved on the job branch: %q (%v)", saved, err)
+				}
+				return
+			}
+			if result.DiffPatch != "" || result.DiffArtifactID != id+"-diff" {
+				t.Fatalf("expected diff artifact: %+v", result)
+			}
+			diff, err := node.artifacts.OpenText(result.DiffArtifactID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer diff.Close()
+			info, err := diff.Stat()
+			if err != nil || info.Size() <= maxInlineDiffBytes {
+				t.Fatalf("diff artifact has wrong size: %v, %v", info, err)
+			}
+		})
+	}
+	if _, err := os.Stat(filepath.Join(source, "change.txt")); !os.IsNotExist(err) {
+		t.Fatalf("agent modified the source checkout: %v", err)
+	}
+}
+
+func TestRemoteAgentProcess(t *testing.T) {
+	if os.Getenv("BANYAN_REMOTE_AGENT_FIXTURE") != "configured" {
+		return
+	}
+	if len(os.Args) != 6 || !slices.Equal(os.Args[3:5], []string{"fixture-model", "read-only"}) ||
+		os.Getenv("BANYAN_REMOTE_AGENT_INHERITED") != "preserved" {
+		t.Fatalf("unexpected fixture input: %v", os.Args)
+	}
+	prompt, err := io.ReadAll(os.Stdin)
+	if err != nil || string(prompt) != "line one\nline two" {
+		t.Fatalf("stdin = %q, %v", prompt, err)
+	}
+	content := "changed by agent\n"
+	switch os.Args[5] {
+	case "large":
+		content = strings.Repeat(content, (maxInlineDiffBytes/len(content))+1)
+	case "auth-fail":
+		fmt.Fprintln(os.Stderr, "authentication failed: please log in")
+		os.Exit(12)
+	}
+	if err := os.WriteFile("change.txt", []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("fixture finished")
+}
+
+func TestMissingRemoteAgentSchedulesRefresh(t *testing.T) {
+	cfg := integrationConfig(t)
+	cfg.Agents = disabledBuiltinAgents()
+	bin := filepath.Join(t.TempDir(), "fixture")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	if err := os.WriteFile(bin, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Agents["fixture"] = config.AgentConfig{Adapter: "custom", Bin: bin}
+	node, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(node.plugins.Close)
+	if !slices.Contains(node.sampleRegistration().Capabilities, "agent:fixture") {
+		t.Fatal("fixture was not discovered")
+	}
+	if err := os.Remove(bin); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 32)
+	node.start(t.Context(), protocol.JobRequest{
+		JobID: id, Kind: protocol.RemoteAgent, Payload: json.RawMessage(`{"agent":"fixture","prompt":"hello"}`),
+	})
+	node.jobs.Wait()
+	if got := node.pending[id]; got.Status != protocol.Failed || got.Agent != "fixture" {
+		t.Fatalf("missing executable result: %+v", got)
+	}
+	select {
+	case <-node.discovery.probeNow:
+	default:
+		t.Fatal("missing executable did not schedule discovery")
 	}
 }
 
@@ -137,12 +291,15 @@ func TestSyncPipelineStopsOnFailureAndReadsArtifactOverWS(t *testing.T) {
 	writeFixture(t, source, "overlay.txt", "untracked input\n")
 	cfg := integrationConfig(t)
 	cfg.Capabilities = []string{"shell", "shell", "codex"}
+	cfg.Agents = disabledBuiltinAgents()
 	cfg.Plugins = []config.PluginConfig{
 		{Name: "playwright", Enabled: true, Capabilities: []string{"browser", "shell", "browser"}, GUIExclusive: true},
 		{Name: "extra", Enabled: true, Capabilities: []string{"browser"}},
 		{Name: "disabled", Capabilities: []string{"mobile"}},
 	}
-	server := startMesh(t, cfg)
+	server := startMesh(t, cfg, WithCapabilityProbes(nil, func(context.Context) protocol.DeviceCapabilities {
+		return protocol.DeviceCapabilities{}
+	}))
 	snapshot, err := gitsync.PrepareSnapshot(source, true)
 	if err != nil {
 		t.Fatal(err)
@@ -267,7 +424,7 @@ func TestConcurrentSameRepoJobsUseIsolatedWorktrees(t *testing.T) {
 		t.Helper()
 		writeFixture(t, control, job.JobID+".gate", "go")
 		job = waitResult(t, server, cfg.Token, job.JobID)
-		if job.Status != protocol.Succeeded || job.Sync == nil || job.Sync.Branch != "banyan/"+job.JobID ||
+		if job.Status != protocol.Succeeded || job.Agent != "codex" || job.Sync == nil || job.Sync.Branch != "banyan/"+job.JobID ||
 			job.ArtifactID != job.JobID || !strings.Contains(job.Summary, "mock Codex finished") ||
 			!slices.Equal(job.ChangedFiles, []string{"base.txt", "worker.txt"}) ||
 			!strings.Contains(job.DiffPatch, "+committed by mock "+job.JobID) || !strings.Contains(job.DiffPatch, "+untracked by mock") ||
@@ -467,7 +624,7 @@ func integrationConfig(t *testing.T) config.Config {
 	return cfg
 }
 
-func startMesh(t *testing.T, cfg config.Config) *httptest.Server {
+func startMesh(t *testing.T, cfg config.Config, options ...Option) *httptest.Server {
 	t.Helper()
 	hubCfg := cfg
 	hubCfg.DataDir = t.TempDir()
@@ -479,7 +636,7 @@ func startMesh(t *testing.T, cfg config.Config) *httptest.Server {
 	t.Cleanup(server.Close)
 	t.Cleanup(mesh.Close)
 	cfg.HubURL = server.URL
-	node, err := New(cfg)
+	node, err := New(cfg, options...)
 	if err != nil {
 		t.Fatal(err)
 	}

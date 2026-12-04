@@ -8,16 +8,19 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"banyan/internal/agent"
 	"banyan/internal/gitsync"
 	"banyan/internal/logclean"
 	"banyan/internal/procutil"
@@ -205,12 +208,18 @@ func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest
 		return err
 	}
 	result.ArtifactID = request.JobID
-	output := &jobOutput{file: file, jobID: request.JobID, offerLog: worker.offerLog}
-	stopStreaming := output.startStreaming()
 	commandName := request.Kind
+	if request.Kind == protocol.Command {
+		commandName = filepath.Base(request.Command) + " " + strings.Join(request.Args, " ")
+	}
+	output := &jobOutput{
+		file: file, jobID: request.JobID, offerLog: worker.offerLog,
+		commandName: commandName,
+		cleaner:     logclean.NewStreamCleaner(commandName, worker.cfg.MaxOutputBytes),
+	}
+	stopStreaming := output.startStreaming()
 	switch request.Kind {
 	case protocol.Command:
-		commandName = filepath.Base(request.Command) + " " + strings.Join(request.Args, " ")
 		runCtx, cancel := withJobTimeout(ctx, request.TimeoutSec, "command")
 		result.ExitCode, err = worker.runCommand(runCtx, protocol.PipelineStep{
 			Command: request.Command, Args: request.Args, Dir: request.Dir, Env: request.Env,
@@ -224,6 +233,8 @@ func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest
 		err = worker.runPipeline(ctx, request, output, result)
 	case protocol.RemoteCodex:
 		err = worker.runCodex(ctx, request, output, result)
+	case protocol.RemoteAgent:
+		err = worker.runAgent(ctx, request, output, result)
 	default:
 		err = fmt.Errorf("unsupported job kind %q", request.Kind)
 	}
@@ -234,7 +245,11 @@ func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest
 	}
 	stopStreaming()
 	ioErr := errors.Join(output.err, file.Close())
-	cleanErr := worker.summarize(commandName, output, result)
+	worker.summarize(output, result)
+	if result.Agent != "" && result.ExitCode > 0 && err != nil && ctx.Err() == nil &&
+		agentAuthError(output.stderr.String()+"\n"+result.Summary+"\n"+strings.Join(result.ErrorHighlights, "\n")) {
+		worker.requestAgentProbe(request.JobID)
+	}
 	if timedOut && !strings.Contains(result.Summary, timeoutErr.Error()) {
 		budget := worker.cfg.MaxOutputBytes
 		for _, line := range result.ErrorHighlights {
@@ -242,19 +257,14 @@ func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest
 		}
 		result.Summary = logclean.Limit(strings.TrimSpace(timeoutErr.Error()+"\n"+result.Summary), budget)
 	}
-	return errors.Join(err, ioErr, cleanErr)
+	return errors.Join(err, ioErr)
 }
 
-func (worker *Worker) summarize(command string, output *jobOutput, result *protocol.JobResult) error {
-	file, err := worker.artifacts.OpenText(result.ArtifactID)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	cleaned, err := logclean.CleanReader(command, file, worker.cfg.MaxOutputBytes)
+func (worker *Worker) summarize(output *jobOutput, result *protocol.JobResult) {
+	cleaned := output.cleaner.Finish()
 	result.RawBytes, result.Summary, result.ErrorHighlights = cleaned.RawBytes, cleaned.Summary, cleaned.ErrorHighlights
 	if len(result.ErrorHighlights) == 0 && output.stderr.Len() > 0 {
-		stderr := logclean.CleanAndSummarize(command, output.stderr.Bytes(), worker.cfg.MaxOutputBytes).Summary
+		stderr := logclean.CleanAndSummarize(output.commandName, output.stderr.Bytes(), worker.cfg.MaxOutputBytes).Summary
 		remaining := worker.cfg.MaxOutputBytes - len(result.Summary)
 		// Keep stderr diagnostics even when there is no conventional error prefix.
 		if remaining < min(256, len(stderr)) {
@@ -272,7 +282,6 @@ func (worker *Worker) summarize(command string, output *jobOutput, result *proto
 			}
 		}
 	}
-	return err
 }
 
 type jobTimeoutError struct {
@@ -364,6 +373,7 @@ func (worker *Worker) runPipeline(ctx context.Context, request protocol.JobReque
 }
 
 func (worker *Worker) runCodex(ctx context.Context, request protocol.JobRequest, output *jobOutput, result *protocol.JobResult) error {
+	result.Agent = "codex"
 	var input protocol.RemoteCodexRequest
 	if err := json.Unmarshal(request.Payload, &input); err != nil {
 		return err
@@ -386,22 +396,159 @@ func (worker *Worker) runCodex(ctx context.Context, request protocol.JobRequest,
 		timeout = time.Duration(input.TimeoutSec) * time.Second
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	result.ExitCode, err = worker.runCommand(runCtx, protocol.PipelineStep{Command: worker.cfg.CodexBin, Args: args}, workspace.Dir, true, output)
+	bin := worker.cfg.CodexBin
+	if filepath.Base(bin) == bin {
+		if path, found := worker.discovery.resolveBin(bin); found {
+			bin = path
+		}
+	}
+	result.ExitCode, err = worker.runCommand(runCtx, protocol.PipelineStep{Command: bin, Args: args}, workspace.Dir, true, output)
+	worker.probeMissingAgent(request.JobID, err)
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		err = errors.Join(err, fmt.Errorf("Codex timed out after %s", timeout))
 	}
 	cancel()
 
+	return errors.Join(err, worker.collectAgentDiff(ctx, workspace, input.Snapshot.HEAD, request.JobID, output, result))
+}
+
+func (worker *Worker) runAgent(ctx context.Context, request protocol.JobRequest, output *jobOutput, result *protocol.JobResult) error {
+	var input protocol.RemoteAgentRequest
+	if err := json.Unmarshal(request.Payload, &input); err != nil {
+		return err
+	}
+	input.Agent = strings.TrimSpace(input.Agent)
+	result.Agent, result.Model = input.Agent, input.Model
+	if input.Agent == "" || strings.TrimSpace(input.Prompt) == "" || input.TimeoutSec < 0 || input.TimeoutSec > 86400 {
+		return errors.New("remote agent requires an agent name, a prompt and a timeout between 0 and 86400 seconds")
+	}
+	if input.ContinueJobID != "" && input.BaseBranch == "" {
+		return errors.New("remote agent continuation requires a base branch")
+	}
+	cfg, ok := worker.discovery.agents[input.Agent]
+	if !ok {
+		return fmt.Errorf("unknown agent %q", input.Agent)
+	}
+	if cfg.Enabled != nil && !*cfg.Enabled {
+		return fmt.Errorf("agent %q is disabled", input.Agent)
+	}
+	adapter, ok := agent.Lookup(cfg.Adapter)
+	if !ok {
+		return fmt.Errorf("unknown adapter %q for agent %q", cfg.Adapter, input.Agent)
+	}
+	spec, err := adapter.BuildCommand(cfg, input)
+	if err != nil {
+		return err
+	}
+	if err := protocol.ValidateCommandOptions("", spec.Args, spec.Stdin); err != nil {
+		return err
+	}
+	for key, value := range spec.Env {
+		if key == "" || strings.ContainsAny(key, "=\x00") || strings.ContainsRune(value, 0) {
+			return errors.New("invalid agent environment variable")
+		}
+	}
+	bin, found := worker.discovery.resolveBin(spec.Bin)
+	if !found {
+		worker.requestAgentProbe(request.JobID)
+		return fmt.Errorf("agent %q: %w", input.Agent, exec.ErrNotFound)
+	}
+
+	seconds := input.TimeoutSec
+	if seconds == 0 {
+		seconds = 15 * 60
+	}
+	runCtx, cancel := withJobTimeout(ctx, seconds, "agent "+input.Agent)
+	defer cancel()
+	workspace, err := worker.workspaces.AcquireWriteBranch(runCtx, input.Snapshot, request.JobID, gitsync.WriteBranchOptions{
+		BaseBranch: input.BaseBranch, AllowOverlay: input.IncludeOverlay,
+	})
+	if err != nil {
+		if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			return context.Cause(runCtx)
+		}
+		return err
+	}
+	defer workspace.Release()
+	result.Sync = syncResult(workspace, input.Snapshot)
+	result.ExitCode, err = worker.runCommand(runCtx, protocol.PipelineStep{
+		Command: bin, Args: spec.Args, Stdin: spec.Stdin, Env: spec.Env,
+	}, workspace.Dir, true, output)
+	worker.probeMissingAgent(request.JobID, err)
+	if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		err = context.Cause(runCtx)
+	}
+	cancel()
+	diffErr := worker.collectAgentDiff(ctx, workspace, workspace.BaseCommit, request.JobID, output, result)
+	snapshotCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer finish()
+	_, snapshotErr := workspace.CommitBranchSnapshot(snapshotCtx)
+	if snapshotErr != nil {
+		snapshotErr = fmt.Errorf("save agent branch snapshot: %w", snapshotErr)
+	}
+	return errors.Join(err, diffErr, snapshotErr)
+}
+
+func jobAgentName(request protocol.JobRequest) string {
+	switch request.Kind {
+	case protocol.RemoteCodex:
+		return "codex"
+	case protocol.RemoteAgent:
+		var input struct {
+			Agent string `json:"agent"`
+		}
+		if json.Unmarshal(request.Payload, &input) == nil {
+			return strings.TrimSpace(input.Agent)
+		}
+	}
+	return ""
+}
+
+func (worker *Worker) probeMissingAgent(jobID string, err error) {
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		worker.requestAgentProbe(jobID)
+	}
+}
+
+func (worker *Worker) requestAgentProbe(jobID string) {
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	if active, ok := worker.active[jobID]; ok {
+		// Publish after the job leaves the active set so a failed launch can be downgraded.
+		active.probe = true
+		worker.active[jobID] = active
+	} else {
+		signalDiscovery(worker.discovery.probeNow)
+	}
+}
+
+func agentAuthError(diagnostic string) bool {
+	diagnostic = strings.ToLower(diagnostic)
+	for _, hint := range []string{
+		"unauthorized", "not authenticated", "authentication failed", "authentication required",
+		"invalid api key", "missing api key", "incorrect api key", "invalid_api_key",
+		"not logged in", "please log in", "please login", "token expired", "expired token",
+		"status code 401", "status 401", `"status":401`, `"status": 401`,
+	} {
+		if strings.Contains(diagnostic, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func (worker *Worker) collectAgentDiff(ctx context.Context, workspace *gitsync.Workspace, head, jobID string, output *jobOutput, result *protocol.JobResult) error {
 	diffCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer finish()
-	diff, files, diffErr := workspace.CollectBranchDiff(diffCtx, input.Snapshot.HEAD)
-	if diffErr != nil {
-		return errors.Join(err, diffErr)
+	diff, files, err := workspace.CollectBranchDiff(diffCtx, head)
+	if err != nil {
+		return err
 	}
 	result.ChangedFiles = files
+	result.DiffBytes = len(diff)
 	switch {
 	case len(diff) > maxInlineDiffBytes:
-		id := request.JobID + "-diff"
+		id := jobID + "-diff"
 		if err := worker.artifacts.SaveText(id, []byte(diff)); err != nil {
 			return err
 		}
@@ -412,7 +559,7 @@ func (worker *Worker) runCodex(ctx context.Context, request protocol.JobRequest,
 	default:
 		result.DiffPatch, result.DiffPatchEncoding = base64.StdEncoding.EncodeToString([]byte(diff)), "base64"
 	}
-	return err
+	return nil
 }
 
 func codexExecArgs(defaults []string, input protocol.RemoteCodexRequest) ([]string, error) {
@@ -582,6 +729,9 @@ type jobOutput struct {
 	stderr bytes.Buffer
 	err    error
 
+	commandName string
+	cleaner     *logclean.StreamCleaner
+
 	jobID    string
 	offerLog func(protocol.JobLogPayload)
 	live     []byte
@@ -666,6 +816,9 @@ func (output *jobOutput) write(data []byte, stderr bool) (int, error) {
 	output.mu.Lock()
 	defer output.mu.Unlock()
 	n, err := output.file.Write(data)
+	if output.cleaner != nil && n > 0 {
+		_, _ = output.cleaner.Write(data[:n])
+	}
 	if err != nil {
 		output.err = err
 	}
@@ -697,14 +850,46 @@ type rpcReply struct {
 }
 
 func (worker *Worker) reply(ctx context.Context, envelope protocol.Envelope, replies chan<- rpcReply) {
+	reply := rpcReply{id: envelope.RequestID}
+	if envelope.Type == protocol.ProbeReady {
+		var request protocol.ProbeReadyRequest
+		var result protocol.ProbeReadyResponse
+		if err := json.Unmarshal(envelope.Payload, &request); err != nil {
+			result.Error = err.Error()
+		} else {
+			result = worker.probeReady(ctx, request)
+		}
+		reply.kind, reply.payload = protocol.ProbeReadyResult, result
+		select {
+		case replies <- reply:
+		case <-ctx.Done():
+		}
+		return
+	}
 	timeout := 12 * time.Second
 	if envelope.Type == protocol.PluginDiscover {
 		timeout = 120 * time.Second
+	} else if envelope.Type == protocol.FetchFiles {
+		timeout = 60 * time.Second
 	}
 	operation, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	reply := rpcReply{id: envelope.RequestID}
 	switch envelope.Type {
+	case protocol.RefreshNode:
+		var request protocol.RefreshNodeRequest
+		err := json.Unmarshal(envelope.Payload, &request)
+		if err == nil {
+			err = worker.discovery.refresh(operation, request.Deep)
+		}
+		snapshot := worker.discovery.current()
+		result := protocol.RefreshNodeResponse{
+			NodeID: worker.info.NodeID, Capabilities: snapshot.Capabilities,
+			Agents: snapshot.Agents, Env: snapshot.Env, CapabilityRev: snapshot.CapabilityRev,
+		}
+		if err != nil {
+			result.Error = err.Error()
+		}
+		reply.kind, reply.payload = protocol.RefreshNodeResult, result
 	case protocol.PluginDiscover:
 		var request protocol.PluginDiscoverRequest
 		result := protocol.PluginDiscoverResponse{}
@@ -756,9 +941,68 @@ func (worker *Worker) reply(ctx context.Context, envelope protocol.Envelope, rep
 			result.Error, result.NotFound = err.Error(), errors.Is(err, fs.ErrNotExist)
 		}
 		reply.kind, reply.payload = protocol.ArtifactResult, result
+	case protocol.FetchFiles:
+		var request protocol.FetchFilesRequest
+		var result protocol.FetchFilesResponse
+		err := json.Unmarshal(envelope.Payload, &request)
+		if err == nil {
+			err = worker.fetchFiles(operation, request, &result)
+		}
+		if err != nil {
+			result = protocol.FetchFilesResponse{Error: err.Error(), NotFound: errors.Is(err, fs.ErrNotExist)}
+		}
+		reply.kind, reply.payload = protocol.FetchFilesResult, result
 	}
 	select {
 	case replies <- reply:
 	case <-ctx.Done():
 	}
+}
+
+func (worker *Worker) probeReady(ctx context.Context, request protocol.ProbeReadyRequest) protocol.ProbeReadyResponse {
+	result := protocol.ProbeReadyResponse{JobID: request.JobID}
+	switch {
+	case !protocol.ValidJobID(request.JobID):
+		result.Error = "invalid job_id"
+	case request.Port < 1 || request.Port > 65535:
+		result.Error = "port must be between 1 and 65535"
+	case request.TimeoutSec < 1 || request.TimeoutSec > 120:
+		result.Error = "timeout_sec must be between 1 and 120"
+	}
+	if result.Error != "" {
+		return result
+	}
+
+	operation, cancel := context.WithTimeout(ctx, time.Duration(request.TimeoutSec)*time.Second+2*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+	port := strconv.Itoa(request.Port)
+	addresses := []string{net.JoinHostPort("127.0.0.1", port), net.JoinHostPort("::1", port)}
+	for operation.Err() == nil {
+		worker.mu.Lock()
+		_, active := worker.active[request.JobID]
+		worker.mu.Unlock()
+		if !active {
+			result.JobEnded = true
+			return result
+		}
+		for _, address := range addresses {
+			if operation.Err() != nil {
+				return result
+			}
+			conn, err := net.DialTimeout("tcp", address, 200*time.Millisecond)
+			if err == nil {
+				_ = conn.Close()
+				result.Ready, result.ReadyAddress = true, address
+				return result
+			}
+		}
+		select {
+		case <-ticker.C:
+		case <-operation.Done():
+			return result
+		}
+	}
+	return result
 }

@@ -52,8 +52,9 @@ type tokenRecord struct {
 }
 
 type workerCredential struct {
-	nodeID string
-	digest [sha256.Size]byte
+	nodeID  string
+	digest  [sha256.Size]byte
+	trusted bool
 }
 
 func openTokenStore(dataDir string, configured map[string]string, adminDigest [sha256.Size]byte) (*TokenStore, error) {
@@ -149,6 +150,9 @@ func (store *TokenStore) match(digest [sha256.Size]byte) (workerCredential, bool
 }
 
 func (store *TokenStore) accepts(credential workerCredential) bool {
+	if credential.trusted {
+		return credential.nodeID != ""
+	}
 	if credential.nodeID == "" {
 		return true // Admin authentication is unbound.
 	}
@@ -191,24 +195,12 @@ func (hub *Hub) issueToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "node_id must contain 1 to 128 characters and contain no slash or control characters")
 		return
 	}
-	nodeID := strings.TrimSpace(request.NodeID)
-	token := IssuedToken{NodeID: nodeID, Token: config.GenerateToken(), CreatedAt: time.Now().UTC()}
-	digest := sha256.Sum256([]byte(token.Token))
-	hub.mu.Lock()
-	if _, exists := hub.tokens.configured[nodeID]; exists {
-		hub.mu.Unlock()
-		writeError(w, http.StatusConflict, "worker token is defined in config")
-		return
-	}
-	old, replaced := hub.tokens.issued[nodeID]
-	issued := maps.Clone(hub.tokens.issued)
-	issued[nodeID] = storedToken{digest: digest, createdAt: token.CreatedAt}
-	err := hub.tokens.save(issued)
-	if err == nil && replaced {
-		hub.closeWorkerWithTokenLocked(nodeID, old.digest)
-	}
-	hub.mu.Unlock()
+	token, err := hub.issueWorkerToken(strings.TrimSpace(request.NodeID))
 	if err != nil {
+		if errors.Is(err, errConfiguredWorkerToken) {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
 		hub.logger.Printf("could not save worker tokens: %v", err)
 		writeError(w, http.StatusInternalServerError, "could not save worker token")
 		return
@@ -217,43 +209,91 @@ func (hub *Hub) issueToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, token)
 }
 
-func (hub *Hub) revokeToken(w http.ResponseWriter, r *http.Request) {
-	nodeID := r.PathValue("nodeID")
+var (
+	errConfiguredWorkerToken = errors.New("worker token is defined in config")
+	errWorkerTokenNotFound   = errors.New("worker token not found")
+)
+
+func (hub *Hub) IssueWorkerToken(nodeID string) (string, error) {
+	token, err := hub.issueWorkerToken(nodeID)
+	return token.Token, err
+}
+
+func (hub *Hub) issueWorkerToken(nodeID string) (IssuedToken, error) {
+	if !validTokenNodeID(nodeID) || strings.TrimSpace(nodeID) != nodeID {
+		return IssuedToken{}, errors.New("invalid worker node ID")
+	}
+	token := IssuedToken{NodeID: nodeID, Token: config.GenerateToken(), CreatedAt: time.Now().UTC()}
+	digest := sha256.Sum256([]byte(token.Token))
 	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if _, exists := hub.tokens.configured[nodeID]; exists {
+		return IssuedToken{}, errConfiguredWorkerToken
+	}
+	old, replaced := hub.tokens.issued[nodeID]
+	issued := maps.Clone(hub.tokens.issued)
+	issued[nodeID] = storedToken{digest: digest, createdAt: token.CreatedAt}
+	err := hub.tokens.save(issued)
+	if err == nil && replaced {
+		hub.closeWorkerWithTokenLocked(nodeID, old.digest)
+	}
+	if err != nil {
+		return IssuedToken{}, err
+	}
+	return token, nil
+}
+
+func (hub *Hub) revokeToken(w http.ResponseWriter, r *http.Request) {
+	err := hub.revokeWorkerToken(r.PathValue("nodeID"))
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, errConfiguredWorkerToken):
+		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, errWorkerTokenNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	default:
+		hub.logger.Printf("could not save worker tokens: %v", err)
+		writeError(w, http.StatusInternalServerError, "could not revoke worker token")
+	}
+}
+
+func (hub *Hub) RevokeWorkerToken(nodeID string) error {
+	err := hub.revokeWorkerToken(nodeID)
+	if errors.Is(err, errWorkerTokenNotFound) || errors.Is(err, errConfiguredWorkerToken) {
+		return nil
+	}
+	return err
+}
+
+func (hub *Hub) revokeWorkerToken(nodeID string) error {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
 	token, exists := hub.tokens.issued[nodeID]
 	if !exists {
-		_, configured := hub.tokens.configured[nodeID]
-		hub.mu.Unlock()
-		if configured {
-			writeError(w, http.StatusConflict, "worker token is defined in config")
-		} else {
-			writeError(w, http.StatusNotFound, "worker token not found")
+		if _, configured := hub.tokens.configured[nodeID]; configured {
+			return errConfiguredWorkerToken
 		}
-		return
+		return errWorkerTokenNotFound
 	}
 	issued := maps.Clone(hub.tokens.issued)
 	delete(issued, nodeID)
-	err := hub.tokens.save(issued)
-	if err == nil {
-		hub.closeWorkerWithTokenLocked(nodeID, token.digest)
+	if err := hub.tokens.save(issued); err != nil {
+		return err
 	}
-	hub.mu.Unlock()
-	if err != nil {
-		hub.logger.Printf("could not save worker tokens: %v", err)
-		writeError(w, http.StatusInternalServerError, "could not revoke worker token")
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
+	hub.closeWorkerWithTokenLocked(nodeID, token.digest)
+	return nil
 }
 
 func (hub *Hub) closeWorkerWithTokenLocked(nodeID string, digest [sha256.Size]byte) {
 	worker := hub.workers[nodeID]
-	if worker != nil && worker.credential.nodeID == nodeID && subtle.ConstantTimeCompare(worker.credential.digest[:], digest[:]) == 1 {
+	if worker != nil && !worker.credential.trusted && worker.credential.nodeID == nodeID && subtle.ConstantTimeCompare(worker.credential.digest[:], digest[:]) == 1 {
 		hub.removeWorkerLocked(nodeID, worker)
 	}
-	for conn, credential := range hub.connections {
-		if credential.nodeID == nodeID && subtle.ConstantTimeCompare(credential.digest[:], digest[:]) == 1 {
-			_ = conn.Close()
+	for worker := range hub.connections {
+		credential := worker.credential
+		if !credential.trusted && credential.nodeID == nodeID && subtle.ConstantTimeCompare(credential.digest[:], digest[:]) == 1 {
+			_ = worker.conn.Close()
 		}
 	}
 }

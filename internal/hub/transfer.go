@@ -19,7 +19,6 @@ import (
 
 	"banyan/internal/protocol"
 	"banyan/internal/transfer"
-	"banyan/internal/ws"
 )
 
 func (hub *Hub) serveTransfer(w http.ResponseWriter, r *http.Request) {
@@ -45,7 +44,7 @@ func (hub *Hub) serveTransfer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if len(payload) > ws.MaxMessageSize-(16<<10) {
+	if len(payload) > maxJobPayloadBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, "transfer exceeds the worker transport limit")
 		return
 	}

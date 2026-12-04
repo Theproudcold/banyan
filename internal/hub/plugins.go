@@ -73,6 +73,10 @@ func (hub *Hub) servePluginCall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "plugin and tool are required")
 		return
 	}
+	if input.TimeoutSec < 0 || input.TimeoutSec > 86400 {
+		writeError(w, http.StatusBadRequest, "timeout_sec must be between 0 and 86400")
+		return
+	}
 	args := bytes.TrimSpace(input.Arguments)
 	if len(args) != 0 && args[0] != '{' {
 		writeError(w, http.StatusBadRequest, "tool arguments must be a JSON object")

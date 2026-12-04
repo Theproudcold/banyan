@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"banyan/internal/agent"
 	"banyan/internal/config"
 	"banyan/internal/metrics"
 	"banyan/internal/protocol"
@@ -62,6 +64,7 @@ func runDoctor(ctx context.Context, flags *flag.FlagSet, args []string, out io.W
 		doctorDesktop(cfg),
 		doctorGit(ctx),
 		doctorCodex(cfg.CodexBin),
+		doctorAgents(cfg),
 		doctorPlugins(cfg.Plugins),
 		doctorHub(ctx, cfg),
 	}
@@ -123,6 +126,29 @@ func doctorCodex(command string) doctorCheck {
 		return doctorCheck{"codex", "warn", fmt.Sprintf("optional Codex command %q is unavailable: %v", command, err)}
 	}
 	return doctorCheck{"codex", "pass", path}
+}
+
+func doctorAgents(cfg config.Config) doctorCheck {
+	agents := cfg.EffectiveAgents()
+	var ready []string
+	for _, name := range slices.Sorted(maps.Keys(agents)) {
+		settings := agents[name]
+		if settings.Enabled != nil && !*settings.Enabled {
+			continue
+		}
+		adapter, ok := agent.Lookup(settings.Adapter)
+		if !ok {
+			continue
+		}
+		if _, found := agent.ResolveBin(cmp.Or(settings.Bin, adapter.DefaultBin())); found {
+			auth, _ := agent.ProbeAuth(adapter.Name(), settings.Env)
+			ready = append(ready, fmt.Sprintf("%s (auth %s)", name, auth))
+		}
+	}
+	if len(ready) == 0 {
+		return doctorCheck{"agents", "warn", "no enabled agent executables found"}
+	}
+	return doctorCheck{"agents", "pass", "ready " + strings.Join(ready, ", ")}
 }
 
 func doctorPlugins(plugins []config.PluginConfig) doctorCheck {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -368,6 +369,91 @@ func TestWorkerChecksDesktopAgainBeforeLaunch(t *testing.T) {
 	result = worker.execute(t.Context(), job)
 	if result.Status != protocol.Failed || !strings.Contains(result.Summary, "protection") || result.ArtifactID != "" {
 		t.Fatalf("workstation desktop result: %+v", result)
+	}
+}
+
+func TestProbeReadyOnWorker(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir = "probe-test", t.TempDir()
+	mesh, err := hub.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	t.Cleanup(mesh.Close)
+	cfg.HubURL, cfg.NodeID, cfg.Role = server.URL, "probe-worker", protocol.Runner
+	cfg.DataDir, cfg.WorkspaceRoot = t.TempDir(), t.TempDir()
+	node, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startWorker(t, node)
+	await(t, "worker to register", func() bool { return mesh.IsNodeOnline(cfg.NodeID) })
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	var job protocol.JobRecord
+	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/run", protocol.JobRequest{
+		Command: exe, Args: []string{"-test.run=^TestCancellableJobProcess$"},
+		Env: map[string]string{"BANYAN_TEST_SLEEP": "1"},
+	}, http.StatusAccepted, &job)
+	path := "/api/jobs/" + job.JobID
+	await(t, "command to run", func() bool {
+		request(t, server, cfg.Token, http.MethodGet, path, nil, http.StatusOK, &job)
+		return job.Status == protocol.Running
+	})
+
+	var ready protocol.JobRecord
+	request(t, server, cfg.Token, http.MethodGet, fmt.Sprintf("%s/wait?wait_for_port=%d&timeout_sec=15", path, port), nil, http.StatusOK, &ready)
+	if ready.Ready == nil || !*ready.Ready || ready.ReadyPort != port || ready.Terminal() {
+		t.Fatalf("port readiness = %+v", ready)
+	}
+	var stored protocol.JobRecord
+	request(t, server, cfg.Token, http.MethodGet, path, nil, http.StatusOK, &stored)
+	if stored.Ready != nil || stored.ReadyPort != 0 || stored.LiveTail != "" {
+		t.Fatalf("readiness leaked into job details: %+v", stored)
+	}
+}
+
+func TestProbeReadyValidationAndEndedJob(t *testing.T) {
+	node := &Worker{}
+	const id = "0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		id      string
+		port    int
+		timeout int
+		want    string
+	}{
+		{"../bad", 80, 1, "job_id"},
+		{id, 0, 1, "port"},
+		{id, 65536, 1, "port"},
+		{id, 80, 0, "timeout_sec"},
+		{id, 80, 121, "timeout_sec"},
+		{id, 80, 15, ""},
+	} {
+		payload := protocol.ProbeReadyRequest{JobID: tc.id, Port: tc.port, TimeoutSec: tc.timeout}
+		envelope, err := protocol.NewEnvelope(protocol.ProbeReady, "probe-id", "", payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replies := make(chan rpcReply, 1)
+		node.reply(t.Context(), envelope, replies)
+		reply := <-replies
+		got := reply.payload.(protocol.ProbeReadyResponse)
+		if reply.kind != protocol.ProbeReadyResult || reply.id != "probe-id" || got.JobID != tc.id || got.Ready ||
+			got.JobEnded != (tc.want == "") || (tc.want != "" && !strings.Contains(got.Error, tc.want)) ||
+			(tc.want == "" && got.Error != "") {
+			t.Errorf("probe %+v returned %+v", payload, reply)
+		}
 	}
 }
 

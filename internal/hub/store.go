@@ -23,14 +23,21 @@ type JobStats struct {
 }
 
 type JobStore struct {
+	// Writers take a job stripe before mu and release mu for disk I/O.
+	jobLocks     [64]sync.Mutex
+	pruneMu      sync.Mutex
 	mu           sync.RWMutex
 	dir          string
 	jobs         map[string]storedJob
+	bySession    map[string]map[string]struct{}
+	byAutoOwner  map[autoOwnerKey]map[string]struct{}
 	sessionOrder uint64
 	archived     JobStats
 	liveStats    JobStats
 	archiveDirty bool
 }
+
+type autoOwnerKey struct{ origin, owner string }
 
 type storedJob struct {
 	protocol.JobRecord
@@ -46,7 +53,10 @@ func OpenJobStore(dataDir string) (*JobStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	store := &JobStore{dir: dir, jobs: make(map[string]storedJob)}
+	store := &JobStore{
+		dir: dir, jobs: make(map[string]storedJob),
+		bySession: make(map[string]map[string]struct{}), byAutoOwner: make(map[autoOwnerKey]map[string]struct{}),
+	}
 	raw, err := os.ReadFile(filepath.Join(dir, "stats.json"))
 	if err == nil {
 		var archived *JobStats
@@ -77,6 +87,7 @@ func OpenJobStore(dataDir string) (*JobStore, error) {
 			return nil, fmt.Errorf("job ID does not match file %s", file.Name())
 		}
 		store.jobs[id] = job
+		store.indexLocked(job)
 		if job.Terminal() {
 			store.liveStats.add(job.JobRecord)
 		}
@@ -93,28 +104,103 @@ func (store *JobStore) save(job protocol.JobRecord, metadata sessionMetadata) er
 	if !protocol.ValidJobID(job.JobID) {
 		return fmt.Errorf("invalid job ID %q", job.JobID)
 	}
+	if job.Session != nil {
+		session := *job.Session
+		job.Session = &session
+	}
+	stripe := store.jobLock(job.JobID)
+	stripe.Lock()
+	defer stripe.Unlock()
 	store.mu.Lock()
-	defer store.mu.Unlock()
-
 	existing, exists := store.jobs[job.JobID]
 	if exists {
 		metadata = existing.sessionMetadata
 	} else if job.Session != nil {
-		metadata.SessionOrder = store.sessionOrder + 1
+		store.sessionOrder++
+		metadata.SessionOrder = store.sessionOrder
 	}
+	store.sessionOrder = max(store.sessionOrder, metadata.SessionOrder)
 	record := storedJob{JobRecord: job, sessionMetadata: metadata}
-	if err := store.writeJSON(job.JobID+".json", record); err != nil {
+	store.mu.Unlock()
+	return store.persist(record, existing, exists)
+}
+
+// Update serializes a read-modify-write with other writes to the same job.
+// The session is copied for the mutator. Other reference fields may be replaced
+// but their contents must be treated as immutable.
+func (store *JobStore) Update(id string, mutate func(protocol.JobRecord) (protocol.JobRecord, bool)) (updated protocol.JobRecord, ok, changed bool, err error) {
+	stripe := store.jobLock(id)
+	stripe.Lock()
+	defer stripe.Unlock()
+	store.mu.RLock()
+	existing, ok := store.jobs[id]
+	store.mu.RUnlock()
+	if !ok {
+		return protocol.JobRecord{}, false, false, nil
+	}
+	input := existing.JobRecord
+	if input.Session != nil {
+		session := *input.Session
+		input.Session = &session
+	}
+	next, shouldSave := mutate(input)
+	if !shouldSave {
+		return existing.JobRecord, true, false, nil
+	}
+	if next.JobID != id {
+		return existing.JobRecord, true, false, fmt.Errorf("cannot change job ID %q to %q", id, next.JobID)
+	}
+	if err := store.persist(storedJob{JobRecord: next, sessionMetadata: existing.sessionMetadata}, existing, true); err != nil {
+		return existing.JobRecord, true, false, err
+	}
+	return next, true, true, nil
+}
+
+func jobStripe(id string) uint32 {
+	hash := uint32(2166136261)
+	for i := range len(id) {
+		hash = (hash ^ uint32(id[i])) * 16777619
+	}
+	return hash % 64
+}
+
+func (store *JobStore) jobLock(id string) *sync.Mutex {
+	return &store.jobLocks[jobStripe(id)]
+}
+
+// persist requires the job stripe and acquires mu only to publish the commit.
+func (store *JobStore) persist(record, existing storedJob, exists bool) error {
+	if err := store.writeJSON(record.JobID+".json", record); err != nil {
 		return err
 	}
-	if exists && existing.Terminal() {
-		store.liveStats.subtract(existing.JobRecord)
+	// Replacing a record preserves its job ID and owner metadata. Status-only
+	// writes can leave the existing index entries in place.
+	reindex := !exists || !sameSessionIndex(record.Session, existing.Session)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if exists {
+		if reindex {
+			store.unindexLocked(existing)
+		}
+		if existing.Terminal() {
+			store.liveStats.subtract(existing.JobRecord)
+		}
 	}
-	if job.Terminal() {
-		store.liveStats.add(job)
+	if record.Terminal() {
+		store.liveStats.add(record.JobRecord)
 	}
-	store.jobs[job.JobID] = record
-	store.sessionOrder = max(store.sessionOrder, metadata.SessionOrder)
+	store.jobs[record.JobID] = record
+	if reindex {
+		store.indexLocked(record)
+	}
 	return nil
+}
+
+func sameSessionIndex(a, b *protocol.JobSession) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.ID == b.ID && a.Origin == b.Origin && a.Explicit == b.Explicit
 }
 
 func (store *JobStore) writeJSON(name string, value any) error {
@@ -150,11 +236,11 @@ func (store *JobStore) Get(id string) (protocol.JobRecord, bool) {
 
 func (store *JobStore) List() []protocol.JobRecord {
 	store.mu.RLock()
-	defer store.mu.RUnlock()
 	jobs := make([]protocol.JobRecord, 0, len(store.jobs))
 	for _, job := range store.jobs {
 		jobs = append(jobs, job.JobRecord)
 	}
+	store.mu.RUnlock()
 	slices.SortFunc(jobs, compareJobs)
 	return jobs
 }
@@ -166,25 +252,111 @@ func compareJobs(a, b protocol.JobRecord) int {
 	return strings.Compare(a.JobID, b.JobID)
 }
 
-func (store *JobStore) sessionJobs(match func(storedJob) bool) []storedJob {
+func automaticOwner(job storedJob) (autoOwnerKey, bool) {
+	if job.Session == nil || job.Session.ID == "" || job.Session.Explicit {
+		return autoOwnerKey{}, false
+	}
+	return autoOwnerKey{job.Session.Origin, job.SessionOwner}, true
+}
+
+func (store *JobStore) indexLocked(job storedJob) {
+	addJobToIndex(store.bySession, jobSessionID(job.JobRecord), job.JobID)
+	if owner, ok := automaticOwner(job); ok {
+		addJobToIndex(store.byAutoOwner, owner, job.JobID)
+	}
+}
+
+func (store *JobStore) unindexLocked(job storedJob) {
+	removeJobFromIndex(store.bySession, jobSessionID(job.JobRecord), job.JobID)
+	if owner, ok := automaticOwner(job); ok {
+		removeJobFromIndex(store.byAutoOwner, owner, job.JobID)
+	}
+}
+
+func addJobToIndex[K comparable](index map[K]map[string]struct{}, key K, id string) {
+	ids := index[key]
+	if ids == nil {
+		ids = make(map[string]struct{})
+		index[key] = ids
+	}
+	ids[id] = struct{}{}
+}
+
+func removeJobFromIndex[K comparable](index map[K]map[string]struct{}, key K, id string) {
+	ids := index[key]
+	delete(ids, id)
+	if len(ids) == 0 {
+		delete(index, key)
+	}
+}
+
+func (store *JobStore) collectSessionLocked(ids map[string]struct{}) []storedJob {
+	if len(ids) == 0 {
+		return nil
+	}
+	jobs := make([]storedJob, 0, len(ids))
+	for id := range ids {
+		jobs = append(jobs, store.jobs[id])
+	}
+	return jobs
+}
+
+func (store *JobStore) jobsBySession(id string) []storedJob {
 	store.mu.RLock()
-	defer store.mu.RUnlock()
-	var jobs []storedJob
-	for _, job := range store.jobs {
-		if match == nil || match(job) {
+	jobs := store.collectSessionLocked(store.bySession[id])
+	store.mu.RUnlock()
+	slices.SortFunc(jobs, compareSessionJobs)
+	return jobs
+}
+
+func (store *JobStore) latestAutoSession(origin, owner string) []storedJob {
+	key := autoOwnerKey{origin, owner}
+	store.mu.RLock()
+	var best storedJob
+	for id := range store.byAutoOwner[key] {
+		job := store.jobs[id]
+		if best.Session == nil || compareSessionJobs(job, best) < 0 {
+			best = job
+		}
+	}
+	if best.Session == nil {
+		store.mu.RUnlock()
+		return nil
+	}
+	ids := store.bySession[best.Session.ID]
+	jobs := make([]storedJob, 0, len(ids))
+	for id := range ids {
+		job := store.jobs[id]
+		if owner, ok := automaticOwner(job); ok && owner == key {
 			jobs = append(jobs, job)
 		}
 	}
-	slices.SortFunc(jobs, func(a, b storedJob) int {
-		if order := b.CreatedAt.Compare(a.CreatedAt); order != 0 {
-			return order
-		}
-		if order := cmp.Compare(b.SessionOrder, a.SessionOrder); order != 0 {
-			return order
-		}
-		return strings.Compare(a.JobID, b.JobID)
-	})
+	store.mu.RUnlock()
+	slices.SortFunc(jobs, compareSessionJobs)
 	return jobs
+}
+
+func (store *JobStore) groupedSessions() map[string][]storedJob {
+	store.mu.RLock()
+	groups := make(map[string][]storedJob, len(store.bySession))
+	for id, ids := range store.bySession {
+		groups[id] = store.collectSessionLocked(ids)
+	}
+	store.mu.RUnlock()
+	for _, jobs := range groups {
+		slices.SortFunc(jobs, compareSessionJobs)
+	}
+	return groups
+}
+
+func compareSessionJobs(a, b storedJob) int {
+	if order := b.CreatedAt.Compare(a.CreatedAt); order != 0 {
+		return order
+	}
+	if order := cmp.Compare(b.SessionOrder, a.SessionOrder); order != 0 {
+		return order
+	}
+	return strings.Compare(a.JobID, b.JobID)
 }
 
 func (store *JobStore) Stats() JobStats {
@@ -210,15 +382,18 @@ func (stats *JobStats) subtract(job protocol.JobRecord) {
 }
 
 func (store *JobStore) Prune(now time.Time, maxAge time.Duration, maxTerminal int) (int, error) {
-	store.mu.Lock()
-	defer store.mu.Unlock()
+	store.pruneMu.Lock()
+	defer store.pruneMu.Unlock()
 
+	store.mu.RLock()
 	var terminal []storedJob
 	for _, job := range store.jobs {
 		if job.Terminal() {
 			terminal = append(terminal, job)
 		}
 	}
+	archived, archiveDirty := store.archived, store.archiveDirty
+	store.mu.RUnlock()
 	slices.SortFunc(terminal, func(a, b storedJob) int {
 		if order := b.UpdatedAt.Compare(a.UpdatedAt); order != 0 {
 			return order
@@ -230,41 +405,74 @@ func (store *JobStore) Prune(now time.Time, maxAge time.Duration, maxTerminal in
 	})
 	var removed []storedJob
 	var removeErr error
-	archived := store.archived
+	// Keep each affected stripe until the archive commit or file restoration.
+	// Prune is the only operation that acquires more than one store stripe.
+	var held [len(store.jobLocks)]bool
+	defer func() {
+		for i, locked := range held {
+			if locked {
+				store.jobLocks[i].Unlock()
+			}
+		}
+	}()
 	for i, job := range terminal {
 		if (maxAge <= 0 || now.Sub(job.UpdatedAt) <= maxAge) && (maxTerminal <= 0 || i < maxTerminal) {
 			continue
 		}
+		stripe := jobStripe(job.JobID)
+		if !held[stripe] {
+			store.jobLocks[stripe].Lock()
+		}
+		store.mu.RLock()
+		current, ok := store.jobs[job.JobID]
+		store.mu.RUnlock()
+		if !ok || !current.Terminal() || !current.UpdatedAt.Equal(job.UpdatedAt) || !current.CreatedAt.Equal(job.CreatedAt) {
+			if !held[stripe] {
+				store.jobLocks[stripe].Unlock()
+			}
+			continue
+		}
+		held[stripe] = true
 		if err := os.Remove(filepath.Join(store.dir, job.JobID+".json")); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			removeErr = err
 			break
 		}
-		removed = append(removed, job)
-		archived.add(job.JobRecord)
+		removed = append(removed, current)
+		archived.add(current.JobRecord)
 	}
-	if len(removed) == 0 && !store.archiveDirty {
+	if len(removed) == 0 && !archiveDirty {
 		return 0, removeErr
 	}
 	if err := store.writeJSON("stats.json", archived); err != nil {
 		// Restore the job files if their totals could not be committed.
-		pruned := 0
+		var lost []storedJob
 		pruneErr := errors.Join(removeErr, err)
 		for _, job := range removed {
 			if err := store.writeJSON(job.JobID+".json", job); err != nil {
 				pruneErr = errors.Join(pruneErr, fmt.Errorf("restore job %s: %w", job.JobID, err))
-				delete(store.jobs, job.JobID)
-				store.liveStats.subtract(job.JobRecord)
-				store.archived.add(job.JobRecord)
-				store.archiveDirty = true
-				pruned++
+				lost = append(lost, job)
 			}
 		}
-		return pruned, pruneErr
+		store.mu.Lock()
+		for _, job := range lost {
+			store.removeTerminalLocked(job)
+			store.archived.add(job.JobRecord)
+			store.archiveDirty = true
+		}
+		store.mu.Unlock()
+		return len(lost), pruneErr
 	}
+	store.mu.Lock()
 	store.archived, store.archiveDirty = archived, false
 	for _, job := range removed {
-		delete(store.jobs, job.JobID)
-		store.liveStats.subtract(job.JobRecord)
+		store.removeTerminalLocked(job)
 	}
+	store.mu.Unlock()
 	return len(removed), removeErr
+}
+
+func (store *JobStore) removeTerminalLocked(job storedJob) {
+	delete(store.jobs, job.JobID)
+	store.unindexLocked(job)
+	store.liveStats.subtract(job.JobRecord)
 }
