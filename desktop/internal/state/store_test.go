@@ -1,0 +1,535 @@
+package state
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"banyan/desktop/internal/client"
+	"banyan/desktop/internal/host"
+	"banyan/internal/config"
+	"banyan/internal/hub"
+	"banyan/internal/protocol"
+)
+
+func TestPhase2SubmissionSelectionAndArtifacts(t *testing.T) {
+	const first = "10000000000000000000000000000000"
+	const pipeline = "20000000000000000000000000000000"
+	const codex = "30000000000000000000000000000000"
+	const nodeID = "device"
+	var finished atomic.Bool
+	startedSlow, cancelledSlow := make(chan struct{}), make(chan struct{})
+	mux := http.NewServeMux()
+	record := func(id string) protocol.JobRecord {
+		kind := map[string]string{first: protocol.Command, pipeline: protocol.Pipeline, codex: protocol.RemoteCodex}[id]
+		job := protocol.JobRecord{JobResult: protocol.JobResult{JobID: id, Status: protocol.Running}, NodeID: nodeID,
+			Request: protocol.JobRequest{Kind: kind, Args: []string{"original"}, Env: map[string]string{"KEY": "original"}}}
+		if id == first && finished.Load() {
+			job.Status, job.ArtifactID, job.DiffPatch, job.DiffPatchEncoding = protocol.Succeeded, "log", "K2NoYW5nZQo=", "base64"
+			job.ChangedFiles = []string{"changed.go"}
+			job.Plugin = &protocol.PluginOutput{ImageArtifacts: []string{"image"},
+				Images: []protocol.MCPContent{{Type: "image", Data: "aW5saW5l", MIMEType: "image/png"}}}
+		}
+		return job
+	}
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(hub.Status{Nodes: []protocol.NodeInfo{{NodeID: nodeID, Online: true}}})
+	})
+	mux.HandleFunc("GET /api/jobs", func(w http.ResponseWriter, r *http.Request) {
+		// The selected job is off the filtered page for its entire run.
+		_ = json.NewEncoder(w).Encode([]protocol.JobRecord{})
+	})
+	mux.HandleFunc("GET /api/jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(record(r.PathValue("id")))
+	})
+	mux.HandleFunc("POST /api/jobs/{kind}", func(w http.ResponseWriter, r *http.Request) {
+		kind := r.PathValue("kind")
+		if kind == "run" {
+			var req protocol.JobRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.Command == "bad" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "missing executable"})
+				return
+			}
+		}
+		id := map[string]string{"run": first, "pipeline": pipeline, "codex": codex}[kind]
+		_ = json.NewEncoder(w).Encode(record(id))
+	})
+	mux.HandleFunc("GET /api/artifacts/{node}/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("grep") == "slow" {
+			close(startedSlow)
+			<-r.Context().Done()
+			close(cancelledSlow)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.ReadArtifactResponse{Lines: []string{"output"}, TotalLines: 1})
+	})
+	mux.HandleFunc("GET /api/artifacts/{node}/{id}/raw", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte("external"))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	paths, _ := host.ConfigPaths(filepath.Join(t.TempDir(), "banyan.json"))
+	s := New(paths, nil)
+	defer s.Close()
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return s.Ready && !s.Busy })
+	s.Connect(ConnectionInput{Mode: host.Control, Address: server.URL, Token: "test"})
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return s.Connection == Connected && !s.Busy })
+	s.FilterJobs(nodeID, protocol.Failed)
+	s.SubmitCommand(protocol.JobRequest{Command: "go"})
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Submitting && s.Submission.JobID == first })
+	finished.Store(true)
+	s.RefreshJobs()
+	completed := waitSnapshot(t, s, func(s AppSnapshot) bool {
+		return s.SelectedJob != nil && s.SelectedJob.Status == protocol.Succeeded
+	})
+	completed.SelectedJob.Request.Args[0] = "mutated"
+	completed.SelectedJob.Request.Env["KEY"] = "mutated"
+	completed.SelectedJob.ChangedFiles[0] = "mutated"
+	completed.SelectedJob.Plugin.Images[0].Data = "mutated"
+	job := s.Snapshot().SelectedJob
+	if job.Request.Args[0] != "original" || job.Request.Env["KEY"] != "original" ||
+		job.ChangedFiles[0] != "changed.go" || job.Plugin.Images[0].Data == "mutated" {
+		t.Fatalf("selected job leaked mutable state: %+v", job)
+	}
+	s.LoadDiffArtifact(nodeID, "", 1, 80)
+	s.LoadLogArtifact(nodeID, "log", 1, 80, "")
+	s.LoadImageArtifact(nodeID, "image")
+	waitSnapshot(t, s, func(s AppSnapshot) bool {
+		return s.Log.Text == "output" && s.Diff.Text == "+change\n" && string(s.Image.Bytes()) == "external"
+	})
+	s.LoadImageArtifact(nodeID, InlineImageID(0))
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return string(s.Image.Bytes()) == "inline" })
+	s.LoadLogArtifact(nodeID, "log", 1, 80, "slow")
+	select {
+	case <-startedSlow:
+	case <-time.After(5 * time.Second):
+		t.Fatal("log request did not start")
+	}
+	s.SelectJob(pipeline)
+	select {
+	case <-cancelledSlow:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale log request was not cancelled")
+	}
+	selected := waitSnapshot(t, s, func(s AppSnapshot) bool { return s.SelectedJob != nil && s.SelectedJob.JobID == pipeline })
+	if selected.Log != (TextArtifact{}) || selected.Diff != (TextArtifact{}) || selected.Image.HasData() {
+		t.Fatalf("old artifacts remained: %+v", selected)
+	}
+	s.SubmitPipeline(protocol.PipelineRequest{Steps: []protocol.PipelineStep{{Command: "go"}}})
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Submitting && s.Submission.JobID == pipeline })
+	s.SubmitCodex(protocol.RemoteCodexRequest{Prompt: "执行测试"})
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Submitting && s.SelectedJobID == codex })
+	s.SubmitCommand(protocol.JobRequest{Command: "bad"})
+	failed := waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Submitting && s.Submission.Error != "" })
+	if failed.SelectedJobID != codex || failed.Submission.Uncertain || !strings.Contains(failed.Submission.Error, "missing executable") {
+		t.Fatalf("unexpected failure state: %+v", failed.Submission)
+	}
+}
+
+func TestPhase2ReloadPluginsAndSaveSettings(t *testing.T) {
+	paths, _ := host.ConfigPaths(filepath.Join(t.TempDir(), "banyan.json"))
+	s := New(paths, nil)
+	defer s.Close()
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return s.Ready && !s.Busy })
+	s.Connect(ConnectionInput{Mode: host.Host, NodeName: "保存测试", ListenAddr: "127.0.0.1:0", LocalWorker: true})
+	initial := waitSnapshot(t, s, func(s AppSnapshot) bool {
+		return !s.Busy && s.Connection == Connected && s.Runtime.WorkerRunning
+	})
+	s.ApplyPlugins(map[string]bool{"docker": true})
+	waitSnapshot(t, s, func(s AppSnapshot) bool {
+		node, _ := s.LocalNode()
+		return !s.Busy && node.Online && strings.Contains(strings.Join(node.Plugins, ","), "docker")
+	})
+	settings := FullSettings{CoreSettings: initial.Settings, StartOnLogin: true, StartMinimized: true, CloseToTray: false}
+	settings.NodeName, settings.WorkspaceRoot = "已改名设备", filepath.Join(filepath.Dir(paths.Core), "new work")
+	settings.MaxConcurrentJobs, settings.WorkstationMaxCPU, settings.WorkstationMinFreeMemMB = 2, 62.5, 2048
+	settings.CodexBin, settings.CodexArgs = "codex-custom", []string{"--flag", "with space"}
+	var login bool
+	s.SaveSettings(settings, func(value bool) error { login = value; return nil })
+	updated := waitSnapshot(t, s, func(s AppSnapshot) bool {
+		node, _ := s.LocalNode()
+		return !s.Busy && node.Online && node.Name == "已改名设备"
+	})
+	if !login || !updated.Runtime.HubRunning || updated.HubURL != initial.HubURL || !updated.Prefs.StartMinimized {
+		t.Fatalf("unexpected reload state: %+v", updated)
+	}
+	core, prefs, err := paths.Load()
+	if err != nil || core.WorkspaceRoot != settings.WorkspaceRoot || core.CodexBin != "codex-custom" ||
+		len(core.CodexArgs) != 2 || core.CodexArgs[1] != "with space" ||
+		core.WorkstationMaxCPU != 62.5 || core.WorkstationMinFreeMemMB != 2048 || core.MaxConcurrentJobs != 2 ||
+		!prefs.StartOnLogin || !prefs.StartMinimized || prefs.CloseToTray {
+		t.Fatalf("configured settings not persisted: %+v, %+v, %v", host.SettingsFrom(core), prefs, err)
+	}
+	s.TestHubConnection()
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Busy && s.HubTest.Message == "主机已连通" })
+}
+
+func TestSnapshotIsolationAndStalePoll(t *testing.T) {
+	s := &AppStore{changes: make(chan struct{}, 1), responseRevision: 4}
+	s.applyPoll(3, hub.Status{GlobalPaused: true}, nil, client.JobPage{}, nil, host.LocalRuntimeStatus{})
+	if s.Snapshot().Paused {
+		t.Fatal("outdated poll overwrote current state")
+	}
+	latest := hub.Status{GlobalPaused: true, Nodes: []protocol.NodeInfo{
+		{NodeID: "one", Online: true, Metrics: protocol.NodeMetrics{ActiveJobs: 2}, Plugins: []protocol.PluginSummary{{Name: "plugin"}}},
+	}}
+	s.applyPoll(4, latest, nil, client.JobPage{Items: []protocol.JobRecord{{JobResult: protocol.JobResult{JobID: "job-1"}}}, Total: 1},
+		nil, host.LocalRuntimeStatus{Addresses: []string{"http://127.0.0.1:7788"}})
+	snap := s.Snapshot()
+	if online, jobs := snap.OnlineAndRunning(); online != 1 || jobs != 2 {
+		t.Fatalf("incorrect summary: %d, %d", online, jobs)
+	}
+	snap.Nodes[0].Plugins[0] = "changed"
+	snap.Nodes[0].ID = "changed"
+	snap.Jobs[0].ID = "changed"
+	snap.Runtime.Addresses[0] = "changed"
+	next := s.Snapshot()
+	if !next.Paused || next.Nodes[0].Plugins[0] != "plugin" || next.Nodes[0].ID != "one" ||
+		next.Jobs[0].ID != "job-1" || next.Runtime.Addresses[0] == "changed" {
+		t.Fatalf("published state was mutable: %+v", next)
+	}
+}
+
+func TestControlPairingAndReset(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir, cfg.NodeName = "test-credential", t.TempDir(), "测试主机"
+	mesh, err := hub.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mesh.Close()
+	server := httptest.NewServer(mesh)
+	defer server.Close()
+	paths, _ := host.ConfigPaths(filepath.Join(t.TempDir(), "banyan.json"))
+	s := New(paths, nil)
+	t.Cleanup(s.Close)
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return s.Ready && !s.Busy })
+	s.Connect(ConnectionInput{Mode: host.Control, Address: server.URL, Token: "wrong"})
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Busy && s.Notice.Error })
+	if _, err := os.Stat(paths.Core); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed verification wrote configuration: %v", err)
+	}
+	code, err := mesh.CreatePairCode(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Connect(ConnectionInput{Mode: host.Control, Address: server.URL, Code: code.Code})
+	connected := waitSnapshot(t, s, func(s AppSnapshot) bool { return s.Connection == Connected && !s.Busy })
+	if connected.HubName != cfg.NodeName || connected.Prefs.Mode != host.Control ||
+		connected.Runtime.HubRunning || connected.Runtime.WorkerRunning {
+		t.Fatalf("unexpected control state: %+v", connected)
+	}
+	s.SetPause("", true)
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return s.Paused && !s.Busy })
+	s.Reset()
+	reset := waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Prefs.Onboarded && !s.Busy })
+	if reset.Connection != Disconnected || reset.Paused {
+		t.Fatalf("session survived reset: %+v", reset)
+	}
+	code, err = mesh.CreatePairCode(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Connect(ConnectionInput{Mode: host.Worker, Address: server.URL, Code: code.Code, NodeName: "测试副机"})
+	joined := waitSnapshot(t, s, func(s AppSnapshot) bool {
+		node, found := s.LocalNode()
+		return s.Connection == Connected && !s.Busy && found && node.Online
+	})
+	if joined.Prefs.Mode != host.Worker || joined.Runtime.HubRunning || !joined.Runtime.WorkerRunning {
+		t.Fatalf("unexpected worker state: %+v", joined.Runtime)
+	}
+}
+
+func TestFirstLaunchFindsCLIConfigAndRespectsReset(t *testing.T) {
+	paths := testConfigPaths(t)
+	cfg := testExistingHub(t)
+	address := cfg.HubURL
+	cfg.HubURL = "" // A hub-only config can be reached through its listen address.
+	bad := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(bad, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	external := filepath.Join(t.TempDir(), "banyan.json")
+	original := writeCoreFixture(t, external, cfg)
+	paths.ExistingConfigs = []string{bad, external}
+	s := New(paths, nil)
+	t.Cleanup(s.Close)
+	snap := waitConnected(t, s)
+	if !snap.Prefs.Onboarded || snap.Prefs.Mode != host.Control || snap.Prefs.LocalWorker || snap.HubURL != address {
+		t.Fatalf("unexpected auto-connected state: %+v", snap)
+	}
+	assertDesktopConfig(t, paths, address, cfg.Token, host.Control)
+	assertFileBytes(t, external, original)
+
+	s.Reset()
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Busy && !s.Prefs.Onboarded })
+	s.Close()
+	restarted := New(paths, nil)
+	t.Cleanup(restarted.Close)
+	snap = waitSnapshot(t, restarted, func(s AppSnapshot) bool { return s.Ready && !s.Busy })
+	assertOnboarding(t, snap)
+}
+
+func TestFirstLaunchUsesExplicitConfigWithoutRewritingIt(t *testing.T) {
+	paths, cfg := testConfigPaths(t), testExistingHub(t)
+	original := writeCoreFixture(t, paths.Core, cfg)
+	s := New(paths, nil)
+	t.Cleanup(s.Close)
+	snap := waitConnected(t, s)
+	if !snap.Prefs.Onboarded || snap.Prefs.Mode != host.Control || snap.Prefs.LocalWorker || snap.HubURL != cfg.HubURL {
+		t.Fatalf("unexpected auto-connected state: %+v", snap)
+	}
+	_, prefs, err := paths.Load()
+	if err != nil || !paths.DesktopExists() || prefs != snap.Prefs {
+		t.Fatalf("desktop preferences were not saved: %+v, %v", prefs, err)
+	}
+	assertFileBytes(t, paths.Core, original)
+}
+
+func TestFirstLaunchStaysConnectedWhenSavingFails(t *testing.T) {
+	paths, cfg := testConfigPaths(t), testExistingHub(t)
+	original := writeCoreFixture(t, paths.Core, cfg)
+	paths.Desktop = filepath.Join(paths.Core, "desktop.json")
+	var logs bytes.Buffer
+	s := New(paths, log.New(&logs, "", 0))
+	t.Cleanup(s.Close)
+	snap := waitConnected(t, s)
+	if !snap.Prefs.Onboarded || snap.Prefs.Mode != host.Control || !strings.Contains(logs.String(), "无法保存自动连接配置") {
+		t.Fatalf("connection or logging was lost after saving failed: %+v, %s", snap, logs.String())
+	}
+	assertFileBytes(t, paths.Core, original)
+}
+
+func TestFirstLaunchFallsBackToOnboarding(t *testing.T) {
+	for _, name := range []string{"unreachable", "wrong token", "malformed config"} {
+		t.Run(name, func(t *testing.T) {
+			paths := testConfigPaths(t)
+			cfg := testExistingHub(t)
+			t.Setenv("BANYAN_HUB_URL", cfg.HubURL)
+			t.Setenv("BANYAN_TOKEN", cfg.Token)
+			switch name {
+			case "unreachable":
+				closed := httptest.NewServer(nil)
+				cfg.HubURL, cfg.ListenAddr = closed.URL, ""
+				closed.Close()
+			case "wrong token":
+				cfg.Token = "wrong"
+			}
+			if name == "malformed config" {
+				if err := os.WriteFile(paths.Core, []byte("{"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeCoreFixture(t, paths.Core, cfg)
+			}
+			s := New(paths, nil)
+			t.Cleanup(s.Close)
+			assertOnboarding(t, waitSnapshot(t, s, func(s AppSnapshot) bool { return s.Ready && !s.Busy }))
+			if paths.DesktopExists() {
+				t.Fatal("failed probe wrote desktop preferences")
+			}
+		})
+	}
+}
+
+func TestFirstLaunchUsesEnvironmentWhenAllowed(t *testing.T) {
+	paths, cfg := testConfigPaths(t), testExistingHub(t)
+	paths.AllowEnv = true
+	t.Setenv("BANYAN_HUB_URL", cfg.HubURL)
+	t.Setenv("BANYAN_TOKEN", cfg.Token)
+	s := New(paths, nil)
+	t.Cleanup(s.Close)
+	waitConnected(t, s)
+	assertDesktopConfig(t, paths, cfg.HubURL, cfg.Token, host.Control)
+}
+
+func TestHostOnboardingAttachesToExistingHub(t *testing.T) {
+	for _, mode := range []host.Mode{host.Control, host.Worker} {
+		t.Run(string(mode), func(t *testing.T) {
+			paths, cfg := testConfigPaths(t), testExistingHub(t)
+			external := filepath.Join(t.TempDir(), "banyan.json")
+			cfg.HubURL = strings.Replace(cfg.HubURL, "127.0.0.1", "localhost", 1)
+			original := writeCoreFixture(t, external, cfg)
+			paths.ExistingConfigs = []string{external}
+			if err := paths.SaveDesktop(host.DesktopConfig{SchemaVersion: 1}); err != nil {
+				t.Fatal(err)
+			}
+			s := New(paths, nil)
+			t.Cleanup(s.Close)
+			assertOnboarding(t, waitSnapshot(t, s, func(s AppSnapshot) bool { return s.Ready && !s.Busy }))
+			worker := mode == host.Worker
+			s.Connect(ConnectionInput{Mode: host.Host, ListenAddr: cfg.ListenAddr, LocalWorker: worker, NodeName: "桌面设备"})
+			snap := waitConnected(t, s)
+			if !snap.Prefs.Onboarded || snap.Prefs.Mode != mode || snap.Prefs.LocalWorker != worker || snap.Runtime.HubRunning ||
+				snap.Runtime.WorkerRunning != worker || snap.HubURL != cfg.HubURL || snap.NodeName != "桌面设备" {
+				t.Fatalf("unexpected attached state: %+v", snap)
+			}
+			if worker {
+				if node, found := snap.LocalNode(); !found || !node.Online || node.Name != snap.NodeName {
+					t.Fatalf("worker did not register: %+v", snap.Nodes)
+				}
+			}
+			assertDesktopConfig(t, paths, cfg.HubURL, cfg.Token, mode)
+			assertFileBytes(t, external, original)
+		})
+	}
+}
+
+func TestHostOnboardingReportsOccupiedPort(t *testing.T) {
+	for _, banyan := range []bool{true, false} {
+		name := "TCP listener"
+		if banyan {
+			name = "Banyan hub"
+		}
+		t.Run(name, func(t *testing.T) {
+			var address, want string
+			if banyan {
+				cfg := testExistingHub(t)
+				address, want = cfg.ListenAddr, "已有运行中的 Banyan 主机"
+			} else {
+				listener, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = listener.Close() })
+				address, want = listener.Addr().String(), "已被占用"
+			}
+			paths := testConfigPaths(t)
+			s := New(paths, nil)
+			t.Cleanup(s.Close)
+			waitSnapshot(t, s, func(s AppSnapshot) bool { return s.Ready && !s.Busy })
+			s.Connect(ConnectionInput{Mode: host.Host, ListenAddr: address})
+			snap := waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Busy && s.Notice.Error })
+			if snap.Prefs.Onboarded || !strings.Contains(snap.Notice.Message, want) || paths.DesktopExists() {
+				t.Fatalf("unexpected result of selecting Host on an occupied port: %+v", snap)
+			}
+		})
+	}
+}
+
+func TestOnboardedHostAttachesWithoutChangingSavedMode(t *testing.T) {
+	for _, mode := range []host.Mode{host.Control, host.Worker} {
+		t.Run(string(mode), func(t *testing.T) {
+			paths, cfg := testConfigPaths(t), testExistingHub(t)
+			worker := mode == host.Worker
+			prefs := host.DesktopConfig{SchemaVersion: 1, Mode: host.Host, Onboarded: true, LocalWorker: worker}
+			if err := paths.Save(cfg, prefs); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(paths.Desktop)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := New(paths, nil)
+			t.Cleanup(s.Close)
+			snap := waitConnected(t, s)
+			if snap.Prefs.Mode != mode || snap.Prefs.LocalWorker != worker || snap.Runtime.HubRunning || snap.Runtime.WorkerRunning != worker {
+				t.Fatalf("unexpected effective runtime: %+v", snap)
+			}
+			assertFileBytes(t, paths.Desktop, raw)
+		})
+	}
+}
+
+func testConfigPaths(t *testing.T) host.Paths {
+	t.Helper()
+	paths, err := host.ConfigPaths(filepath.Join(t.TempDir(), "banyan.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return paths
+}
+
+func testExistingHub(t *testing.T) config.Config {
+	t.Helper()
+	cfg := config.Defaults()
+	dir := t.TempDir()
+	cfg.Token = "existing-test-token"
+	cfg.DataDir, cfg.WorkspaceRoot = filepath.Join(dir, "data"), filepath.Join(dir, "workspace")
+	mesh, err := hub.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mesh.Close)
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	cfg.HubURL, cfg.ListenAddr = server.URL, server.Listener.Addr().String()
+	return cfg
+}
+
+func writeCoreFixture(t *testing.T, path string, cfg config.Config) []byte {
+	t.Helper()
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func assertFileBytes(t *testing.T, path string, want []byte) {
+	t.Helper()
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, want) {
+		t.Fatalf("configuration file changed: %s (%v)", path, err)
+	}
+}
+
+func assertDesktopConfig(t *testing.T, paths host.Paths, address, token string, mode host.Mode) {
+	t.Helper()
+	core, prefs, err := paths.Load()
+	dir := filepath.Dir(paths.Core)
+	if err != nil || core.HubURL != address || core.Token != token || !prefs.Onboarded || prefs.Mode != mode ||
+		core.DataDir != filepath.Join(dir, "data") || core.WorkspaceRoot != filepath.Join(dir, "workspace") {
+		t.Fatalf("unexpected saved desktop configuration: %+v, %v", prefs, err)
+	}
+}
+
+func assertOnboarding(t *testing.T, snap AppSnapshot) {
+	t.Helper()
+	if snap.Prefs.Onboarded || snap.Connection != Disconnected || snap.LoadFailed || snap.Notice.Error || snap.ConnectionError != "" {
+		t.Fatalf("expected onboarding without an error: %+v", snap)
+	}
+}
+
+func waitConnected(t *testing.T, s *AppStore) AppSnapshot {
+	t.Helper()
+	snap := waitSnapshot(t, s, func(s AppSnapshot) bool {
+		return !s.Busy && (s.Connection == Connected || s.Notice.Error)
+	})
+	if snap.Connection != Connected || snap.Notice.Error {
+		t.Fatalf("connection failed: %+v", snap)
+	}
+	return snap
+}
+
+func waitSnapshot(t *testing.T, s *AppStore, matches func(AppSnapshot) bool) AppSnapshot {
+	t.Helper()
+	timeout := time.NewTimer(10 * time.Second)
+	defer timeout.Stop()
+	for {
+		snap := s.Snapshot()
+		if matches(snap) {
+			return snap
+		}
+		select {
+		case <-s.Changes():
+		case <-timeout.C:
+			t.Fatalf("timed out waiting for state: %+v", s.Snapshot())
+		}
+	}
+}

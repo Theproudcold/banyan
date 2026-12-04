@@ -1,0 +1,215 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+
+	"banyan/desktop/internal/host"
+	"banyan/desktop/internal/state"
+	"banyan/desktop/internal/theme"
+	native "github.com/egoist/mygo/ui"
+)
+
+type connectionForm struct {
+	mode                               host.Mode
+	name, listen, address, code, token string
+	localWorker, manualToken, useSaved bool
+	advanced                           bool
+	submitted                          bool
+	submittedAt                        uint64
+}
+
+func (a *App) editConnection(snap state.AppSnapshot, reconnect bool) {
+	a.form = connectionForm{
+		mode: snap.Prefs.Mode, name: snap.NodeName, listen: snap.ListenAddr, address: snap.HubURL,
+		localWorker: snap.Prefs.LocalWorker, useSaved: !reconnect && !snap.AuthFailed && snap.HubURL != "",
+	}
+	a.editingRole = true
+}
+
+func (a *App) onboarding(c *native.Context, snap state.AppSnapshot) {
+	native.Scroll(c.Key("onboarding")).Fill().Children(func() {
+		native.Column(c).Width(820).MaxWidthPercent(100).AlignSelf(native.Center).
+			Gap(theme.Space4).Padding(28).Children(func() {
+			a.brand(c, 42)
+			if a.editingRole {
+				heading(c, "角色与连接")
+			} else {
+				heading(c, "这台电脑如何使用？")
+			}
+			if snap.Notice.Error {
+				banner(c, snap.Notice.Message, bad)
+			}
+			native.Row(c).AlignItems(native.Stretch).Gap(theme.Space3).Children(func() {
+				a.roleCard(c, snap, host.Host, "在这台电脑调度任务，也可执行任务")
+				a.roleCard(c, snap, host.Worker, "加入已有主机，在这台电脑执行任务")
+				a.roleCard(c, snap, host.Control, "查看设备和任务，远程控制主机")
+			})
+			if a.form.mode != "" {
+				card(c.Key(a.form.mode)).FillWidth().Children(func() {
+					if a.form.mode != host.Control {
+						field(c, "设备名称", "输入设备名称", &a.form.name, false)
+					}
+					if a.form.mode == host.Host {
+						native.Row(c).AlignItems(native.Center).Gap(theme.Space3).Children(func() {
+							text(c, "同时启用本机执行").Grow(1)
+							native.Switch(c, &a.form.localWorker).Label("同时启用本机执行").Disabled(snap.Busy)
+						})
+						native.Collapsible(c, "高级：修改监听地址", &a.form.advanced, func() {
+							field(c, "监听地址", "0.0.0.0:7788", &a.form.listen, false)
+						})
+					} else {
+						a.remoteFields(c, snap)
+					}
+				})
+			}
+			native.Row(c).Justify(native.End).Gap(theme.Space2).Children(func() {
+				if a.editingRole && secondary(c, "返回", snap.Busy) {
+					a.store.StopDiscovery()
+					a.editingRole = false
+					c.Invalidate()
+				}
+				label := "继续"
+				switch a.form.mode {
+				case host.Host:
+					label = "启动主机"
+				case host.Worker:
+					label = "加入主机"
+				case host.Control:
+					label = "连接主机"
+				}
+				if snap.Busy {
+					busyLine(c, "正在连接…")
+				}
+				invalid := a.form.mode == "" || a.form.mode != host.Control && strings.TrimSpace(a.form.name) == ""
+				if action(c, label, iconArrow, true, snap.Busy || invalid) {
+					submit := func() {
+						input := state.ConnectionInput{
+							Mode: a.form.mode, NodeName: a.form.name, ListenAddr: a.form.listen,
+							Address: a.form.address, LocalWorker: a.form.localWorker, UseSaved: a.form.useSaved,
+						}
+						if a.form.manualToken {
+							input.Token = a.form.token
+						} else {
+							input.Code = a.form.code
+						}
+						a.form.submitted, a.form.submittedAt = true, snap.Revision
+						a.store.Connect(input)
+					}
+					if a.editingRole && (snap.Runtime.HubRunning || snap.Runtime.WorkerRunning) {
+						a.confirm("切换角色或连接", "切换后会重启本机服务，正在执行的本机任务将被取消。", "继续切换", submit)
+					} else {
+						submit()
+					}
+				}
+			})
+		})
+	})
+}
+
+func (a *App) roleCard(c *native.Context, snap state.AppSnapshot, mode host.Mode, description string) {
+	selected := a.form.mode == mode
+	icon := iconHost
+	switch mode {
+	case host.Worker:
+		icon = iconWorker
+	case host.Control:
+		icon = iconControl
+	}
+	panel := rowButton(c.Key(mode), modeLabel(mode), snap.Busy).Width(0).Grow(1).MinWidth(0).
+		Padding(theme.Space4).Radius(theme.Card).AlignItems(native.Start).Selected(selected)
+	hoverSurface(panel, theme.Surface, theme.Line, selected, snap.Busy)
+	panel.Children(func() {
+		native.Column(c).Grow(1).MinWidth(0).Gap(theme.Space2).Children(func() {
+			native.Row(c).Justify(native.SpaceBetween).AlignItems(native.Center).Children(func() {
+				native.Icon(c, icon).Size(32, 32).Padding(8).Radius(theme.Control).
+					Background(theme.SageTint).TextColor(theme.Forest)
+				if selected {
+					native.Icon(c, iconCheck).Size(22, 22).Padding(4).Radius(theme.Badge).
+						Background(theme.Forest).TextColor(theme.Surface).Label("已选中")
+				}
+			})
+			subheading(c, modeLabel(mode))
+			muted(c, description)
+		})
+	})
+	if panel.Clicked() && !selected {
+		a.form.mode = mode
+		if a.form.name == "" {
+			a.form.name = snap.NodeName
+		}
+		if a.form.listen == "" {
+			a.form.listen = snap.ListenAddr
+		}
+		if mode == host.Host {
+			a.store.StopDiscovery()
+		} else {
+			if a.form.address == "" && snap.Prefs.Mode != host.Host && (a.editingRole || snap.Prefs.Mode != "") {
+				a.form.address, a.form.useSaved = snap.HubURL, !snap.AuthFailed && snap.HubURL != ""
+			}
+			a.store.Discover()
+		}
+		c.Invalidate()
+	}
+}
+
+func (a *App) remoteFields(c *native.Context, snap state.AppSnapshot) {
+	native.Row(c).Justify(native.SpaceBetween).Children(func() {
+		subheading(c, "局域网主机")
+		if action(c, "重新查找", iconRefresh, false, snap.Busy || snap.Discovering) {
+			a.store.Discover()
+		}
+	})
+	switch {
+	case snap.Discovering:
+		busyLine(c, "正在查找局域网中的主机…")
+	case snap.DiscoveryError != "":
+		muted(c, snap.DiscoveryError)
+	case len(snap.Discovered) == 0:
+		muted(c, "未找到主机，可手动填写主机地址")
+	default:
+		native.Scroll(c).FillWidth().Height(float32(min(len(snap.Discovered), 3) * 58)).Children(func() {
+			native.Column(c).FillWidth().Gap(theme.Space1).Children(func() {
+				for _, match := range snap.Discovered {
+					selected := a.form.address == match.Address
+					row := rowButton(c.Key(match.Address), match.HubName+" · "+match.Host, snap.Busy).
+						Selected(selected).MinHeight(52).Padding(4, theme.Space3).Gap(theme.Space3)
+					hoverSurface(row, theme.Surface, theme.Line, selected, snap.Busy)
+					row.Children(func() {
+						native.Icon(c, iconHost).Size(16, 16).TextColor(theme.Forest)
+						native.Column(c).Grow(1).MinWidth(0).Children(func() {
+							text(c, match.HubName).FontWeight(550).MaxLines(1)
+							muted(c, match.Host).MaxLines(1)
+						})
+						badge(c, fmt.Sprintf("%d 台在线", match.OnlineNodes), good)
+					})
+					if row.Clicked() {
+						a.form.address = match.Address
+						c.Invalidate()
+					}
+				}
+			})
+		})
+	}
+	field(c, "主机地址", "例如 192.168.1.50:7788", &a.form.address, false)
+	if a.form.manualToken {
+		field(c, "Token", "输入主机 Token", &a.form.token, true)
+	} else {
+		text(c, "6 位配对码").FontWeight(550)
+		native.TextInput(c, &a.form.code).FillWidth().MinHeight(46).Font(theme.Mono).FontSize(22).MaxLength(6).
+			Label("6 位配对码").Placeholder("000000").Disabled(snap.Busy)
+		muted(c, "在主机上选择「添加设备」获取配对码")
+	}
+	label := "手动输入 Token"
+	if a.form.manualToken {
+		label = "使用配对码"
+	}
+	if secondary(c, label, snap.Busy) {
+		a.form.manualToken = !a.form.manualToken
+		c.Invalidate()
+	}
+	if a.form.useSaved && a.form.address == snap.HubURL &&
+		strings.TrimSpace(a.form.code) == "" && strings.TrimSpace(a.form.token) == "" {
+		muted(c, "留空将沿用已保存的连接凭据")
+	}
+}

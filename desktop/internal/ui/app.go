@@ -1,0 +1,437 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"banyan/desktop/assets"
+	"banyan/desktop/internal/state"
+	"banyan/desktop/internal/theme"
+	"banyan/internal/protocol"
+	"github.com/egoist/mygo"
+	native "github.com/egoist/mygo/ui"
+)
+
+type page string
+
+const (
+	nodesPage    page = "设备"
+	jobsPage     page = "任务"
+	pluginsPage  page = "插件与接入"
+	settingsPage page = "设置"
+)
+
+var navigation = []struct {
+	page page
+	icon *native.SVG
+	key  native.Key
+}{
+	{nodesPage, iconDevice, native.Key1},
+	{jobsPage, iconTask, native.Key2},
+	{pluginsPage, iconPlugin, native.Key3},
+	{settingsPage, iconSettings, native.Key4},
+}
+
+type App struct {
+	store                                    *state.AppStore
+	window                                   *mygo.Window
+	colors                                   *native.Theme
+	mark                                     native.ImageSource
+	page                                     page
+	form                                     connectionForm
+	editingRole                              bool
+	settings                                 settingsForm
+	tasks                                    tasksView
+	integrations                             integrationsView
+	pairOpen, pairCommand                    bool
+	pairAddress                              string
+	confirmOpen                              bool
+	confirmTitle, confirmBody, confirmButton string
+	confirmAction                            func()
+	exit                                     func()
+	setLogin                                 func(bool) error
+	exiting                                  bool
+	toast                                    string
+	copied                                   map[string]time.Time
+	trayError                                bool
+	picking                                  bool
+}
+
+func New(store *state.AppStore, exit func(), setLogin func(bool) error) *App {
+	mark, _ := native.DecodeImage(assets.AppIcon)
+	return &App{store: store, colors: theme.Native(), mark: mark, page: nodesPage, exit: exit, setLogin: setLogin}
+}
+
+func (a *App) Attach(ctx context.Context, window *mygo.Window, tray *Tray, trayFailed bool) {
+	a.window, a.trayError = window, trayFailed
+	first := true
+	update := func() {
+		snap := a.store.Snapshot()
+		if tray != nil {
+			tray.Sync(snap)
+		}
+		if first && snap.Ready && !snap.Busy {
+			first = false
+			if tray == nil || !snap.Prefs.StartMinimized || !snap.Prefs.Onboarded || snap.LoadFailed {
+				a.Show()
+			}
+		}
+	}
+	update()
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-a.store.Changes():
+				window.Update(update)
+			}
+		}
+	}()
+}
+
+func (a *App) Show() {
+	if a.window == nil {
+		return
+	}
+	a.window.Show()
+	if a.window.IsMinimized() {
+		a.window.Restore()
+	}
+	a.window.Focus()
+}
+
+func (a *App) View(c *native.Context) {
+	c.SetTheme(a.colors)
+	if a.exiting {
+		native.Column(c).Fill().AlignItems(native.Center).Justify(native.Center).Children(func() {
+			busyLine(c, "正在停止本机服务…")
+		})
+		return
+	}
+	snap := a.store.Snapshot()
+	if a.toast != "" {
+		c.Toast(a.toast)
+		a.toast = ""
+	}
+	if !snap.Busy && a.form.submitted && snap.Revision > a.form.submittedAt {
+		a.form.submitted = false
+		if snap.Prefs.Onboarded && !snap.Notice.Error {
+			a.editingRole = false
+			a.form = connectionForm{}
+			a.page = nodesPage
+			a.tasks = tasksView{}
+			a.integrations = integrationsView{}
+		}
+	}
+	switch {
+	case !snap.Ready:
+		native.Column(c).Fill().AlignItems(native.Center).Justify(native.Center).Children(func() {
+			busyLine(c, "正在读取配置…")
+		})
+	case snap.LoadFailed:
+		native.Column(c).Fill().Padding(32).Gap(theme.Gap).Children(func() {
+			a.brand(c, 40)
+			heading(c, "无法读取配置")
+			banner(c, snap.Notice.Message, bad)
+			if secondary(c, "重新读取", snap.Busy) {
+				a.store.RetryLoad()
+			}
+		})
+	case !snap.Prefs.Onboarded || a.editingRole:
+		a.onboarding(c, snap)
+	default:
+		a.shell(c, snap)
+	}
+	a.confirmDialog(c)
+}
+
+func (a *App) brand(c *native.Context, size float32) {
+	native.Row(c).Gap(theme.Space2).Children(func() {
+		if a.mark != nil {
+			native.Image(c, a.mark).Size(size, size)
+		}
+		native.Text(c, "Banyan").FontSize(23).FontWeight(700).TextColor(theme.Trunk)
+	})
+}
+
+func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
+	width, _ := c.Size()
+	navWidth := float32(208)
+	if width < 980 {
+		navWidth = 164
+	}
+	if !a.confirmOpen && !a.pairOpen && !a.tasks.form.open {
+		for _, item := range navigation {
+			if c.Shortcut(native.Cmd, item.key) {
+				a.navigate(item.page, snap)
+			}
+		}
+		if c.Shortcut(native.Cmd, native.KeyN) && snap.Connection == state.Connected && !snap.Submitting {
+			a.openTask(snap, "")
+		}
+	}
+	online, running := snap.OnlineAndRunning()
+	native.Row(c).Fill().AlignItems(native.Stretch).Children(func() {
+		native.Column(c.Key("sidebar")).Width(navWidth).Shrink(0).Gap(theme.Space2).Padding(theme.Gap, theme.Space3).
+			Background(theme.SidebarBg).Children(func() {
+			a.brand(c, 34)
+			muted(c, modeLabel(snap.Prefs.Mode)).Padding(0, theme.Space2)
+			native.Box(c).Height(theme.Space1)
+			for _, item := range navigation {
+				selected := a.page == item.page
+				button := rowButton(c.Key(item.page), string(item.page), false).MinHeight(42).Gap(theme.Space2).Selected(selected)
+				bg, ink, accent := theme.SidebarBg, theme.Muted, theme.SidebarBg
+				if selected {
+					bg, ink, accent = theme.SageTint, theme.Trunk, theme.Forest
+				} else if button.Hovered() {
+					bg, ink = theme.SurfaceHover, theme.Ink
+					accent = bg
+				}
+				button.Background(button.AnimateColor("nav", bg, interaction)).TextColor(ink).Children(func() {
+					native.Box(c).Width(3).Height(24).Shrink(0).Radius(2).Background(accent)
+					native.Icon(c, item.icon).Size(16, 16).Shrink(0)
+					native.Text(c, string(item.page)).FontSize(theme.Small).FontWeight(550).Shrink(0)
+					native.Box(c).Grow(1).MinWidth(0)
+					var count int
+					switch item.page {
+					case nodesPage:
+						count = online
+					case jobsPage:
+						count = running
+					}
+					if item.page == nodesPage || item.page == jobsPage {
+						native.Text(c, fmt.Sprint(count)).Font(theme.Mono).FontSize(11).
+							Shrink(0).Padding(2, 5).Background(theme.Page).Radius(theme.Badge)
+					}
+					native.Box(c).Width(1).Shrink(0)
+				})
+				if button.Clicked() {
+					a.navigate(item.page, snap)
+					c.Invalidate()
+				}
+			}
+			native.Box(c).Grow(1)
+			status, colors := connectionStatus(snap)
+			if snap.Connection == state.Disconnected || snap.AuthFailed {
+				hint := "重新检查主机连接"
+				if snap.AuthFailed {
+					hint = "更新连接凭据"
+				}
+				button := rowButton(c.Key("connection-status"), "重新连接", snap.Busy || snap.Submitting).
+					Gap(4).Tooltip(hint)
+				button.Children(func() {
+					statusPill(c, status, colors)
+					native.Icon(c, iconArrow).Size(14, 14).TextColor(theme.Muted)
+				})
+				if button.Clicked() {
+					if snap.AuthFailed {
+						a.editConnection(snap, true)
+					} else {
+						a.navigate(settingsPage, snap)
+						a.settings.testing = true
+						a.store.TestHubConnection()
+					}
+					c.Invalidate()
+				}
+			} else {
+				native.Row(c).Gap(theme.Space1).AlignItems(native.Center).Children(func() {
+					statusPill(c, status, colors)
+					if snap.Connection == state.Connecting {
+						native.Spinner(c).Size(14, 14).TextColor(theme.Forest).Label(status)
+					}
+				})
+			}
+		})
+		native.Box(c).Width(1).FillHeight().Shrink(0).Background(theme.Line)
+		native.Scroll(c.Key(a.page)).Grow(1).MinWidth(0).Children(func() {
+			native.Column(c).FillWidth().MaxWidth(theme.ContentMax).AlignSelf(native.Center).
+				Padding(24).Gap(theme.Space4).Children(func() {
+				if snap.ConnectionError != "" {
+					if snap.AuthFailed {
+						native.Row(c.Key("reconnect")).FillWidth().Gap(theme.Space2).AlignItems(native.Center).
+							Padding(theme.Space2, theme.Space3).Background(bad.background).Radius(theme.Control).Children(func() {
+							text(c, snap.ConnectionError).Grow(1).MinWidth(0).TextColor(bad.foreground)
+							if secondary(c, "重新连接", snap.Busy || snap.Submitting) {
+								a.editConnection(snap, true)
+								c.Invalidate()
+							}
+						})
+					} else {
+						banner(c, snap.ConnectionError, bad)
+					}
+					if !snap.LastSuccess.IsZero() {
+						muted(c, "上次连接  "+snap.LastSuccess.Local().Format("01-02 15:04:05"))
+					}
+				}
+				if a.trayError {
+					banner(c, "系统托盘不可用，关闭窗口将退出 Banyan。", caution)
+				}
+				colors := good
+				if snap.Notice.Error {
+					colors = bad
+				}
+				if !a.pairOpen {
+					banner(c, snap.Notice.Message, colors)
+				}
+				switch a.page {
+				case nodesPage:
+					a.nodes(c, snap)
+				case jobsPage:
+					a.jobs(c, snap)
+				case pluginsPage:
+					a.plugins(c, snap)
+				case settingsPage:
+					a.settingsPage(c, snap)
+				}
+			})
+		})
+	})
+	a.pairDialog(c, snap)
+	if a.page == jobsPage {
+		a.newTaskDialog(c, snap)
+	}
+}
+
+func connectionStatus(snap state.AppSnapshot) (string, tone) {
+	switch {
+	case snap.AuthFailed:
+		return "鉴权失效", bad
+	case snap.Connection == state.Connected:
+		return "主机已连接", good
+	case snap.Connection == state.Connecting:
+		return "正在连接主机", caution
+	default:
+		return "主机未连接", bad
+	}
+}
+
+func (a *App) navigate(next page, snap state.AppSnapshot) {
+	if a.page == next {
+		return
+	}
+	a.page = next
+	switch next {
+	case settingsPage:
+		a.settings = newSettingsForm(snap)
+	case pluginsPage:
+		if !a.integrations.started {
+			a.integrations.started = true
+			a.store.CheckDoctor()
+			a.store.RefreshMCP()
+		}
+	}
+}
+
+func (a *App) openTask(snap state.AppSnapshot, target string) {
+	if snap.Connection != state.Connected || snap.Submitting {
+		return
+	}
+	a.navigate(jobsPage, snap)
+	if a.tasks.form.kind == "" {
+		a.tasks.formRevision++
+		a.tasks.form = newTaskForm()
+	}
+	if target != "" {
+		a.store.SetTaskViewMode(state.TaskViewJobs)
+		a.tasks.form.target = target
+	}
+	a.tasks.form.open = true
+}
+
+func jobKind(kind string) string {
+	switch kind {
+	case protocol.Command:
+		return "命令任务"
+	case protocol.Pipeline:
+		return "流水线"
+	case protocol.RemoteCodex:
+		return "远程 Codex"
+	case protocol.PluginJob:
+		return "插件任务"
+	case protocol.SyncRepoJob:
+		return "仓库同步"
+	case protocol.TransferFilesJob:
+		return "文件传输"
+	default:
+		return "任务"
+	}
+}
+
+func jobStatus(status string) (string, tone) {
+	switch status {
+	case protocol.Dispatched:
+		return "已分派", neutral
+	case protocol.Running:
+		return "运行中", good
+	case protocol.Cancelling:
+		return "取消中", caution
+	case protocol.Succeeded:
+		return "已完成", good
+	case protocol.Failed:
+		return "失败", bad
+	case protocol.Cancelled:
+		return "已取消", neutral
+	default:
+		return "状态未知", neutral
+	}
+}
+
+func (a *App) confirm(title, body, button string, action func()) {
+	a.confirmOpen, a.confirmTitle, a.confirmBody, a.confirmButton, a.confirmAction = true, title, body, button, action
+	if a.window != nil {
+		a.window.Invalidate()
+	}
+}
+
+func (a *App) confirmDialog(c *native.Context) {
+	native.Modal(c.Key("confirmation"), &a.confirmOpen, func() {
+		native.Column(c).Width(400).Gap(theme.Space3).Children(func() {
+			subheading(c, a.confirmTitle)
+			text(c, a.confirmBody)
+			native.Row(c).Justify(native.End).Gap(theme.Space2).Children(func() {
+				if secondary(c, "返回", false) {
+					a.confirmOpen = false
+				}
+				if danger(c, a.confirmButton, false) {
+					a.confirmOpen = false
+					if a.confirmAction != nil {
+						a.confirmAction()
+					}
+				}
+			})
+		})
+	})
+}
+
+func (a *App) RequestExit() {
+	if a.exiting {
+		return
+	}
+	snap := a.store.Snapshot()
+	_, running := snap.OnlineAndRunning()
+	local, _ := snap.LocalNode()
+	if (snap.Runtime.HubRunning && running > 0) || local.Metrics.ActiveJobs > 0 {
+		a.Show()
+		a.confirm("退出 Banyan", "退出会停止本机托管服务，并中断正在执行的本机任务。", "退出 Banyan", a.beginExit)
+		return
+	}
+	a.beginExit()
+}
+
+func (a *App) beginExit() {
+	if a.exiting {
+		return
+	}
+	a.exiting = true
+	if a.window != nil {
+		a.window.Invalidate()
+	}
+	a.exit()
+}
+
+func remainingText(until time.Time) string {
+	seconds := max(0, int(time.Until(until).Seconds()+0.999))
+	return fmt.Sprintf("%02d:%02d", seconds/60, seconds%60)
+}

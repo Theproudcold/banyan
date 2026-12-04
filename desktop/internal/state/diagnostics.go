@@ -1,0 +1,204 @@
+package state
+
+import (
+	"encoding/json"
+	"log"
+	"net/url"
+	"os"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"banyan/desktop/internal/host"
+	"banyan/internal/config"
+	"banyan/internal/logclean"
+	"banyan/internal/version"
+)
+
+const (
+	diagnosticLogLimit = 100
+	diagnosticLogBytes = 2048
+	redacted           = "［凭据已隐藏］"
+)
+
+var (
+	credentialLabel = regexp.MustCompile(`(?i)([\w.-]*token|api[_-]?key|password|secret|配对码)["']?\s*[:=：]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;&<>]+)`)
+	credentialFlag  = regexp.MustCompile(`(?i)(--(?:[\w.-]*token|api[_-]?key|password|secret))\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;&<>]+)`)
+	authHeader      = regexp.MustCompile(`(?i)(?:\bauthorization["']?\s*[:=]\s*(?:(?:bearer|basic)[ \t]+)?|\b(?:bearer|basic)[ \t]+)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"',;&<>]+)`)
+	generatedToken  = regexp.MustCompile(`(?i)[a-f0-9]{64,}`)
+	urlUserinfo     = regexp.MustCompile(`(://)[^/\s"'<>]+@`)
+)
+
+type diagnosticEntry struct {
+	At   time.Time `json:"时间"`
+	Text string    `json:"内容"`
+}
+
+type diagnosticLog struct {
+	mu          sync.Mutex
+	entries     [diagnosticLogLimit]diagnosticEntry
+	next, count int
+	secrets     map[string]struct{}
+	replacer    *strings.Replacer
+}
+
+func (l *diagnosticLog) rememberConfig(cfg config.Config) {
+	tokens := make([]string, 0, 1+len(cfg.WorkerTokens))
+	tokens = append(tokens, cfg.Token)
+	for _, token := range cfg.WorkerTokens {
+		tokens = append(tokens, token)
+	}
+	l.remember(tokens...)
+}
+
+func (l *diagnosticLog) remember(values ...string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		quoted := strconv.Quote(value)
+		ascii := strconv.QuoteToASCII(value)
+		jsonValue, _ := json.Marshal(value)
+		for _, variant := range []string{value, strings.TrimSpace(value), quoted[1 : len(quoted)-1],
+			ascii[1 : len(ascii)-1], string(jsonValue[1 : len(jsonValue)-1]), url.QueryEscape(value), url.PathEscape(value)} {
+			if _, known := l.secrets[variant]; known || variant == "" {
+				continue
+			}
+			if l.secrets == nil {
+				l.secrets = make(map[string]struct{})
+			}
+			l.secrets[variant] = struct{}{}
+			l.replacer = nil
+		}
+	}
+}
+
+func (l *diagnosticLog) redactLocked(text string) string {
+	if l.replacer == nil && len(l.secrets) > 0 {
+		secrets := make([]string, 0, len(l.secrets))
+		for secret := range l.secrets {
+			secrets = append(secrets, secret)
+		}
+		slices.SortFunc(secrets, func(a, b string) int { return len(b) - len(a) })
+		pairs := make([]string, 0, 2*len(secrets))
+		for _, secret := range secrets {
+			pairs = append(pairs, secret, redacted)
+		}
+		l.replacer = strings.NewReplacer(pairs...)
+	}
+	if l.replacer != nil {
+		text = l.replacer.Replace(text)
+	}
+	text = urlUserinfo.ReplaceAllString(text, "${1}"+redacted+"@")
+	text = authHeader.ReplaceAllString(text, redacted)
+	text = credentialLabel.ReplaceAllString(text, "${1}="+redacted)
+	text = credentialFlag.ReplaceAllString(text, "${1} "+redacted)
+	return generatedToken.ReplaceAllString(text, redacted)
+}
+
+func (l *diagnosticLog) redact(text string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.redactLocked(text)
+}
+
+type diagnosticWriter struct {
+	logs     *diagnosticLog
+	upstream *log.Logger
+}
+
+func (w diagnosticWriter) Write(raw []byte) (int, error) {
+	l := w.logs
+	l.mu.Lock()
+	clean := logclean.Limit(l.redactLocked(strings.TrimSpace(string(raw))), diagnosticLogBytes)
+	l.entries[l.next] = diagnosticEntry{time.Now(), clean}
+	l.next = (l.next + 1) % len(l.entries)
+	l.count = min(l.count+1, len(l.entries))
+	l.mu.Unlock()
+	w.upstream.Print(clean)
+	return len(raw), nil
+}
+
+func (l *diagnosticLog) recent() []diagnosticEntry {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entries := make([]diagnosticEntry, 0, l.count)
+	start := l.next - l.count + len(l.entries)
+	for i := range l.count {
+		entry := l.entries[(start+i)%len(l.entries)]
+		entry.Text = l.redactLocked(entry.Text)
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+type diagnosticMCP struct {
+	Client     string `json:"工具"`
+	Path       string `json:"配置路径"`
+	Exists     bool   `json:"配置存在"`
+	Configured bool   `json:"已接入"`
+	Matches    bool   `json:"匹配当前实例"`
+	ReadFailed bool   `json:"读取失败"`
+	Test       string `json:"连接测试"`
+	Online     int    `json:"测试时在线节点"`
+}
+
+// ExportDiagnostics 仅导出运维摘要，不读取任务产物或输出完整配置。
+func (s *AppStore) ExportDiagnostics() ([]byte, error) {
+	s.mu.RLock()
+	snap := s.snap
+	s.mu.RUnlock()
+	online, running := snap.OnlineAndRunning()
+	mode := map[host.Mode]string{host.Host: "作为主机", host.Worker: "作为副机", host.Control: "仅连接控制"}[snap.Prefs.Mode]
+	if mode == "" {
+		mode = "尚未设置"
+	}
+	connection := map[Connection]string{Connecting: "连接中", Connected: "已连接", Disconnected: "未连接"}[snap.Connection]
+	if snap.AuthFailed {
+		connection = "凭据失效"
+	}
+	doctor := snap.Doctor
+	if len(doctor.Tools) == 0 {
+		doctor = host.CheckEnvironment(s.ctx)
+	}
+	tools := make([]map[string]any, 0, len(doctor.Tools))
+	for _, tool := range doctor.Tools {
+		status := map[host.ToolHealth]string{host.ToolReady: "可用", host.ToolMissing: "未找到", host.ToolError: "运行异常"}[tool.Status]
+		tools = append(tools, map[string]any{"工具": s.logs.redact(tool.Name), "状态": status,
+			"已授权设备": tool.Authorized, "未授权设备": tool.Unauthorized})
+	}
+	exe, _ := os.Executable()
+	mcp := make([]diagnosticMCP, 0, 2)
+	for _, name := range []host.MCPClient{host.Antigravity, host.Codex} {
+		cached := snap.MCP[name]
+		status := host.InspectMCP(name, cached.Path, s.paths.Core, exe)
+		test := cached.Test.Stage
+		if test == "" {
+			test = "尚未测试"
+		}
+		mcp = append(mcp, diagnosticMCP{
+			Client: string(name), Path: s.logs.redact(status.Path), Exists: status.Exists, Configured: status.Configured,
+			Matches: status.Matches, ReadFailed: status.Error != "", Test: s.logs.redact(test), Online: cached.Test.OnlineNodes,
+		})
+	}
+	info := version.Current()
+	report := map[string]any{
+		"生成时间": time.Now(), "版本": info.Version, "平台": info.OS + "/" + info.Arch, "Go 版本": info.GoVersion,
+		"模式": mode, "连接": connection, "凭据": "已隐藏",
+		"配置路径": map[string]string{"内核": s.logs.redact(s.paths.Core), "桌面": s.logs.redact(s.paths.Desktop)},
+		"节点摘要": map[string]any{"总数": len(snap.Nodes), "在线": online, "运行中任务": running, "全部暂停": snap.Paused},
+		"本机健康": map[string]any{"主机运行": snap.Runtime.HubRunning, "本机执行运行": snap.Runtime.WorkerRunning,
+			"图形桌面可用": snap.Runtime.DesktopOK, "图形桌面提示": s.logs.redact(snap.Runtime.DesktopWarning)},
+		"环境体检": tools, "MCP 检测": mcp, "运行日志": s.logs.recent(),
+	}
+	raw, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(raw, '\n'), nil
+}
