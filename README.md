@@ -230,8 +230,11 @@ BANYAN_TOKEN = "替换为主机AdminToken"
 | `run_command` | 运行命令。用 `shell` 执行脚本，用 `stdin` 传入标准输入，用 `gui_exclusive` 独占图形会话。 |
 | `run_pipeline` | 按顺序执行 `steps`，遇到失败即停止，可先同步仓库。每步支持 `shell` 和 `stdin`，整条流水线支持 `gui_exclusive`。 |
 | `run_remote_agent` | 用 `agent` 指定执行工具，在隔离分支执行 `prompt` 并返回 Diff。 |
+| `run_agent_workflow` | 按顺序交接多个 Agent，或并行运行并对比各分支的 Diff。 |
 | `run_remote_codex` | 在 `repo_path` 对应的隔离分支执行 `prompt`，返回变更 Diff。 |
-| `job_inspect` | 列出、查看或取消任务与会话，读取运行中日志和产物，等待任务结束或后台服务就绪。 |
+| `job_inspect` | 列出、查看或取消任务、会话和工作流，读取日志和产物，等待任务结束或后台服务就绪。 |
+| `watchdog_inspect` | 查看任务健康状况和告警，可立即扫描、确认告警、取消任务或重试。 |
+| `router_control` | 查看路由状态、追溯线程与触发历史、手动发出事件，或暂停、恢复和关闭线程。 |
 | `transfer_files` | 向 Worker 的 `target_dir` 投递 Hub 文件、内联文件或补丁，可预检。 |
 | `fetch_files` | 浏览 Worker 目录（`list`）、读取文件（`read`，图片可原样返回）或拉取到 Hub 主机（`pull`）。 |
 
@@ -240,7 +243,7 @@ BANYAN_TOKEN = "替换为主机AdminToken"
 ### 长任务、会话与日志/图片产物
 
 - `run_command`、`run_pipeline`、`run_remote_agent` 和 `run_remote_codex` 支持 `timeout_sec`（1–86400 秒）。长任务可设置 `async: true`，取得 `job_id` 后用 `job_inspect` 和 `wait_sec`（1–120 秒）等待任务结束。任务仍在运行且已有日志时，返回 `live_tail`。
-- 相关调用可通过 `session_id`、`session_title` 归组，省略时由 Hub 自动归组。`job_inspect` 支持 `list: "jobs"` 或 `list: "sessions"`。按 `job_id` 或 `session_id` 查看详情，附加 `cancel: true` 可取消。
+- 相关调用可通过 `session_id`、`session_title` 归组，省略时由 Hub 自动归组。`job_inspect` 支持 `list: "jobs"`、`list: "sessions"` 和 `list: "workflows"`。按 `job_id`、`session_id` 或 `workflow_id` 查看详情，附加 `cancel: true` 可取消。
 - 运行中即可用 `tail: true` 和 `limit` 读取日志尾部。分页用 `offset` 和 `limit`，按 `next_offset` 续读。`grep` 可用于尾部或分页搜索。
 - 后台服务可通过 `async: true` 交给 Worker 运行，再用 `job_inspect` 传入 `job_id` 和 `wait_for_log` 或 `wait_for_port`（二选一）。前者按行匹配日志，支持正则，无效正则按原文搜索。后者探测 Worker 本机的 TCP 端口。默认等待 30 秒，就绪时返回 `ready: true` 及匹配行或端口，任务先结束或等到超时时返回 `ready: false`。
 - 指定产物时传 `artifact_id`，并提供 `job_id` 或 `node_id`。加 `raw: true` 取回完整 Diff 或图片，单个原始产物最大 16 MiB。
@@ -252,6 +255,29 @@ BANYAN_TOKEN = "替换为主机AdminToken"
 
 - `repo_path` 是 Hub 本机可访问的 Git 仓库路径。Worker 在独立分支执行，同仓并发时可使用额外的 worktree。沙箱默认为 `workspace-write`，也可选 `read-only` 或 `danger-full-access`，由所选适配器映射为 CLI 参数。
 - 原有 `run_remote_codex`、`codex_bin` 和 `codex_args` 仍可使用。
+
+### Agent 工作流与 Watchdog
+
+- `run_agent_workflow` 接收 `mode`、`repo_path` 和 `stages`。每步指定 `agent`，可覆盖工作流的 `prompt`，并指定模型和节点筛选条件。`relay` 按顺序传递 Git 改动，默认附上前一步摘要并在失败时停止。`fanout` 从同一快照并行执行，返回各分支结果以及多个分支都修改过的 `file_overlaps`。`max_parallel` 默认为阶段数，上限为 16。
+- 设置 `async: true` 可立即取得 `workflow_id`，再通过 `job_inspect` 的 `wait_sec` 等待结果。工作流的所有任务共享一个会话，可通过 `session_id` 指定。
+- Hub 的 `watchdog` 默认启用 `alert` 模式，`scan_interval_sec` 默认为 15 秒。`stall_timeout_sec`、`dispatch_timeout_sec` 和 `offline_grace_sec` 分别默认为 300、45 和 60 秒。`repeat_error_threshold` 默认是同一错误重复 5 次。用 `enabled: false` 停止定期扫描。可将 `action` 设置为 `cancel` 或 `retry`，重试受 `max_retries` 限制，每条任务链默认重试一次。
+- `watchdog_inspect` 默认读取状态和告警。传入 `scan: true` 立即扫描，或传入 `ack_alert_id` 确认告警。可同时传入 `action: "cancel"` 或 `action: "retry"` 干预对应任务。重试适用于 Hub 内存中仍保留提交参数的命令和远程 Agent 任务。
+
+### 常驻路由器
+
+Hub 的 `router` 默认启用，可用 `enabled: false` 暂停。用 `repos` 将 `owner/repo` 映射到 Hub 上的 Git 仓库路径，用 `rules` 匹配来源、事件、仓库或提及，并配置 Agent 或 `relay`、`fanout` 工作流。`schedules` 中的正值 `interval_sec` 会定时发出 `schedule.tick`。
+
+快路径会去重并按规则过滤发件人、正则和线程冷却时间。活跃线程的后续事件直接交给原会话，在原节点可用时延续上一次任务的分支。新线程匹配规则后，可用 `semantic_filter: true` 启用慢路径语义判断。通过 `llm_base_url`、`llm_model` 和 `llm_api_key_env` 连接 OpenAI 兼容服务。
+
+| 触发入口 | 请求与认证 |
+| --- | --- |
+| `POST /api/triggers` | 使用 Hub Admin Bearer Token，提交包含 `source` 和 `event_type` 的 JSON，可用 `thread_ref` 关联上下文。 |
+| `POST /api/triggers/github` | 配置 `github_webhook_secret`，由 GitHub 通过 `X-Hub-Signature-256` 签名。Issue、PR、评论和关联的检查共用线程。 |
+| `POST /api/triggers/im` | 支持 Banyan、Slack Events、飞书/Lark v2 和钉钉 JSON。配置 `im_webhook_secret`，由转发端对原始请求体签名，并发送 `X-Banyan-Signature-256`。 |
+
+两个 Webhook 也接受 Admin Bearer Token。HMAC 签名格式为 `sha256=<hex>`。未配置密钥时，必须使用 Admin Bearer Token。请求体上限为 1 MiB，成功派发返回 HTTP 202，过滤、去重和暂停返回 HTTP 200。
+
+`router_control` 的 `status` 查看状态，`threads` 和 `triggers` 支持筛选，`thread` 按 `thread_ref` 追溯触发、会话、任务和产物。`emit` 接收 `event`，`set_thread_state` 可将指定线程设为 `active`、`paused` 或 `closed`。
 
 ### 文件与补丁投递（`transfer_files`）
 
