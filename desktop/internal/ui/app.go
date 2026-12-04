@@ -105,7 +105,7 @@ func (a *App) Show() {
 func (a *App) View(c *native.Context) {
 	c.SetTheme(a.colors)
 	if a.exiting {
-		native.Column(c).Fill().AlignItems(native.Center).Justify(native.Center).Children(func() {
+		native.Column(c).Fill().DragWindow().AlignItems(native.Center).Justify(native.Center).Children(func() {
 			busyLine(c, "正在停止本机服务…")
 		})
 		return
@@ -127,11 +127,12 @@ func (a *App) View(c *native.Context) {
 	}
 	switch {
 	case !snap.Ready:
-		native.Column(c).Fill().AlignItems(native.Center).Justify(native.Center).Children(func() {
+		native.Column(c).Fill().DragWindow().AlignItems(native.Center).Justify(native.Center).Children(func() {
 			busyLine(c, "正在读取配置…")
 		})
 	case snap.LoadFailed:
-		native.Column(c).Fill().Padding(32).Gap(theme.Gap).Children(func() {
+		bar := c.TitleBar()
+		native.Column(c).Fill().DragWindow().Padding(max(bar.Height, bar.Bottom, 32), 32, 32, 32).Gap(theme.Gap).Children(func() {
 			a.brand(c, 40)
 			heading(c, "无法读取配置")
 			banner(c, snap.Notice.Message, bad)
@@ -156,8 +157,22 @@ func (a *App) brand(c *native.Context, size float32) {
 	})
 }
 
+func windowChromeTop(bar native.TitleBar) (dragHeight, contentTop float32) {
+	h := max(bar.Height, bar.Bottom)
+	if h > 0 {
+		return h, theme.Space2
+	}
+	return theme.Gap, theme.Space1
+}
+
 func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 	width, _ := c.Size()
+	bar := c.TitleBar()
+	dragHeight, contentTop := windowChromeTop(bar)
+	sidebarTop := float32(theme.Gap)
+	if bar.Left > 0 {
+		sidebarTop = max(bar.Bottom, bar.Height) + theme.Space3
+	}
 	navWidth := float32(208)
 	if width < 980 {
 		navWidth = 164
@@ -174,8 +189,8 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 	}
 	online, running := snap.OnlineAndRunning()
 	native.Row(c).Fill().AlignItems(native.Stretch).Children(func() {
-		native.Column(c.Key("sidebar")).Width(navWidth).Shrink(0).Gap(theme.Space2).Padding(theme.Gap, theme.Space3).
-			Background(theme.SidebarBg).Children(func() {
+		native.Column(c.Key("sidebar")).Width(navWidth).Shrink(0).Gap(theme.Space2).
+			Padding(sidebarTop, theme.Space3, theme.Gap, theme.Space3).Background(theme.SidebarBg).DragWindow().Children(func() {
 			a.brand(c, 34)
 			muted(c, modeLabel(snap.Prefs.Mode)).Padding(0, theme.Space2)
 			native.Box(c).Height(theme.Space1)
@@ -201,7 +216,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 					case jobsPage:
 						count = running
 					}
-					if item.page == nodesPage || item.page == jobsPage {
+					if item.page == nodesPage || (item.page == jobsPage && running > 0) {
 						native.Text(c, fmt.Sprint(count)).Font(theme.Mono).FontSize(11).
 							Shrink(0).Padding(2, 5).Background(theme.Page).Radius(theme.Badge)
 					}
@@ -220,7 +235,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 					hint = "更新连接凭据"
 				}
 				button := rowButton(c.Key("connection-status"), "重新连接", snap.Busy || snap.Submitting).
-					Gap(4).Tooltip(hint)
+					Shrink(0).Gap(4).Tooltip(hint)
 				button.Children(func() {
 					statusPill(c, status, colors)
 					native.Icon(c, iconArrow).Size(14, 14).TextColor(theme.Muted)
@@ -236,7 +251,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 					c.Invalidate()
 				}
 			} else {
-				native.Row(c).Gap(theme.Space1).AlignItems(native.Center).Children(func() {
+				native.Row(c).Shrink(0).Gap(theme.Space1).AlignItems(native.Center).Children(func() {
 					statusPill(c, status, colors)
 					if snap.Connection == state.Connecting {
 						native.Spinner(c).Size(14, 14).TextColor(theme.Forest).Label(status)
@@ -245,46 +260,49 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 			}
 		})
 		native.Box(c).Width(1).FillHeight().Shrink(0).Background(theme.Line)
-		native.Scroll(c.Key(a.page)).Grow(1).MinWidth(0).Children(func() {
-			native.Column(c).FillWidth().MaxWidth(theme.ContentMax).AlignSelf(native.Center).
-				Padding(24).Gap(theme.Space4).Children(func() {
-				if snap.ConnectionError != "" {
-					if snap.AuthFailed {
-						native.Row(c.Key("reconnect")).FillWidth().Gap(theme.Space2).AlignItems(native.Center).
-							Padding(theme.Space2, theme.Space3).Background(bad.background).Radius(theme.Control).Children(func() {
-							text(c, snap.ConnectionError).Grow(1).MinWidth(0).TextColor(bad.foreground)
-							if secondary(c, "重新连接", snap.Busy || snap.Submitting) {
-								a.editConnection(snap, true)
-								c.Invalidate()
-							}
-						})
-					} else {
-						banner(c, snap.ConnectionError, bad)
+		native.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
+			native.Box(c.Key("window-drag")).FillWidth().Height(dragHeight).Shrink(0).DragWindow()
+			native.Scroll(c.Key(a.page)).Grow(1).FillWidth().MinWidth(0).Children(func() {
+				native.Column(c).FillWidth().MaxWidth(theme.ContentMax).AlignSelf(native.Center).
+					Padding(contentTop, 24, 24, 24).Gap(theme.Space4).Children(func() {
+					if snap.ConnectionError != "" {
+						if snap.AuthFailed {
+							native.Row(c.Key("reconnect")).FillWidth().Gap(theme.Space2).AlignItems(native.Center).
+								Padding(theme.Space2, theme.Space3).Background(bad.background).Radius(theme.Control).Children(func() {
+								text(c, snap.ConnectionError).Grow(1).MinWidth(0).TextColor(bad.foreground)
+								if secondary(c, "重新连接", snap.Busy || snap.Submitting) {
+									a.editConnection(snap, true)
+									c.Invalidate()
+								}
+							})
+						} else {
+							banner(c, snap.ConnectionError, bad)
+						}
+						if !snap.LastSuccess.IsZero() {
+							muted(c, "上次连接  "+snap.LastSuccess.Local().Format("01-02 15:04:05"))
+						}
 					}
-					if !snap.LastSuccess.IsZero() {
-						muted(c, "上次连接  "+snap.LastSuccess.Local().Format("01-02 15:04:05"))
+					if a.trayError {
+						banner(c, "系统托盘不可用，关闭窗口将退出 Banyan。", caution)
 					}
-				}
-				if a.trayError {
-					banner(c, "系统托盘不可用，关闭窗口将退出 Banyan。", caution)
-				}
-				colors := good
-				if snap.Notice.Error {
-					colors = bad
-				}
-				if !a.pairOpen {
-					banner(c, snap.Notice.Message, colors)
-				}
-				switch a.page {
-				case nodesPage:
-					a.nodes(c, snap)
-				case jobsPage:
-					a.jobs(c, snap)
-				case pluginsPage:
-					a.plugins(c, snap)
-				case settingsPage:
-					a.settingsPage(c, snap)
-				}
+					colors := good
+					if snap.Notice.Error {
+						colors = bad
+					}
+					if !a.pairOpen {
+						banner(c, snap.Notice.Message, colors)
+					}
+					switch a.page {
+					case nodesPage:
+						a.nodes(c, snap)
+					case jobsPage:
+						a.jobs(c, snap)
+					case pluginsPage:
+						a.plugins(c, snap)
+					case settingsPage:
+						a.settingsPage(c, snap)
+					}
+				})
 			})
 		})
 	})

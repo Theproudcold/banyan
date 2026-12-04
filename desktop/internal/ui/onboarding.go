@@ -28,80 +28,84 @@ func (a *App) editConnection(snap state.AppSnapshot, reconnect bool) {
 }
 
 func (a *App) onboarding(c *native.Context, snap state.AppSnapshot) {
-	native.Scroll(c.Key("onboarding")).Fill().Children(func() {
-		native.Column(c).Width(820).MaxWidthPercent(100).AlignSelf(native.Center).
-			Gap(theme.Space4).Padding(28).Children(func() {
-			a.brand(c, 42)
-			if a.editingRole {
-				heading(c, "角色与连接")
-			} else {
-				heading(c, "这台电脑如何使用？")
-			}
-			if snap.Notice.Error {
-				banner(c, snap.Notice.Message, bad)
-			}
-			native.Row(c).AlignItems(native.Stretch).Gap(theme.Space3).Children(func() {
-				a.roleCard(c, snap, host.Host, "在这台电脑调度任务，也可执行任务")
-				a.roleCard(c, snap, host.Worker, "加入已有主机，在这台电脑执行任务")
-				a.roleCard(c, snap, host.Control, "查看设备和任务，远程控制主机")
-			})
-			if a.form.mode != "" {
-				card(c.Key(a.form.mode)).FillWidth().Children(func() {
-					if a.form.mode != host.Control {
-						field(c, "设备名称", "输入设备名称", &a.form.name, false)
+	dragHeight, contentTop := windowChromeTop(c.TitleBar())
+	native.Column(c).Fill().Children(func() {
+		native.Box(c.Key("onboarding-drag")).FillWidth().Height(dragHeight).Shrink(0).DragWindow()
+		native.Scroll(c.Key("onboarding")).Grow(1).FillWidth().Children(func() {
+			native.Column(c).Width(820).MaxWidthPercent(100).AlignSelf(native.Center).
+				Gap(theme.Space4).Padding(contentTop+4, 28, 28, 28).Children(func() {
+				a.brand(c, 42)
+				if a.editingRole {
+					heading(c, "角色与连接")
+				} else {
+					heading(c, "这台电脑如何使用？")
+				}
+				if snap.Notice.Error {
+					banner(c, snap.Notice.Message, bad)
+				}
+				native.Row(c).AlignItems(native.Stretch).Gap(theme.Space3).Children(func() {
+					a.roleCard(c, snap, host.Host, "在这台电脑调度并执行任务")
+					a.roleCard(c, snap, host.Worker, "加入已有主机，分担任务执行")
+					a.roleCard(c, snap, host.Control, "查看设备与任务，远程控制主机")
+				})
+				if a.form.mode != "" {
+					card(c.Key(a.form.mode)).FillWidth().Children(func() {
+						if a.form.mode != host.Control {
+							field(c, "设备名称", "输入设备名称", &a.form.name, false)
+						}
+						if a.form.mode == host.Host {
+							native.Row(c).AlignItems(native.Center).Gap(theme.Space3).Children(func() {
+								text(c, "同时启用本机执行").Grow(1)
+								native.Switch(c, &a.form.localWorker).Label("同时启用本机执行").Disabled(snap.Busy)
+							})
+							native.Collapsible(c, "高级：修改监听地址", &a.form.advanced, func() {
+								field(c, "监听地址", "0.0.0.0:7788", &a.form.listen, false)
+							})
+						} else {
+							a.remoteFields(c, snap)
+						}
+					})
+				}
+				native.Row(c).Justify(native.End).Gap(theme.Space2).Children(func() {
+					if a.editingRole && secondary(c, "返回", snap.Busy) {
+						a.store.StopDiscovery()
+						a.editingRole = false
+						c.Invalidate()
 					}
-					if a.form.mode == host.Host {
-						native.Row(c).AlignItems(native.Center).Gap(theme.Space3).Children(func() {
-							text(c, "同时启用本机执行").Grow(1)
-							native.Switch(c, &a.form.localWorker).Label("同时启用本机执行").Disabled(snap.Busy)
-						})
-						native.Collapsible(c, "高级：修改监听地址", &a.form.advanced, func() {
-							field(c, "监听地址", "0.0.0.0:7788", &a.form.listen, false)
-						})
-					} else {
-						a.remoteFields(c, snap)
+					label := "继续"
+					switch a.form.mode {
+					case host.Host:
+						label = "启动主机"
+					case host.Worker:
+						label = "加入主机"
+					case host.Control:
+						label = "连接主机"
+					}
+					if snap.Busy {
+						busyLine(c, "正在连接…")
+					}
+					invalid := a.form.mode == "" || a.form.mode != host.Control && strings.TrimSpace(a.form.name) == ""
+					if action(c, label, iconArrow, true, snap.Busy || invalid) {
+						submit := func() {
+							input := state.ConnectionInput{
+								Mode: a.form.mode, NodeName: a.form.name, ListenAddr: a.form.listen,
+								Address: a.form.address, LocalWorker: a.form.localWorker, UseSaved: a.form.useSaved,
+							}
+							if a.form.manualToken {
+								input.Token = a.form.token
+							} else {
+								input.Code = a.form.code
+							}
+							a.form.submitted, a.form.submittedAt = true, snap.Revision
+							a.store.Connect(input)
+						}
+						if a.editingRole && (snap.Runtime.HubRunning || snap.Runtime.WorkerRunning) {
+							a.confirm("切换角色或连接", "切换后会重启本机服务，正在执行的本机任务将被取消。", "继续切换", submit)
+						} else {
+							submit()
+						}
 					}
 				})
-			}
-			native.Row(c).Justify(native.End).Gap(theme.Space2).Children(func() {
-				if a.editingRole && secondary(c, "返回", snap.Busy) {
-					a.store.StopDiscovery()
-					a.editingRole = false
-					c.Invalidate()
-				}
-				label := "继续"
-				switch a.form.mode {
-				case host.Host:
-					label = "启动主机"
-				case host.Worker:
-					label = "加入主机"
-				case host.Control:
-					label = "连接主机"
-				}
-				if snap.Busy {
-					busyLine(c, "正在连接…")
-				}
-				invalid := a.form.mode == "" || a.form.mode != host.Control && strings.TrimSpace(a.form.name) == ""
-				if action(c, label, iconArrow, true, snap.Busy || invalid) {
-					submit := func() {
-						input := state.ConnectionInput{
-							Mode: a.form.mode, NodeName: a.form.name, ListenAddr: a.form.listen,
-							Address: a.form.address, LocalWorker: a.form.localWorker, UseSaved: a.form.useSaved,
-						}
-						if a.form.manualToken {
-							input.Token = a.form.token
-						} else {
-							input.Code = a.form.code
-						}
-						a.form.submitted, a.form.submittedAt = true, snap.Revision
-						a.store.Connect(input)
-					}
-					if a.editingRole && (snap.Runtime.HubRunning || snap.Runtime.WorkerRunning) {
-						a.confirm("切换角色或连接", "切换后会重启本机服务，正在执行的本机任务将被取消。", "继续切换", submit)
-					} else {
-						submit()
-					}
-				}
 			})
 		})
 	})
@@ -204,10 +208,12 @@ func (a *App) remoteFields(c *native.Context, snap state.AppSnapshot) {
 	if a.form.manualToken {
 		label = "使用配对码"
 	}
-	if secondary(c, label, snap.Busy) {
-		a.form.manualToken = !a.form.manualToken
-		c.Invalidate()
-	}
+	native.Row(c).Justify(native.Start).Children(func() {
+		if secondary(c, label, snap.Busy) {
+			a.form.manualToken = !a.form.manualToken
+			c.Invalidate()
+		}
+	})
 	if a.form.useSaved && a.form.address == snap.HubURL &&
 		strings.TrimSpace(a.form.code) == "" && strings.TrimSpace(a.form.token) == "" {
 		muted(c, "留空将沿用已保存的连接凭据")

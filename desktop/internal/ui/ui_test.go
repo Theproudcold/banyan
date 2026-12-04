@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,6 +112,33 @@ func requireText(t *testing.T, tester *native.Tester, label string) {
 	}
 }
 
+func TestUnifiedTitleBarClearance(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	windows := native.TitleBar{Height: 32, Right: 138, Bottom: 32}
+	shell := shellTester(app, desktopFixture(), 1200, 820)
+	shell.SetTitleBar(windows)
+	if bounds, ok := shell.Find("添加设备"); !ok || bounds.Y < 32 {
+		t.Errorf("Windows add device button: found = %t, Y = %v, want Y >= 32", ok, bounds.Y)
+	}
+	if bounds, ok := shell.Find("Banyan"); !ok || bounds.Y >= 32 {
+		t.Errorf("Windows sidebar brand: found = %t, Y = %v, want Y < 32", ok, bounds.Y)
+	}
+
+	onboarding := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.colors)
+		app.onboarding(c, state.AppSnapshot{Ready: true})
+	}, 900, 740)
+	onboarding.SetTitleBar(windows)
+	if bounds, ok := onboarding.Find("Banyan"); !ok || bounds.Y < 32 {
+		t.Errorf("Windows onboarding brand: found = %t, Y = %v, want Y >= 32", ok, bounds.Y)
+	}
+
+	shell.SetTitleBar(native.TitleBar{Height: 38, Left: 78, Bottom: 28})
+	if bounds, ok := shell.Find("Banyan"); !ok || bounds.Y < 38 {
+		t.Errorf("macOS sidebar brand: found = %t, Y = %v, want Y >= 38", ok, bounds.Y)
+	}
+}
+
 func TestOnboardingRoleCard(t *testing.T) {
 	app := New(&state.AppStore{}, nil, nil)
 	app.form.mode = host.Worker
@@ -117,10 +146,21 @@ func TestOnboardingRoleCard(t *testing.T) {
 	tester := native.NewTester(func(c *native.Context) {
 		c.SetTheme(app.colors)
 		app.onboarding(c, snap)
-	}, 900, 740)
+	}, 1280, 740)
 	requireText(t, tester, "正在查找局域网中的主机")
+	for _, description := range []string{
+		"在这台电脑调度并执行任务", "加入已有主机，分担任务执行", "查看设备与任务，远程控制主机",
+	} {
+		if bounds, ok := tester.Find(description); !ok || bounds.H > 24 {
+			t.Errorf("role description %q: found = %t, height = %v, want one line", description, ok, bounds.H)
+		}
+	}
+	click(t, tester, "手动输入 Token")
+	requireText(t, tester, "Token")
+	click(t, tester, "使用配对码")
+	requireText(t, tester, "6 位配对码")
 	// Click the description, away from the role title and badge.
-	click(t, tester, "在这台电脑调度任务，也可执行任务")
+	click(t, tester, "在这台电脑调度并执行任务")
 	if app.form.mode != host.Host || app.form.name != snap.NodeName {
 		t.Fatalf("role card did not select the host: %+v", app.form)
 	}
@@ -186,6 +226,59 @@ func TestPairingCopyFeedback(t *testing.T) {
 	}
 	click(t, tester, "Linux 命令行加入")
 	requireText(t, tester, "复制加入命令")
+}
+
+func TestTaskNavigationBadge(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	app.page = jobsPage
+	snap := desktopFixture()
+	snap.TaskViewMode = state.TaskViewSessions
+	idle := shellTester(app, snap, 1200, 820)
+	if labels := idle.Texts(); slices.Contains(labels, "0") || !slices.Contains(labels, "2") {
+		t.Fatalf("idle task and online device badges: %v", labels)
+	}
+	snap.Nodes[0].Metrics.ActiveJobs = 3
+	running := shellTester(app, snap, 1200, 820)
+	if labels := running.Texts(); !slices.Contains(labels, "3") || !slices.Contains(labels, "2") {
+		t.Fatalf("active task and online device badges: %v", labels)
+	}
+}
+
+func TestCommandSummaryFormattingAndSearch(t *testing.T) {
+	commands := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"/c", " echo\tsession-auto-ok\n\x00 "}, "cmd /c echo session-auto-ok"},
+		{[]string{"/c", "echo " + strings.Repeat("验", 100)}, "cmd /c echo " + strings.Repeat("验", 67) + "…"},
+		{nil, "cmd"},
+	}
+	for _, tc := range commands {
+		job := protocol.JobRecord{Request: protocol.JobRequest{Kind: protocol.Command, Command: "cmd", Args: tc.args}}
+		if got := state.JobCommandSummary(job); got != tc.want {
+			t.Errorf("command summary = %q, want %q", got, tc.want)
+		}
+		if got := sessionCallTitle(job); got != tc.want {
+			t.Errorf("execution title = %q, want %q", got, tc.want)
+		}
+	}
+	snap := desktopFixture()
+	snap.TaskViewMode = state.TaskViewJobs
+	snap.Jobs = []state.Job{
+		{ID: firstFixtureJob, NodeID: "runner", Kind: protocol.Command, Command: "cmd", CommandSummary: commands[0].want, Status: protocol.Succeeded},
+		{ID: secondFixtureJob, NodeID: "runner", Kind: protocol.Command, Command: "cmd", CommandSummary: "cmd /c echo other-workspace-ok", Status: protocol.Succeeded},
+	}
+	app := New(&state.AppStore{}, nil, nil)
+	app.page = jobsPage
+	tester := shellTester(app, snap, 1200, 820)
+	requireText(t, tester, "cmd /c echo session-auto-ok，已完成")
+	requireText(t, tester, "cmd /c echo other-workspace-ok，已完成")
+	click(t, tester, "搜索任务")
+	tester.Type("session-auto-ok")
+	requireText(t, tester, "cmd /c echo session-auto-ok，已完成")
+	if tester.HasText("cmd /c echo other-workspace-ok") {
+		t.Fatal("argument search left a nonmatching command visible")
+	}
 }
 
 func TestJobsSplitTabsAndSearch(t *testing.T) {

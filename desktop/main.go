@@ -125,8 +125,10 @@ func runGUI(paths host.Paths) error {
 		window := mygo.NewWindow(mygo.WindowOptions{
 			Title: "Banyan", Width: bounds.Width, Height: bounds.Height, Position: position, Maximized: bounds.Maximized,
 			MinWidth: host.MinWindowWidth, MinHeight: host.MinWindowHeight,
+			TitleBarStyle:   mygo.TitleBarHiddenInset,
 			BackgroundColor: theme.PageHex, Hidden: true, Content: native.View(app.View),
 		})
+		window.SetWindowButtonsTheme(mygo.ThemeLight)
 		saveWindow = trackWindow(window, store, bounds)
 		if err := window.SetIcon(assets.AppIcon); err != nil {
 			logger.Printf("应用图标加载失败：%v", err)

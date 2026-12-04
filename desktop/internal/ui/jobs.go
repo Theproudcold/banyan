@@ -120,6 +120,8 @@ func (a *App) jobs(c *native.Context, snap state.AppSnapshot) {
 		tasks.pendingClipboard = ""
 	}
 	width, height := c.Size()
+	dragHeight, contentTop := windowChromeTop(c.TitleBar())
+	availableHeight := height - max(0, dragHeight+contentTop-24)
 	narrow := width < 980
 	filters := func() {
 		nodeID, status, filter, extra := snap.JobFilter.NodeID, snap.JobFilter.Status, a.store.FilterJobs, jobExtraStatuses
@@ -175,14 +177,14 @@ func (a *App) jobs(c *native.Context, snap state.AppSnapshot) {
 			}
 			detail(c, snap)
 		} else {
-			list(c, snap, max(260, height-240))
+			list(c, snap, max(260, availableHeight-240))
 		}
 		return
 	}
 	if tasks.splitWidth == 0 {
 		tasks.splitWidth = 300
 	}
-	paneHeight := max(300, height-138)
+	paneHeight := max(300, availableHeight-138)
 	native.Split(c.Key("job-split"), &tasks.splitWidth, func() {
 		native.Column(c.Key("task-list")).Fill().MinWidth(0).Padding(0, theme.Space2, 0, 0).Gap(theme.Space2).Children(func() {
 			list(c, snap, max(200, paneHeight-68))
@@ -199,7 +201,8 @@ func (a *App) jobList(c *native.Context, snap state.AppSnapshot, height float32)
 	if query := strings.ToLower(strings.TrimSpace(a.tasks.query)); query != "" {
 		jobs = nil
 		for _, job := range snap.Jobs {
-			searchable := strings.Join([]string{jobTitle(job.Kind, job.Command), job.Command, nodeName(snap, job.NodeID), job.NodeID}, "\n")
+			title := cmp.Or(job.CommandSummary, jobTitle(job.Kind, job.Command))
+			searchable := strings.Join([]string{title, job.Command, nodeName(snap, job.NodeID), job.NodeID}, "\n")
 			if strings.Contains(strings.ToLower(searchable), query) {
 				jobs = append(jobs, job)
 			}
@@ -222,7 +225,7 @@ func (a *App) jobList(c *native.Context, snap state.AppSnapshot, height float32)
 				focus := -1
 				for i, job := range jobs {
 					label, colors := jobStatus(job.Status)
-					title := jobTitle(job.Kind, job.Command)
+					title := cmp.Or(job.CommandSummary, jobTitle(job.Kind, job.Command))
 					selected := job.ID == snap.SelectedJobID
 					entry := rowButton(c.Key(job.ID), title+"，"+label, false).Height(64).Gap(theme.Space2).
 						Padding(theme.Space2).Selected(selected)
