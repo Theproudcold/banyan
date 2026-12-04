@@ -94,3 +94,7 @@ BANYAN_TOKEN = "替换为主电脑Token"
 - 在专用 Runner 的已登录、已解锁桌面会话启动 `banyan worker`。Windows 服务的 Session 0、锁屏或断开的会话会显示桌面不可用。先看面板中的桌面状态，再提交 GUI 任务。
 - 无头副机可用 HDMI dummy plug 保持显示器识别和分辨率。Windows 会话仍需解锁。
 - RustDesk 适合登录和维护。可配 Sunshine 与 Moonlight 做低延迟画面预览。连接到同一桌面会话，GUI 任务运行时避免手动操作鼠标或键盘。
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
