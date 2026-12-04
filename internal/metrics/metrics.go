@@ -18,13 +18,7 @@ func (c *Collector) Collect() protocol.NodeMetrics {
 	defer c.mu.Unlock()
 
 	metrics := sampleMemory()
-	total, idle := cpuTimes()
-	if total > c.total && idle >= c.idle && idle-c.idle <= total-c.total {
-		metrics.CPUPercent = 100 * float64((total-c.total)-(idle-c.idle)) / float64(total-c.total)
-	}
-	if total > 0 {
-		c.total, c.idle = total, idle
-	}
+	metrics.CPUPercent = c.sampleCPU()
 	metrics.InteractiveDesktopOK, metrics.DesktopWarning = interactiveDesktop()
 	return metrics
 }

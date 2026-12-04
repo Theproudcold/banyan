@@ -86,6 +86,13 @@ func selectNode(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector, g
 			}
 		}
 		score := loadScore(node.Metrics) + penalty
+		// Rank idle GUI runners first even when their general-purpose load is high.
+		if found && gui && node.Metrics.GUIBusy != best.Metrics.GUIBusy {
+			if !node.Metrics.GUIBusy {
+				best, bestScore = node, score
+			}
+			continue
+		}
 		if !found || score < bestScore || (score == bestScore && node.NodeID < best.NodeID) {
 			best, bestScore, found = node, score, true
 		}
@@ -119,6 +126,8 @@ func ineligible(node protocol.NodeInfo, selector protocol.ScheduleSelector, gui 
 		return "no interactive desktop"
 	case selector.OS != "" && selector.OS != node.OS:
 		return "OS does not match " + selector.OS
+	case node.MaxConcurrentJobs > 0 && node.Metrics.ActiveJobs >= node.MaxConcurrentJobs:
+		return fmt.Sprintf("at max concurrency (%d/%d)", node.Metrics.ActiveJobs, node.MaxConcurrentJobs)
 	}
 	for _, capability := range selector.RequireCaps {
 		if !slices.Contains(node.Capabilities, capability) {

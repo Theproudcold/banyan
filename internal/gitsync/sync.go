@@ -2,6 +2,7 @@
 package gitsync
 
 import (
+	"banyan/internal/procutil"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"os"
 	"os/exec"
 	"path"
@@ -19,8 +21,10 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"banyan/internal/protocol"
 )
@@ -72,6 +76,10 @@ func PrepareSnapshotContext(ctx context.Context, repoPath string, includeOverlay
 
 // AddBundle includes a compressed local history only when the worker needs it.
 func AddBundle(ctx context.Context, repoPath string, payload *SyncPayload) error {
+	return AddIncrementalBundle(ctx, repoPath, payload, nil)
+}
+
+func AddIncrementalBundle(ctx context.Context, repoPath string, payload *SyncPayload, knownCommits []string) error {
 	dir, err := repositoryRoot(ctx, repoPath)
 	if err != nil {
 		return err
@@ -79,7 +87,27 @@ func AddBundle(ctx context.Context, repoPath string, payload *SyncPayload) error
 	if repoID(dir) != payload.RepoID {
 		return errors.New("repository path changed while preparing the snapshot")
 	}
-	bundle, err := git(ctx, dir, nil, "", "bundle", "create", "-", "HEAD")
+	args := []string{"bundle", "create", "-", "HEAD"}
+	var bundle []byte
+	if candidates := validCommits(slices.Values(knownCommits)); len(candidates) > 0 {
+		input := []byte(strings.Join(candidates, "\n") + "\n")
+		objects, checkErr := git(ctx, dir, input, "", "cat-file", "--batch-check=%(objectname) %(objecttype)")
+		if checkErr == nil {
+			bases := slices.Clone(args)
+			for line := range strings.SplitSeq(string(objects), "\n") {
+				hash, kind, _ := strings.Cut(strings.TrimSpace(line), " ")
+				if kind == "commit" && hash != payload.HEAD && slices.Contains(candidates, hash) {
+					bases = append(bases, "^"+hash)
+				}
+			}
+			if len(bases) > len(args) {
+				bundle, err = git(ctx, dir, nil, "", bases...)
+			}
+		}
+	}
+	if len(bundle) == 0 || err != nil {
+		bundle, err = git(ctx, dir, nil, "", args...)
+	}
 	if err != nil {
 		return err
 	}
@@ -174,10 +202,22 @@ func snapshotHash(payload *SyncPayload) (string, error) {
 }
 
 type Manager struct {
-	root string
+	root         string
+	maxWorktrees int
 }
 
 func NewManager(workspaceRoot string) (*Manager, error) {
+	return NewManagerWithWorktrees(workspaceRoot, 0)
+}
+
+// NewManagerWithWorktrees uses four extra slots when maxWorktrees is zero.
+func NewManagerWithWorktrees(workspaceRoot string, maxWorktrees int) (*Manager, error) {
+	if maxWorktrees < 0 {
+		return nil, errors.New("max_worktrees_per_repo must be non-negative")
+	}
+	if maxWorktrees == 0 {
+		maxWorktrees = 4
+	}
 	root, err := filepath.Abs(workspaceRoot)
 	if err != nil {
 		return nil, err
@@ -185,13 +225,18 @@ func NewManager(workspaceRoot string) (*Manager, error) {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, err
 	}
-	return &Manager{root: root}, nil
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
+	return &Manager{root: root, maxWorktrees: maxWorktrees}, nil
 }
 
 type Workspace struct {
 	Dir       string
 	Branch    string
 	Unchanged bool
+	gitDir    string
 	lease     *os.File
 	once      sync.Once
 }
@@ -218,6 +263,41 @@ func (manager *Manager) HasHEAD(ctx context.Context, id, head string) (bool, err
 	return hasCommit(ctx, dir, head), ctx.Err()
 }
 
+func (manager *Manager) ProbeHEAD(ctx context.Context, id, head string) (bool, []string, error) {
+	if !repoIDFormat.MatchString(id) || !commitFormat.MatchString(head) {
+		return false, nil, errors.New("invalid repository ID or commit")
+	}
+	dir := filepath.Join(manager.root, id)
+	ready, err := repoExists(dir)
+	if err != nil || !ready {
+		return false, nil, err
+	}
+	if hasCommit(ctx, dir, head) {
+		return true, nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, nil, err
+	}
+	raw, err := git(ctx, dir, nil, "", "rev-list", "--all", "--max-count=32")
+	if err != nil {
+		return false, nil, err
+	}
+	return false, validCommits(strings.FieldsSeq(string(raw))), nil
+}
+
+func validCommits(hashes iter.Seq[string]) []string {
+	var commits []string
+	for hash := range hashes {
+		if commitFormat.MatchString(hash) && !slices.Contains(commits, hash) {
+			commits = append(commits, hash)
+			if len(commits) == 32 {
+				break
+			}
+		}
+	}
+	return commits
+}
+
 // Acquire holds the workspace until Release, including while a job runs in it.
 func (manager *Manager) Acquire(ctx context.Context, payload *SyncPayload, mode, jobID string) (*Workspace, error) {
 	if payload == nil || !repoIDFormat.MatchString(payload.RepoID) || !commitFormat.MatchString(payload.HEAD) {
@@ -232,16 +312,93 @@ func (manager *Manager) Acquire(ctx context.Context, payload *SyncPayload, mode,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	hash, err := snapshotHash(payload)
+	if err != nil {
+		return nil, err
+	}
+	if hash != payload.SnapshotHash {
+		return nil, errors.New("snapshot hash does not match its contents")
+	}
+	primary := filepath.Join(manager.root, payload.RepoID)
+	dir := primary
 	lease, err := manager.lockWorkspace(payload.RepoID)
+	for slot := 1; errors.Is(err, ErrBusy) && slot > 0 && slot <= manager.maxWorktrees; slot++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		lease, err = manager.lockWorkspace(fmt.Sprintf("%s-wt-%d", payload.RepoID, slot))
+		dir = filepath.Join(manager.root, ".banyan", "worktrees", payload.RepoID, fmt.Sprintf("slot-%d", slot))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("lease for %s (%w)", payload.RepoID, err)
 	}
-	workspace := &Workspace{Dir: filepath.Join(manager.root, payload.RepoID), lease: lease}
-	if err := workspace.prepare(ctx, payload, mode, jobID); err != nil {
+	workspace := &Workspace{Dir: dir, lease: lease}
+	workspace.gitDir, err = manager.prepareCheckout(ctx, primary, dir, payload)
+	if err == nil {
+		err = workspace.prepare(ctx, payload, mode, jobID)
+	}
+	if err != nil {
 		workspace.Release()
 		return nil, err
 	}
 	return workspace, nil
+}
+
+func (manager *Manager) prepareCheckout(ctx context.Context, primary, dir string, payload *SyncPayload) (string, error) {
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		lease, err := manager.lockWorkspace(payload.RepoID + ".git")
+		if errors.Is(err, ErrBusy) {
+			select {
+			case <-ctx.Done():
+			case <-ticker.C:
+			}
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		defer releaseLease(lease)
+		if err := ensureCommit(ctx, primary, payload); err != nil {
+			return "", err
+		}
+		if dir == primary {
+			return filepath.Join(primary, ".git"), nil
+		}
+		return manager.ensureWorktree(ctx, primary, dir, payload.HEAD)
+	}
+	return "", ctx.Err()
+}
+
+func (manager *Manager) ensureWorktree(ctx context.Context, primary, dir, head string) (string, error) {
+	parent := filepath.Dir(dir)
+	for _, path := range []string{filepath.Join(manager.root, ".banyan"), filepath.Dir(parent), parent} {
+		if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+		if err := realDirectory(path); err != nil {
+			return "", err
+		}
+	}
+	if err := realDirectory(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	worktrees := filepath.Join(primary, ".git", "worktrees")
+	if err := realDirectory(worktrees); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	gitFile := filepath.Join(dir, ".git")
+	if gitDir, err := resolveLinkedGitDir(gitFile, worktrees); err == nil {
+		return gitDir, nil
+	}
+	if _, err := git(ctx, primary, nil, "", "worktree", "prune", "--expire", "now"); err != nil {
+		return "", err
+	}
+	if _, err := git(ctx, primary, nil, "", "worktree", "add", "--detach", "--", dir, head); err != nil {
+		return "", err
+	}
+	return resolveLinkedGitDir(gitFile, worktrees)
 }
 
 func (manager *Manager) lockWorkspace(id string) (*os.File, error) {
@@ -251,10 +408,21 @@ func (manager *Manager) lockWorkspace(id string) (*os.File, error) {
 	}
 	defer root.Close()
 	dir := filepath.Join(".banyan", "workspace-locks")
-	if err := root.MkdirAll(dir, 0o700); err != nil {
+	for _, name := range []string{".banyan", dir} {
+		if err := root.Mkdir(name, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+		if err := realDirectory(filepath.Join(manager.root, name)); err != nil {
+			return nil, err
+		}
+	}
+	name := filepath.Join(dir, id+".lock")
+	if info, err := root.Lstat(name); err == nil && !info.Mode().IsRegular() {
+		return nil, errors.New("workspace lease is not a regular file")
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	file, err := root.OpenFile(filepath.Join(dir, id+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -266,18 +434,118 @@ func (manager *Manager) lockWorkspace(id string) (*os.File, error) {
 	return file, nil
 }
 
-func (workspace *Workspace) prepare(ctx context.Context, payload *SyncPayload, mode, jobID string) error {
-	hash, err := snapshotHash(payload)
+func (manager *Manager) PruneBranches(ctx context.Context, now time.Time, maxAge time.Duration, maxKeep int, activeJobIDs map[string]struct{}) (int, error) {
+	entries, err := os.ReadDir(manager.root)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if hash != payload.SnapshotHash {
-		return errors.New("snapshot hash does not match its contents")
+	var pruned int
+	var pruneErr error
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return pruned, errors.Join(pruneErr, err)
+		}
+		id := entry.Name()
+		if !entry.IsDir() || !repoIDFormat.MatchString(id) {
+			continue
+		}
+		count, err := manager.pruneWorkspaceBranches(ctx, id, now, maxAge, maxKeep, activeJobIDs)
+		pruned += count
+		if err != nil {
+			pruneErr = errors.Join(pruneErr, fmt.Errorf("prune branches in %s: %w", id, err))
+		}
 	}
+	return pruned, errors.Join(pruneErr, ctx.Err())
+}
+
+func (manager *Manager) pruneWorkspaceBranches(ctx context.Context, id string, now time.Time, maxAge time.Duration, maxKeep int, activeJobIDs map[string]struct{}) (int, error) {
+	dir := filepath.Join(manager.root, id)
+	ready, err := repoExists(dir)
+	if err != nil || !ready {
+		return 0, err
+	}
+	lease, err := manager.lockWorkspace(id + ".git")
+	if errors.Is(err, ErrBusy) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer releaseLease(lease)
+	worktrees, err := git(ctx, dir, nil, "", "worktree", "list", "--porcelain")
+	if err != nil {
+		return 0, err
+	}
+	checkedOut := make(map[string]bool)
+	for line := range strings.SplitSeq(string(worktrees), "\n") {
+		if branch, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "branch refs/heads/"); ok {
+			checkedOut[branch] = true
+		}
+	}
+	refs, err := git(ctx, dir, nil, "", "for-each-ref", "--sort=-committerdate",
+		"--format=%(refname:short)%09%(committerdate:unix)", "refs/heads/banyan/")
+	if err != nil {
+		return 0, err
+	}
+	var pruned, kept int
+	defer func() {
+		if pruned > 0 && ctx.Err() == nil && manager.checkoutSlotsIdle(id) {
+			_, _ = git(ctx, dir, nil, "", "-c", "gc.autoDetach=false", "gc", "--auto")
+		}
+	}()
+	for line := range strings.SplitSeq(strings.TrimSpace(string(refs)), "\n") {
+		if line == "" {
+			continue
+		}
+		branch, timestamp, _ := strings.Cut(strings.TrimSpace(line), "\t")
+		// Git can qualify a short branch name when a tag has the same name.
+		branch = strings.TrimPrefix(branch, "heads/")
+		jobID, ok := strings.CutPrefix(branch, "banyan/")
+		if !ok {
+			return pruned, fmt.Errorf("unexpected Banyan branch %q", branch)
+		}
+		if _, active := activeJobIDs[jobID]; active || checkedOut[branch] {
+			continue
+		}
+		unix, err := strconv.ParseInt(timestamp, 10, 64)
+		if err != nil {
+			return pruned, fmt.Errorf("invalid committer date for %s: %w", branch, err)
+		}
+		if (maxAge <= 0 || now.Sub(time.Unix(unix, 0)) <= maxAge) && (maxKeep <= 0 || kept < maxKeep) {
+			kept++
+			continue
+		}
+		if _, err := git(ctx, dir, nil, "", "branch", "-D", "--", branch); err != nil {
+			return pruned, err
+		}
+		pruned++
+	}
+	return pruned, nil
+}
+
+// The metadata lease prevents newly leased slots from reaching their checkouts
+// during GC. Check existing lease files because another manager may use more slots.
+func (manager *Manager) checkoutSlotsIdle(id string) bool {
+	entries, err := os.ReadDir(filepath.Join(manager.root, ".banyan", "workspace-locks"))
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		name, ok := strings.CutSuffix(entry.Name(), ".lock")
+		if !ok || (name != id && !strings.HasPrefix(name, id+"-wt-")) {
+			continue
+		}
+		lease, err := manager.lockWorkspace(name)
+		if err != nil {
+			return false
+		}
+		releaseLease(lease)
+	}
+	return true
+}
+
+func (workspace *Workspace) prepare(ctx context.Context, payload *SyncPayload, mode, jobID string) error {
 	dir := workspace.Dir
-	if err := ensureCommit(ctx, dir, payload); err != nil {
-		return err
-	}
 	state, err := loadState(dir)
 	if err != nil {
 		return err
@@ -359,6 +627,104 @@ func repoExists(dir string) (bool, error) {
 	return true, nil
 }
 
+func realDirectory(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%q is not a real directory", dir)
+	}
+	return nil
+}
+
+// resolveGitDir checks both sides of a linked worktree registration before
+// using its private HEAD, index, or state.
+func resolveGitDir(dir string) (string, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	if err := realDirectory(dir); err != nil {
+		return "", err
+	}
+	gitFile := filepath.Join(dir, ".git")
+	info, err := os.Lstat(gitFile)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return gitFile, nil
+	}
+	return resolveLinkedGitDir(gitFile, "")
+}
+
+func resolveLinkedGitDir(gitFile, expectedParent string) (string, error) {
+	gitDir, err := readGitPath(gitFile, "gitdir: ")
+	if err != nil {
+		return "", err
+	}
+	worktrees := filepath.Dir(gitDir)
+	if expectedParent != "" && pathKey(worktrees) != pathKey(expectedParent) {
+		return "", errors.New("workspace worktree belongs to a different repository")
+	}
+	common := filepath.Dir(worktrees)
+	if filepath.Base(worktrees) != "worktrees" {
+		return "", errors.New("invalid linked worktree metadata directory")
+	}
+	for _, path := range []string{common, worktrees, gitDir} {
+		if err := realDirectory(path); err != nil {
+			return "", err
+		}
+	}
+	backlink, err := readGitPath(filepath.Join(gitDir, "gitdir"), "")
+	if err != nil {
+		return "", err
+	}
+	commonDir, err := readGitPath(filepath.Join(gitDir, "commondir"), "")
+	if err != nil {
+		return "", err
+	}
+	if pathKey(backlink) != pathKey(gitFile) || pathKey(commonDir) != pathKey(common) {
+		return "", errors.New("invalid linked worktree registration")
+	}
+	if head, err := os.Lstat(filepath.Join(gitDir, "HEAD")); err != nil || !head.Mode().IsRegular() {
+		return "", errors.New("linked worktree has no regular HEAD file")
+	}
+	return gitDir, nil
+}
+
+func readGitPath(file, prefix string) (string, error) {
+	info, err := os.Lstat(file)
+	if err != nil {
+		return "", err
+	}
+	const maxGitPath = 128 << 10
+	if !info.Mode().IsRegular() || info.Size() > maxGitPath {
+		return "", errors.New("invalid Git path file")
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, maxGitPath+1))
+	if err != nil {
+		return "", err
+	}
+	name, ok := strings.CutPrefix(strings.TrimRight(string(raw), "\r\n"), prefix)
+	if len(raw) > maxGitPath || !ok || name == "" || strings.ContainsAny(name, "\r\n\x00") {
+		return "", errors.New("invalid Git path file contents")
+	}
+	if !filepath.IsAbs(name) {
+		if filepath.VolumeName(name) != "" || strings.HasPrefix(filepath.ToSlash(name), "/") {
+			return "", errors.New("invalid relative Git path")
+		}
+		name = filepath.Join(filepath.Dir(file), name)
+	}
+	return filepath.Clean(name), nil
+}
+
 func hasCommit(ctx context.Context, dir, head string) bool {
 	_, err := git(ctx, dir, nil, "", "cat-file", "-e", head+"^{commit}")
 	return err == nil
@@ -402,7 +768,7 @@ func ensureCommit(ctx context.Context, dir string, payload *SyncPayload) error {
 	if err := errors.Join(copyErr, file.Close()); err != nil {
 		return err
 	}
-	if _, err := git(ctx, dir, nil, "", "fetch", "--no-tags", file.Name(), "HEAD"); err != nil {
+	if _, err := git(ctx, dir, nil, "", "fetch", "--no-auto-maintenance", "--no-tags", file.Name(), "HEAD"); err != nil {
 		return err
 	}
 	if !hasCommit(ctx, dir, payload.HEAD) {
@@ -650,7 +1016,11 @@ func fingerprint(ctx context.Context, dir, head string, files []string) (string,
 
 func loadState(dir string) (workspaceState, error) {
 	var state workspaceState
-	raw, err := os.ReadFile(filepath.Join(dir, ".git", "banyan-state.json"))
+	gitDir, err := resolveGitDir(dir)
+	if err != nil {
+		return state, err
+	}
+	raw, err := readGitMetadata(gitDir, "banyan-state.json")
 	if errors.Is(err, fs.ErrNotExist) {
 		return state, nil
 	}
@@ -666,7 +1036,10 @@ func saveState(dir string, state workspaceState) error {
 	if err != nil {
 		return err
 	}
-	gitDir := filepath.Join(dir, ".git")
+	gitDir, err := resolveGitDir(dir)
+	if err != nil {
+		return err
+	}
 	file, err := os.CreateTemp(gitDir, "banyan-state-*.tmp")
 	if err != nil {
 		return err
@@ -684,6 +1057,13 @@ func CollectBranchDiff(repoDir, baseHEAD string) (string, []string, error) {
 }
 
 func (workspace *Workspace) CollectBranchDiff(ctx context.Context, baseHEAD string) (string, []string, error) {
+	gitDir, err := resolveGitDir(workspace.Dir)
+	if err != nil {
+		return "", nil, err
+	}
+	if pathKey(gitDir) != pathKey(workspace.gitDir) {
+		return "", nil, errors.New("workspace Git directory changed during the job")
+	}
 	files, err := untrackedPaths(ctx, workspace.Dir)
 	if err != nil {
 		return "", nil, err
@@ -699,13 +1079,17 @@ func collectBranchDiff(ctx context.Context, dir, base string) (string, []string,
 	if !commitFormat.MatchString(base) {
 		return "", nil, errors.New("invalid base commit")
 	}
-	temp, err := os.MkdirTemp(filepath.Join(dir, ".git"), "banyan-index-")
+	gitDir, err := resolveGitDir(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	temp, err := os.MkdirTemp(gitDir, "banyan-index-")
 	if err != nil {
 		return "", nil, err
 	}
 	defer os.RemoveAll(temp)
 	index := filepath.Join(temp, "index")
-	original, err := os.ReadFile(filepath.Join(dir, ".git", "index"))
+	original, err := readGitMetadata(gitDir, "index")
 	if err != nil {
 		return "", nil, err
 	}
@@ -723,6 +1107,21 @@ func collectBranchDiff(ctx context.Context, dir, base string) (string, []string,
 	return string(diff), gitPaths(names), err
 }
 
+func readGitMetadata(gitDir, name string) ([]byte, error) {
+	root, err := os.OpenRoot(gitDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("Git metadata %q is not a regular file", name)
+	}
+	return root.ReadFile(name)
+}
 func trackedDiff(ctx context.Context, dir, head string) ([]byte, error) {
 	return git(ctx, dir, nil, "", "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", head, "--")
 }
@@ -750,6 +1149,7 @@ func pathKey(name string) string {
 
 func git(ctx context.Context, dir string, input []byte, index string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.quotePath=true", "-c", "core.hooksPath=" + os.DevNull}, args...)...)
+	procutil.HideConsole(cmd)
 	cmd.Dir = dir
 	for _, pair := range cmd.Environ() {
 		key, _, _ := strings.Cut(pair, "=")

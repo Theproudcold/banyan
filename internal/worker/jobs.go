@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -60,6 +62,8 @@ func (worker *Worker) execute(ctx context.Context, request protocol.JobRequest) 
 		err = worker.syncRepo(ctx, request, &result)
 	case protocol.PluginJob:
 		err = worker.callPlugin(ctx, request, &result)
+	case protocol.TransferFilesJob:
+		err = worker.transferFiles(ctx, request, &result)
 	default:
 		err = worker.runLogged(ctx, request, &result)
 	}
@@ -193,19 +197,29 @@ func syncResult(workspace *gitsync.Workspace, snapshot *protocol.SyncPayload) *p
 }
 
 func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest, result *protocol.JobResult) error {
+	if request.Kind == protocol.Command && (request.TimeoutSec < 0 || request.TimeoutSec > 86400) {
+		return errors.New("timeout_sec must be between 0 and 86400")
+	}
 	file, err := worker.artifacts.CreateText(request.JobID)
 	if err != nil {
 		return err
 	}
 	result.ArtifactID = request.JobID
-	output := &jobOutput{file: file}
+	output := &jobOutput{file: file, jobID: request.JobID, offerLog: worker.offerLog}
+	stopStreaming := output.startStreaming()
 	commandName := request.Kind
 	switch request.Kind {
 	case protocol.Command:
 		commandName = filepath.Base(request.Command) + " " + strings.Join(request.Args, " ")
-		result.ExitCode, err = worker.runCommand(ctx, protocol.PipelineStep{
+		runCtx, cancel := withJobTimeout(ctx, request.TimeoutSec, "command")
+		result.ExitCode, err = worker.runCommand(runCtx, protocol.PipelineStep{
 			Command: request.Command, Args: request.Args, Dir: request.Dir, Env: request.Env,
+			Shell: request.Shell, Stdin: request.Stdin,
 		}, worker.cfg.WorkspaceRoot, false, output)
+		if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			err = context.Cause(runCtx)
+		}
+		cancel()
 	case protocol.Pipeline:
 		err = worker.runPipeline(ctx, request, output, result)
 	case protocol.RemoteCodex:
@@ -213,11 +227,21 @@ func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest
 	default:
 		err = fmt.Errorf("unsupported job kind %q", request.Kind)
 	}
-	if err != nil && (request.Kind != protocol.Command || result.ExitCode < 0) {
+	var timeoutErr *jobTimeoutError
+	timedOut := errors.As(err, &timeoutErr)
+	if err != nil && (request.Kind != protocol.Command || result.ExitCode < 0 || timedOut) {
 		_, _ = fmt.Fprintln(output, "error:", err)
 	}
+	stopStreaming()
 	ioErr := errors.Join(output.err, file.Close())
 	cleanErr := worker.summarize(commandName, output, result)
+	if timedOut && !strings.Contains(result.Summary, timeoutErr.Error()) {
+		budget := worker.cfg.MaxOutputBytes
+		for _, line := range result.ErrorHighlights {
+			budget -= len(line)
+		}
+		result.Summary = logclean.Limit(strings.TrimSpace(timeoutErr.Error()+"\n"+result.Summary), budget)
+	}
 	return errors.Join(err, ioErr, cleanErr)
 }
 
@@ -251,7 +275,24 @@ func (worker *Worker) summarize(command string, output *jobOutput, result *proto
 	return err
 }
 
-func (worker *Worker) runPipeline(ctx context.Context, request protocol.JobRequest, output *jobOutput, result *protocol.JobResult) error {
+type jobTimeoutError struct {
+	operation string
+	limit     time.Duration
+}
+
+func (err *jobTimeoutError) Error() string {
+	return fmt.Sprintf("%s timed out after %s", err.operation, err.limit)
+}
+
+func withJobTimeout(ctx context.Context, seconds int, operation string) (context.Context, context.CancelFunc) {
+	if seconds == 0 {
+		return ctx, func() {}
+	}
+	limit := time.Duration(seconds) * time.Second
+	return context.WithTimeoutCause(ctx, limit, &jobTimeoutError{operation: operation, limit: limit})
+}
+
+func (worker *Worker) runPipeline(ctx context.Context, request protocol.JobRequest, output *jobOutput, result *protocol.JobResult) (runErr error) {
 	var input protocol.PipelineRequest
 	if err := json.Unmarshal(request.Payload, &input); err != nil {
 		return err
@@ -259,9 +300,25 @@ func (worker *Worker) runPipeline(ctx context.Context, request protocol.JobReque
 	if len(input.Steps) == 0 {
 		return errors.New("pipeline requires at least one step")
 	}
+	if input.TimeoutSec < 0 || input.TimeoutSec > 86400 {
+		return errors.New("pipeline timeout_sec must be between 0 and 86400")
+	}
+	for i, step := range input.Steps {
+		if step.TimeoutSec < 0 || step.TimeoutSec > 86400 {
+			return fmt.Errorf("pipeline step %d timeout_sec must be between 0 and 86400", i+1)
+		}
+	}
+	pipeCtx, cancel := withJobTimeout(ctx, input.TimeoutSec, "pipeline")
+	defer func() {
+		_, alreadyTimedOut := runErr.(*jobTimeoutError)
+		if !alreadyTimedOut && pipeCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+			runErr = context.Cause(pipeCtx)
+		}
+		cancel()
+	}()
 	root := worker.cfg.WorkspaceRoot
 	if input.Snapshot != nil {
-		workspace, err := worker.workspaces.Acquire(ctx, input.Snapshot, gitsync.TestOverlay, request.JobID)
+		workspace, err := worker.workspaces.Acquire(pipeCtx, input.Snapshot, gitsync.TestOverlay, request.JobID)
 		if err != nil {
 			return err
 		}
@@ -270,15 +327,22 @@ func (worker *Worker) runPipeline(ctx context.Context, request protocol.JobReque
 		result.Sync = syncResult(workspace, input.Snapshot)
 	}
 	for i, step := range input.Steps {
-		if err := ctx.Err(); err != nil {
+		if err := pipeCtx.Err(); err != nil {
 			return err
 		}
 		name := logclean.Limit(strings.Join(strings.Fields(step.Name), " "), 120)
+		operation := fmt.Sprintf("step %q", name)
 		if name == "" {
 			name = fmt.Sprintf("step %d", i+1)
+			operation = name
 		}
 		_, _ = fmt.Fprintf(output, "[banyan] %s started\n", name)
-		code, err := worker.runCommand(ctx, step, root, input.Snapshot != nil, output)
+		stepCtx, cancelStep := withJobTimeout(pipeCtx, step.TimeoutSec, operation)
+		code, err := worker.runCommand(stepCtx, step, root, input.Snapshot != nil, output)
+		if stepCtx.Err() != nil {
+			err = context.Cause(stepCtx)
+		}
+		cancelStep()
 		status := protocol.Succeeded
 		if err != nil {
 			status = protocol.Failed
@@ -290,6 +354,9 @@ func (worker *Worker) runPipeline(ctx context.Context, request protocol.JobReque
 		result.ExitCode = code
 		_, _ = fmt.Fprintf(output, "\n[banyan] %s %s (exit %d)\n", name, status, code)
 		if err != nil {
+			if _, timedOut := err.(*jobTimeoutError); timedOut {
+				return err
+			}
 			return fmt.Errorf("%s failed (%w)", name, err)
 		}
 	}
@@ -382,6 +449,9 @@ func (worker *Worker) runCommand(ctx context.Context, step protocol.PipelineStep
 	if strings.TrimSpace(step.Command) == "" {
 		return -1, errors.New("command executable is required")
 	}
+	if err := protocol.ValidateCommandOptions(step.Shell, step.Args, step.Stdin); err != nil {
+		return -1, err
+	}
 	dir := step.Dir
 	if isolated {
 		if dir == "" {
@@ -406,17 +476,29 @@ func (worker *Worker) runCommand(ctx context.Context, step protocol.PipelineStep
 	} else if !filepath.IsAbs(dir) {
 		dir = filepath.Join(root, dir)
 	}
-	command, args := logclean.MaybeWrapRTK(worker.cfg.UseRTK, step.Command, step.Args)
-	if !filepath.IsAbs(command) && filepath.VolumeName(command) == "" && filepath.Base(command) != command {
-		var err error
-		command, err = filepath.Abs(filepath.Join(dir, command))
+	var cmd *exec.Cmd
+	var err error
+	if step.Shell != "" {
+		var script string
+		cmd, script, err = shellCommand(step.Shell, step.Command)
+		if script != "" {
+			defer os.Remove(script)
+		}
 		if err != nil {
 			return -1, err
 		}
-	}
-	cmd, err := procutil.Command(command, args...)
-	if err != nil {
-		return -1, err
+	} else {
+		command, args := logclean.MaybeWrapRTK(worker.cfg.UseRTK, step.Command, step.Args)
+		if !filepath.IsAbs(command) && filepath.VolumeName(command) == "" && filepath.Base(command) != command {
+			command, err = filepath.Abs(filepath.Join(dir, command))
+			if err != nil {
+				return -1, err
+			}
+		}
+		cmd, err = procutil.Command(command, args...)
+		if err != nil {
+			return -1, err
+		}
 	}
 	cmd.Dir = dir
 	if len(step.Env) > 0 {
@@ -424,6 +506,9 @@ func (worker *Worker) runCommand(ctx context.Context, step protocol.PipelineStep
 		for key, value := range step.Env {
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
+	}
+	if step.Stdin != "" {
+		cmd.Stdin = strings.NewReader(step.Stdin)
 	}
 	cmd.Stdout = output
 	cmd.Stderr = stderrWriter{output: output}
@@ -435,11 +520,142 @@ func (worker *Worker) runCommand(ctx context.Context, step protocol.PipelineStep
 	return cmd.ProcessState.ExitCode(), err
 }
 
+// shellCommand returns any temporary script path for the caller to remove.
+func shellCommand(shell, source string) (*exec.Cmd, string, error) {
+	if shell == "auto" {
+		for _, candidate := range preferredShells() {
+			if _, err := exec.LookPath(candidate); err == nil {
+				shell = candidate
+				break
+			}
+		}
+		if shell == "auto" {
+			return nil, "", errors.New("no preferred shell found on PATH for shell auto")
+		}
+	}
+
+	var ext string
+	var args []string
+	switch shell {
+	case "pwsh", "powershell":
+		ext = ".ps1"
+		source = "\xef\xbb\xbf[Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\r\n" + source
+		args = []string{"-NoProfile", "-NonInteractive"}
+		if runtime.GOOS == "windows" {
+			args = append(args, "-ExecutionPolicy", "Bypass")
+		}
+		args = append(args, "-File")
+	case "cmd":
+		if runtime.GOOS != "windows" {
+			return nil, "", errors.New("cmd shell is only supported on Windows")
+		}
+		shell, ext = "cmd.exe", ".cmd"
+		source = "@echo off\r\nchcp 65001 >nul\r\n" + source + "\r\n"
+		args = []string{"/d", "/s", "/c"}
+	case "bash", "sh":
+		if len(source) <= 32<<10 {
+			cmd, err := procutil.Command(shell, "-c", source)
+			return cmd, "", err
+		}
+		ext = ".sh"
+	}
+
+	tempDir, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return nil, "", err
+	}
+	file, err := os.CreateTemp(tempDir, "banyan-*"+ext)
+	if err != nil {
+		return nil, "", err
+	}
+	_, writeErr := file.WriteString(source)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return nil, file.Name(), err
+	}
+	cmd, err := procutil.Command(shell, append(args, file.Name())...)
+	return cmd, file.Name(), err
+}
+
 type jobOutput struct {
 	mu     sync.Mutex
 	file   *os.File
 	stderr bytes.Buffer
 	err    error
+
+	jobID    string
+	offerLog func(protocol.JobLogPayload)
+	live     []byte
+	stream   string
+	seq      uint64
+}
+
+const liveLogBatchBytes = protocol.MaxJobLogChunkBytes / 2
+
+func (output *jobOutput) startStreaming() func() {
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				output.mu.Lock()
+				output.flushLive(true)
+				output.mu.Unlock()
+				return
+			case <-ticker.C:
+				output.mu.Lock()
+				output.flushLive(false)
+				output.mu.Unlock()
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-done
+	}
+}
+
+// A batch can contain both streams. The optional stream label is empty for
+// mixed batches so their bytes can stay in the same order as the disk log.
+func (output *jobOutput) appendLive(data []byte, stream string) {
+	for len(data) > 0 {
+		if len(output.live) == 0 {
+			output.stream = stream
+		} else if output.stream != stream {
+			output.stream = ""
+		}
+		n := min(len(data), liveLogBatchBytes-len(output.live))
+		output.live = append(output.live, data[:n]...)
+		data = data[n:]
+		if len(output.live) == liveLogBatchBytes {
+			output.flushLive(false)
+		}
+	}
+}
+
+func (output *jobOutput) flushLive(final bool) {
+	n := len(output.live)
+	if n == 0 {
+		return
+	}
+	if !final {
+		// A pipe read or batch boundary can land inside a UTF-8 rune.
+		for i := n - 1; i >= max(0, n-utf8.UTFMax+1); i-- {
+			if utf8.RuneStart(output.live[i]) {
+				if !utf8.FullRune(output.live[i:n]) {
+					n = i
+				}
+				break
+			}
+		}
+	}
+	if chunk := strings.ToValidUTF8(string(output.live[:n]), "\uFFFD"); chunk != "" {
+		output.seq++
+		output.offerLog(protocol.JobLogPayload{JobID: output.jobID, Stream: output.stream, Chunk: chunk, Seq: output.seq})
+	}
+	output.live = output.live[:copy(output.live, output.live[n:])]
 }
 
 func (output *jobOutput) Write(data []byte) (int, error) {
@@ -455,6 +671,13 @@ func (output *jobOutput) write(data []byte, stderr bool) (int, error) {
 	}
 	if stderr {
 		output.stderr.Write(data[:min(n, 4096-output.stderr.Len())])
+	}
+	if output.offerLog != nil && n != 0 {
+		stream := "stdout"
+		if stderr {
+			stream = "stderr"
+		}
+		output.appendLive(data[:n], stream)
 	}
 	return n, err
 }
@@ -487,7 +710,7 @@ func (worker *Worker) reply(ctx context.Context, envelope protocol.Envelope, rep
 		result := protocol.PluginDiscoverResponse{}
 		err := json.Unmarshal(envelope.Payload, &request)
 		if err == nil {
-			result, err = worker.plugins.Discover(operation, request.Plugin)
+			result, err = worker.plugins.DiscoverWithRefresh(operation, request.Plugin, request.Refresh)
 		}
 		result.NodeID = worker.info.NodeID
 		if err != nil {
@@ -500,7 +723,7 @@ func (worker *Worker) reply(ctx context.Context, envelope protocol.Envelope, rep
 		err := json.Unmarshal(envelope.Payload, &request)
 		if err == nil {
 			result.RepoID, result.HEAD = request.RepoID, request.HEAD
-			result.HasHEAD, err = worker.workspaces.HasHEAD(operation, request.RepoID, request.HEAD)
+			result.HasHEAD, result.KnownCommits, err = worker.workspaces.ProbeHEAD(operation, request.RepoID, request.HEAD)
 		}
 		if err != nil {
 			result.Error = err.Error()
@@ -511,7 +734,23 @@ func (worker *Worker) reply(ctx context.Context, envelope protocol.Envelope, rep
 		result := protocol.ReadArtifactResponse{}
 		err := json.Unmarshal(envelope.Payload, &request)
 		if err == nil {
-			result, err = worker.artifacts.ReadSliceContext(operation, request.ArtifactID, request.OffsetLine, request.LimitLines, request.Grep)
+			result.ArtifactID = request.ArtifactID
+			switch request.Kind {
+			case "", "text":
+				if request.Tail {
+					result, err = worker.artifacts.ReadTailContext(operation, request.ArtifactID, request.LimitLines, request.Grep)
+				} else {
+					result, err = worker.artifacts.ReadSliceContext(operation, request.ArtifactID, request.OffsetLine, request.LimitLines, request.Grep)
+				}
+			case "image":
+				var data []byte
+				data, result.MIMEType, err = worker.artifacts.ReadRaw(operation, request.ArtifactID)
+				if err == nil {
+					result.Data, result.SizeBytes = base64.StdEncoding.EncodeToString(data), len(data)
+				}
+			default:
+				err = fmt.Errorf("unknown artifact kind %q", request.Kind)
+			}
 		}
 		if err != nil {
 			result.Error, result.NotFound = err.Error(), errors.Is(err, fs.ErrNotExist)

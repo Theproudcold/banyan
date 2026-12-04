@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"strings"
 	"time"
+	"unicode"
 )
 
 type MessageType string
@@ -16,6 +18,7 @@ const (
 	Heartbeat        MessageType = "heartbeat"
 	DispatchJob      MessageType = "dispatch_job"
 	JobAckMessage    MessageType = "job_ack"
+	JobLogChunk      MessageType = "job_log"
 	JobResultMessage MessageType = "job_result"
 	CancelJob        MessageType = "cancel_job"
 	KillSwitch       MessageType = "kill_switch"
@@ -28,6 +31,15 @@ const (
 	SyncResult       MessageType = "sync_result"
 	Error            MessageType = "error"
 )
+
+const MaxJobLogChunkBytes = 16 << 10
+
+type JobLogPayload struct {
+	JobID  string `json:"job_id"`
+	Stream string `json:"stream,omitempty"`
+	Chunk  string `json:"chunk"`
+	Seq    uint64 `json:"seq"`
+}
 
 type Envelope struct {
 	Type      MessageType     `json:"type"`
@@ -63,6 +75,18 @@ type NodeInfo struct {
 	LastSeen                time.Time         `json:"last_seen"`
 	WorkstationMaxCPU       float64           `json:"workstation_max_cpu"`
 	WorkstationMinFreeMemMB uint64            `json:"workstation_min_free_mem_mb"`
+	MaxConcurrentJobs       int               `json:"max_concurrent_jobs,omitempty"`
+	KnownJobs               *[]string         `json:"known_jobs,omitempty"`
+	Env                     *NodeEnvironment  `json:"env,omitempty"`
+}
+
+type NodeEnvironment struct {
+	WorkspaceRoot        string   `json:"workspace_root,omitempty"`
+	AllowedTransferRoots []string `json:"allowed_transfer_roots,omitempty"`
+	DefaultShell         string   `json:"default_shell,omitempty"`
+	Shells               []string `json:"shells,omitempty"`
+	Tools                []string `json:"tools,omitempty"`
+	Hostname             string   `json:"hostname,omitempty"`
 }
 
 type PluginSummary struct {
@@ -108,11 +132,12 @@ func RequiresGUI(capabilities []string) bool {
 }
 
 const (
-	Command     = "command"
-	Pipeline    = "pipeline"
-	RemoteCodex = "remote_codex"
-	PluginJob   = "plugin_call"
-	SyncRepoJob = "sync_repo"
+	Command          = "command"
+	Pipeline         = "pipeline"
+	RemoteCodex      = "remote_codex"
+	PluginJob        = "plugin_call"
+	SyncRepoJob      = "sync_repo"
+	TransferFilesJob = "transfer_files"
 
 	Dispatched = "dispatched"
 	Running    = "running"
@@ -122,16 +147,58 @@ const (
 	Cancelled  = "cancelled"
 )
 
+// HasJobLog reports whether the worker writes a text artifact named by job ID.
+func HasJobLog(kind string) bool {
+	return kind == Command || kind == Pipeline || kind == RemoteCodex
+}
+
+const MaxStdinBytes = 1 << 20
+
+func ValidShell(shell string) bool {
+	switch shell {
+	case "", "auto", "pwsh", "powershell", "cmd", "sh", "bash":
+		return true
+	default:
+		return false
+	}
+}
+
+func ValidateCommandOptions(shell string, args []string, stdin string) error {
+	switch {
+	case !ValidShell(shell):
+		return errors.New("invalid shell")
+	case shell != "" && len(args) > 0:
+		return errors.New("args cannot be combined with shell mode")
+	case len(stdin) > MaxStdinBytes:
+		return errors.New("stdin exceeds the 1 MiB limit")
+	default:
+		return nil
+	}
+}
+
+const (
+	OriginMCP     = "mcp"
+	OriginDesktop = "desktop"
+	OriginWeb     = "web"
+	OriginCLI     = "cli"
+	OriginAPI     = "api"
+)
+
 type JobRequest struct {
 	JobID        string            `json:"job_id,omitempty"`
 	Kind         string            `json:"kind"`
 	Command      string            `json:"command,omitempty"`
 	Args         []string          `json:"args,omitempty"`
+	Shell        string            `json:"shell,omitempty"`
+	Stdin        string            `json:"stdin,omitempty"`
 	Dir          string            `json:"dir,omitempty"`
 	Env          map[string]string `json:"env,omitempty"`
+	TimeoutSec   int               `json:"timeout_sec,omitempty"`
 	Selector     ScheduleSelector  `json:"selector,omitempty"`
 	GUIExclusive bool              `json:"gui_exclusive,omitempty"`
 	Payload      json.RawMessage   `json:"payload,omitempty"`
+	SessionID    string            `json:"session_id,omitempty"`
+	SessionTitle string            `json:"session_title,omitempty"`
 }
 
 type JobResult struct {
@@ -152,6 +219,51 @@ type JobResult struct {
 	Steps             []PipelineStepResult `json:"steps,omitempty"`
 	Plugin            *PluginOutput        `json:"plugin,omitempty"`
 	Sync              *SyncResponse        `json:"sync,omitempty"`
+	Transfer          *TransferResult      `json:"transfer,omitempty"`
+}
+
+type TransferFile struct {
+	Path       string `json:"path"`
+	Data       string `json:"data,omitempty"`
+	Encoding   string `json:"encoding,omitempty"`
+	SHA256     string `json:"sha256,omitempty"`
+	Executable bool   `json:"executable,omitempty"`
+	Delete     bool   `json:"delete,omitempty"`
+}
+
+type TransferRequest struct {
+	TargetDir     string           `json:"target_dir"`
+	SourceDir     string           `json:"source_dir,omitempty"`
+	Paths         []string         `json:"paths,omitempty"`
+	GitDirty      bool             `json:"git_dirty,omitempty"`
+	Files         []TransferFile   `json:"files,omitempty"`
+	Patch         string           `json:"patch,omitempty"`
+	PatchEncoding string           `json:"patch_encoding,omitempty"`
+	PatchSHA256   string           `json:"patch_sha256,omitempty"`
+	DryRun        bool             `json:"dry_run,omitempty"`
+	Selector      ScheduleSelector `json:"selector,omitempty"`
+}
+
+type TransferPayload struct {
+	TransferRequest
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+type TransferFileResult struct {
+	Path      string `json:"path"`
+	Action    string `json:"action"`
+	SizeBytes int    `json:"size_bytes,omitempty"`
+	SHA256    string `json:"sha256,omitempty"`
+}
+
+type TransferResult struct {
+	TargetDir    string               `json:"target_dir"`
+	DryRun       bool                 `json:"dry_run,omitempty"`
+	PatchApplied bool                 `json:"patch_applied,omitempty"`
+	PatchSHA256  string               `json:"patch_sha256,omitempty"`
+	Files        []TransferFileResult `json:"files,omitempty"`
+	TotalBytes   uint64               `json:"total_bytes"`
+	Warnings     []string             `json:"warnings,omitempty"`
 }
 
 type SyncPayload struct {
@@ -190,6 +302,7 @@ type SyncResponse struct {
 	SourceBranch string   `json:"source_branch,omitempty"`
 	SnapshotHash string   `json:"snapshot_hash,omitempty"`
 	HasHEAD      bool     `json:"has_head"`
+	KnownCommits []string `json:"known_commits,omitempty"`
 	Unchanged    bool     `json:"unchanged,omitempty"`
 	Warnings     []string `json:"warnings,omitempty"`
 	Error        string   `json:"error,omitempty"`
@@ -200,16 +313,20 @@ type PipelineRequest struct {
 	IncludeOverlay bool             `json:"include_overlay,omitempty"`
 	Selector       ScheduleSelector `json:"selector,omitempty"`
 	GUIExclusive   bool             `json:"gui_exclusive,omitempty"`
+	TimeoutSec     int              `json:"timeout_sec,omitempty"`
 	Steps          []PipelineStep   `json:"steps"`
 	Snapshot       *SyncPayload     `json:"snapshot,omitempty"`
 }
 
 type PipelineStep struct {
-	Name    string            `json:"name,omitempty"`
-	Command string            `json:"command"`
-	Args    []string          `json:"args,omitempty"`
-	Dir     string            `json:"dir,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
+	Name       string            `json:"name,omitempty"`
+	Command    string            `json:"command"`
+	Args       []string          `json:"args,omitempty"`
+	Shell      string            `json:"shell,omitempty"`
+	Stdin      string            `json:"stdin,omitempty"`
+	Dir        string            `json:"dir,omitempty"`
+	Env        map[string]string `json:"env,omitempty"`
+	TimeoutSec int               `json:"timeout_sec,omitempty"`
 }
 
 type PipelineStepResult struct {
@@ -241,18 +358,26 @@ func (request RemoteCodexRequest) SandboxMode() (string, error) {
 
 type ReadArtifactRequest struct {
 	ArtifactID string `json:"artifact_id"`
+	Kind       string `json:"kind,omitempty"`
 	OffsetLine int    `json:"offset_line"`
 	LimitLines int    `json:"limit_lines"`
 	Grep       string `json:"grep,omitempty"`
+	Tail       bool   `json:"tail,omitempty"`
 }
 
 type ReadArtifactResponse struct {
-	ArtifactID string   `json:"artifact_id"`
-	Lines      []string `json:"lines"`
-	TotalLines int      `json:"total_lines"`
-	Truncated  bool     `json:"truncated"`
-	Error      string   `json:"error,omitempty"`
-	NotFound   bool     `json:"not_found,omitempty"`
+	ArtifactID   string   `json:"artifact_id"`
+	Lines        []string `json:"lines"`
+	TotalLines   int      `json:"total_lines"`
+	StartOffset  int      `json:"start_offset,omitempty"`
+	NextOffset   int      `json:"next_offset,omitempty"`
+	LinesClipped bool     `json:"lines_clipped,omitempty"`
+	Truncated    bool     `json:"truncated"`
+	MIMEType     string   `json:"mime_type,omitempty"`
+	Data         string   `json:"data,omitempty"`
+	SizeBytes    int      `json:"size_bytes,omitempty"`
+	Error        string   `json:"error,omitempty"`
+	NotFound     bool     `json:"not_found,omitempty"`
 }
 
 func (result JobResult) Terminal() bool {
@@ -261,10 +386,57 @@ func (result JobResult) Terminal() bool {
 
 type JobRecord struct {
 	JobResult
-	NodeID    string     `json:"node_id"`
-	Request   JobRequest `json:"request"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
+	NodeID    string      `json:"node_id"`
+	Request   JobRequest  `json:"request"`
+	CreatedAt time.Time   `json:"created_at"`
+	StartedAt time.Time   `json:"started_at,omitzero"`
+	UpdatedAt time.Time   `json:"updated_at"`
+	Session   *JobSession `json:"session,omitempty"`
+}
+
+type JobSession struct {
+	ID         string `json:"id,omitempty"`
+	Explicit   bool   `json:"explicit,omitempty"`
+	Origin     string `json:"origin,omitempty"`
+	ClientName string `json:"client_name,omitempty"`
+	Title      string `json:"title,omitempty"`
+	Workspace  string `json:"workspace,omitempty"`
+}
+
+type SessionSummary struct {
+	SessionID        string    `json:"session_id,omitempty"`
+	Explicit         bool      `json:"explicit,omitempty"`
+	Origin           string    `json:"origin,omitempty"`
+	ClientName       string    `json:"client_name,omitempty"`
+	Title            string    `json:"title,omitempty"`
+	Workspace        string    `json:"workspace,omitempty"`
+	Status           string    `json:"status,omitempty"`
+	NodeIDs          []string  `json:"node_ids,omitempty"`
+	ActiveCount      int       `json:"active_count,omitempty"`
+	JobCount         int       `json:"job_count,omitempty"`
+	FailedCount      int       `json:"failed_count,omitempty"`
+	DiffCount        int       `json:"diff_count,omitempty"`
+	ImageCount       int       `json:"image_count,omitempty"`
+	ChangedFileCount int       `json:"changed_file_count,omitempty"`
+	LatestJobID      string    `json:"latest_job_id,omitempty"`
+	LatestKind       string    `json:"latest_kind,omitempty"`
+	LatestCommand    string    `json:"latest_command,omitempty"`
+	LatestStatus     string    `json:"latest_status,omitempty"`
+	ErrorSummary     string    `json:"error_summary,omitempty"`
+	TotalRawBytes    uint64    `json:"total_raw_bytes,omitempty"`
+	TotalSavedBytes  uint64    `json:"total_saved_bytes,omitempty"`
+	CreatedAt        time.Time `json:"created_at,omitempty,omitzero"`
+	UpdatedAt        time.Time `json:"updated_at,omitempty,omitzero"`
+}
+
+type SessionDetail struct {
+	SessionSummary
+	Jobs []JobRecord `json:"jobs"`
+}
+
+type CancelSessionResponse struct {
+	SessionID string      `json:"session_id,omitempty"`
+	Cancelled []JobRecord `json:"cancelled,omitempty"`
 }
 
 type JobAck struct {
@@ -277,8 +449,33 @@ type PauseState struct {
 	CancelJobs   []string `json:"cancel_jobs,omitempty"`
 }
 
-var jobIDPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
+var (
+	jobIDPattern     = regexp.MustCompile(`^[a-f0-9]{32}$`)
+	sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+)
 
 func ValidJobID(id string) bool {
 	return jobIDPattern.MatchString(id)
+}
+
+func ValidSessionID(id string) bool {
+	return len(id) >= 1 && len(id) <= 128 && !strings.Contains(id, "..") && sessionIDPattern.MatchString(id)
+}
+
+// CleanSessionText removes control characters and caps the number of runes.
+func CleanSessionText(value string, limit int) string {
+	value = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, value))
+	count := 0
+	for i := range value {
+		if count == limit {
+			return strings.TrimSpace(value[:i])
+		}
+		count++
+	}
+	return value
 }

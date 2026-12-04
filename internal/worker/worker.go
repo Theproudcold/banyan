@@ -2,7 +2,9 @@
 package worker
 
 import (
+	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,10 +12,13 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"banyan/internal/config"
@@ -22,6 +27,7 @@ import (
 	"banyan/internal/metrics"
 	"banyan/internal/plugin"
 	"banyan/internal/protocol"
+	"banyan/internal/tlsutil"
 	"banyan/internal/ws"
 )
 
@@ -33,15 +39,19 @@ const (
 )
 
 type Worker struct {
-	cfg        config.Config
-	url        string
-	info       protocol.NodeInfo
-	collect    func() protocol.NodeMetrics
-	interval   time.Duration
-	artifacts  *logclean.ArtifactStore
-	workspaces *gitsync.Manager
-	plugins    *plugin.Host
-	logger     *log.Logger
+	cfg               config.Config
+	url               string
+	tlsConfig         *tls.Config
+	info              protocol.NodeInfo
+	collect           func() protocol.NodeMetrics
+	interval          time.Duration
+	artifacts         *logclean.ArtifactStore
+	workspaces        *gitsync.Manager
+	plugins           *plugin.Host
+	logger            *log.Logger
+	transferWorkspace string
+	transferRoots     []transferRoot
+	transferSlot      chan struct{}
 
 	GUIExclusive sync.Mutex
 	mu           sync.Mutex
@@ -50,6 +60,8 @@ type Worker struct {
 	active       map[string]activeJob
 	pending      map[string]protocol.JobResult
 	wake         chan struct{}
+	logCh        chan protocol.JobLogPayload
+	logConnected atomic.Bool
 	jobs         sync.WaitGroup
 }
 
@@ -81,7 +93,30 @@ func New(cfg config.Config, options ...Option) (*Worker, error) {
 	if cfg.HeartbeatIntervalMS < 1 || cfg.HeartbeatIntervalMS >= 10000 {
 		return nil, errors.New("heartbeat interval must be between 1 and 9999 milliseconds")
 	}
+	if cfg.MaxConcurrentJobs < 0 {
+		return nil, errors.New("max_concurrent_jobs must be non-negative")
+	}
+	if cfg.MaxWorktreesPerRepo < 0 {
+		return nil, errors.New("max_worktrees_per_repo must be non-negative")
+	}
+	for _, root := range cfg.AllowedTransferRoots {
+		if strings.TrimSpace(root) == "" {
+			return nil, errors.New("allowed_transfer_roots must not contain a blank path")
+		}
+	}
+	if cfg.ArtifactRetentionDays < 0 || cfg.ArtifactMaxBytes < 0 || cfg.BranchRetentionDays < 0 || cfg.MaxBranchesPerRepo < 0 {
+		return nil, errors.New("artifact_retention_days, artifact_max_bytes, branch_retention_days and max_branches_per_repo must be non-negative")
+	}
+	for _, plugin := range cfg.Plugins {
+		if plugin.IdleTimeoutSec < 0 {
+			return nil, fmt.Errorf("plugin %q: idle_timeout_sec must be non-negative", plugin.Name)
+		}
+	}
 	address, err := workerURL(cfg.HubURL)
+	if err != nil {
+		return nil, err
+	}
+	tlsCfg, err := tlsutil.ClientConfig(cfg.TLSCA)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +124,11 @@ func New(cfg config.Config, options ...Option) (*Worker, error) {
 	if err != nil {
 		return nil, err
 	}
-	workspaces, err := gitsync.NewManager(cfg.WorkspaceRoot)
+	workspaces, err := gitsync.NewManagerWithWorktrees(cfg.WorkspaceRoot, cfg.MaxWorktreesPerRepo)
+	if err != nil {
+		return nil, err
+	}
+	workspace, roots, err := configureTransferRoots(cfg.WorkspaceRoot, cfg.AllowedTransferRoots)
 	if err != nil {
 		return nil, err
 	}
@@ -104,6 +143,8 @@ func New(cfg config.Config, options ...Option) (*Worker, error) {
 		NodeID: cfg.NodeID, Name: cfg.NodeName, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		Role: cfg.Role, Labels: cfg.Labels,
 		WorkstationMaxCPU: cfg.WorkstationMaxCPU, WorkstationMinFreeMemMB: cfg.WorkstationMinFreeMemMB,
+		MaxConcurrentJobs: cfg.MaxConcurrentJobs,
+		Env:               nodeEnvironment(workspace, roots, cfg.CodexBin),
 	}
 	addCaps := func(capabilities []string) {
 		for _, capability := range capabilities {
@@ -125,11 +166,13 @@ func New(cfg config.Config, options ...Option) (*Worker, error) {
 	}
 	collector := new(metrics.Collector)
 	worker := &Worker{
-		cfg: cfg, url: address, info: info, collect: collector.Collect,
+		cfg: cfg, url: address, tlsConfig: tlsCfg, info: info, collect: collector.Collect,
 		artifacts: artifacts, workspaces: workspaces,
+		transferWorkspace: workspace, transferRoots: roots, transferSlot: make(chan struct{}, 1),
 		interval: time.Duration(cfg.HeartbeatIntervalMS) * time.Millisecond,
 		active:   make(map[string]activeJob), pending: make(map[string]protocol.JobResult),
 		wake:   make(chan struct{}, 1),
+		logCh:  make(chan protocol.JobLogPayload, 128),
 		logger: log.New(io.Discard, "", 0),
 	}
 	for _, option := range options {
@@ -137,6 +180,45 @@ func New(cfg config.Config, options ...Option) (*Worker, error) {
 	}
 	worker.plugins = plugin.New(cfg, artifacts, worker.lockGUI)
 	return worker, nil
+}
+
+func preferredShells() []string {
+	if runtime.GOOS == "windows" {
+		return []string{"pwsh", "powershell", "cmd"}
+	}
+	return []string{"bash", "sh"}
+}
+
+func nodeEnvironment(workspace string, roots []transferRoot, codexBin string) *protocol.NodeEnvironment {
+	hostname, _ := os.Hostname()
+	env := &protocol.NodeEnvironment{WorkspaceRoot: workspace, Hostname: hostname}
+	for _, root := range roots {
+		if !slices.Contains(env.AllowedTransferRoots, root.declared) {
+			env.AllowedTransferRoots = append(env.AllowedTransferRoots, root.declared)
+		}
+	}
+	preferred := preferredShells()
+	shells := []string{"zsh", "pwsh"}
+	if runtime.GOOS == "windows" {
+		shells = []string{"bash"}
+	}
+	for i, shell := range append(preferred, shells...) {
+		if _, err := exec.LookPath(shell); err == nil {
+			env.Shells = append(env.Shells, shell)
+			if env.DefaultShell == "" && i < len(preferred) {
+				env.DefaultShell = shell
+			}
+		}
+	}
+	for _, tool := range []string{"git", "go", "node", "npm", "npx", "pnpm", "python", "python3", "uv", "uvx", "docker", "adb", "ego-browser"} {
+		if _, err := exec.LookPath(tool); err == nil {
+			env.Tools = append(env.Tools, tool)
+		}
+	}
+	if _, err := exec.LookPath(codexBin); err == nil {
+		env.Tools = append(env.Tools, "codex")
+	}
+	return env
 }
 
 func workerURL(base string) (string, error) {
@@ -162,6 +244,20 @@ func workerURL(base string) (string, error) {
 func (worker *Worker) Run(ctx context.Context) error {
 	defer worker.jobs.Wait()
 	defer worker.plugins.Close()
+	var maintenance sync.WaitGroup
+	defer maintenance.Wait()
+	maintenance.Go(func() {
+		ticker := time.NewTicker(30 * time.Minute)
+		defer ticker.Stop()
+		for ctx.Err() == nil {
+			worker.runMaintenance(ctx)
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	})
 	backoff := initialBackoff
 	for ctx.Err() == nil {
 		target, _, _ := strings.Cut(worker.url, "?")
@@ -185,6 +281,42 @@ func (worker *Worker) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
+func (worker *Worker) runMaintenance(ctx context.Context) {
+	now := time.Now()
+	artifactAge := config.RetentionAge(cmp.Or(worker.cfg.ArtifactRetentionDays, 14))
+	artifactBytes := cmp.Or(worker.cfg.ArtifactMaxBytes, 512<<20)
+	worker.mu.Lock()
+	protected := make(map[string]struct{}, len(worker.active)+len(worker.pending))
+	for id := range worker.active {
+		protected[id] = struct{}{}
+	}
+	for id := range worker.pending {
+		protected[id] = struct{}{}
+	}
+	// Hold off new jobs until the artifact scan has finished.
+	removed, freed, err := worker.artifacts.Prune(now, artifactAge, artifactBytes, protected)
+	worker.mu.Unlock()
+	if removed > 0 {
+		worker.logf("pruned %d artifacts (%d bytes)", removed, freed)
+	}
+	if err != nil {
+		worker.logf("could not prune artifacts: %v", err)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	branchAge := config.RetentionAge(cmp.Or(worker.cfg.BranchRetentionDays, 14))
+	maxBranches := cmp.Or(worker.cfg.MaxBranchesPerRepo, 20)
+	pruned, err := worker.workspaces.PruneBranches(ctx, now, branchAge, maxBranches, protected)
+	if pruned > 0 {
+		worker.logf("pruned %d Git branches", pruned)
+	}
+	if err != nil && ctx.Err() == nil {
+		worker.logf("could not prune Git branches: %v", err)
+	}
+}
+
 func (worker *Worker) logf(format string, args ...any) {
 	worker.logger.Print(strings.ReplaceAll(fmt.Sprintf(format, args...), worker.cfg.Token, "[redacted]"))
 }
@@ -193,7 +325,7 @@ func (worker *Worker) session(ctx context.Context) (bool, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	headers := make(http.Header)
 	headers.Set("Authorization", "Bearer "+worker.cfg.Token)
-	conn, err := ws.Dial(dialCtx, worker.url, headers)
+	conn, err := ws.DialWithTLS(dialCtx, worker.url, headers, worker.tlsConfig)
 	cancel()
 	if err != nil {
 		return false, fmt.Errorf("dial hub: %w", err)
@@ -202,8 +334,7 @@ func (worker *Worker) session(ctx context.Context) (bool, error) {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
-	info := worker.info
-	info.Metrics = worker.sample()
+	info := worker.sampleRegistration()
 	if err := worker.send(conn, protocol.Register, "", info); err != nil {
 		return false, fmt.Errorf("send registration: %w", err)
 	}
@@ -217,6 +348,8 @@ func (worker *Worker) session(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("invalid registration acknowledgement (type %q)", ack.Type)
 	}
 	worker.applyPause(state)
+	worker.logConnected.Store(true)
+	defer worker.logConnected.Store(false)
 	worker.logf("registered node %q (role=%s desktop=%t)", info.NodeID, info.Role, info.Metrics.InteractiveDesktopOK)
 
 	rpcCtx, stopRPC := context.WithCancel(ctx)
@@ -263,6 +396,10 @@ func (worker *Worker) session(ctx context.Context) (bool, error) {
 			if err := worker.flush(conn); err != nil {
 				return true, fmt.Errorf("send job results: %w", err)
 			}
+		case chunk := <-worker.logCh:
+			if err := worker.send(conn, protocol.JobLogChunk, chunk.JobID, chunk); err != nil {
+				return true, fmt.Errorf("send live job log: %w", err)
+			}
 		case reply := <-replies:
 			if err := worker.send(conn, reply.kind, reply.id, reply.payload); err != nil {
 				return true, fmt.Errorf("send %s result: %w", reply.kind, err)
@@ -287,6 +424,27 @@ func (worker *Worker) sample() protocol.NodeMetrics {
 	return sample
 }
 
+func (worker *Worker) sampleRegistration() protocol.NodeInfo {
+	info := worker.info
+	info.Metrics = worker.collect()
+	worker.mu.Lock()
+	info.Metrics.ActiveJobs = len(worker.active)
+	info.Metrics.GUIBusy = worker.guiRunning
+	known := make([]string, 0, len(worker.active)+len(worker.pending))
+	for id := range worker.active {
+		known = append(known, id)
+	}
+	for id := range worker.pending {
+		if _, active := worker.active[id]; !active {
+			known = append(known, id)
+		}
+	}
+	worker.mu.Unlock()
+	slices.Sort(known)
+	info.KnownJobs = &known
+	return info
+}
+
 func (worker *Worker) send(conn *ws.Conn, kind protocol.MessageType, id string, payload any) error {
 	envelope, err := protocol.NewEnvelope(kind, id, worker.info.NodeID, payload)
 	if err != nil {
@@ -299,6 +457,8 @@ func (worker *Worker) send(conn *ws.Conn, kind protocol.MessageType, id string, 
 	timeout := wsWriteTimeout
 	if kind == protocol.Register {
 		timeout = handshakeTimeout
+	} else if kind == protocol.JobLogChunk {
+		timeout = 2 * time.Second
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(timeout))
 	defer conn.SetWriteDeadline(time.Time{})
@@ -359,12 +519,31 @@ func (worker *Worker) flush(conn *ws.Conn) error {
 		results = append(results, result)
 	}
 	worker.mu.Unlock()
+	if len(results) > 0 {
+		// Each result was queued after its final log chunk. Drain the current
+		// queue first so the Hub can close the stream without losing that tail.
+		for range len(worker.logCh) {
+			chunk := <-worker.logCh
+			if err := worker.send(conn, protocol.JobLogChunk, chunk.JobID, chunk); err != nil {
+				return err
+			}
+		}
+	}
 	for _, result := range results {
 		if err := worker.send(conn, protocol.JobResultMessage, result.JobID, result); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (worker *Worker) offerLog(chunk protocol.JobLogPayload) {
+	if worker.logConnected.Load() {
+		select {
+		case worker.logCh <- chunk:
+		default:
+		}
+	}
 }
 
 func (worker *Worker) applyPause(state protocol.PauseState) {

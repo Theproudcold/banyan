@@ -22,8 +22,11 @@ import (
 )
 
 const (
-	guid           = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	MaxMessageSize = 64 << 20
+	guid            = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	MaxMessageSize  = 64 << 20
+	frameBufferSize = 64 << 10
+	smallFrameLimit = 4096
+	maxFrameHeader  = 14
 
 	continuation = 0
 	textFrame    = 1
@@ -33,6 +36,8 @@ const (
 	pongFrame    = 10
 )
 
+var maskBuffers = sync.Pool{New: func() any { return new([frameBufferSize]byte) }}
+
 // Conn permits one reader and multiple concurrent writers.
 type Conn struct {
 	socket net.Conn
@@ -41,6 +46,8 @@ type Conn struct {
 
 	writeMu   sync.Mutex
 	sentClose bool
+	// Keep the fixed write buffer on the connection so each Write can reuse it.
+	writeBuffer [maxFrameHeader + smallFrameLimit]byte
 }
 
 func acceptKey(key string) string {
@@ -92,11 +99,20 @@ func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
 		return nil, err
 	}
 	_ = socket.SetDeadline(time.Time{})
-	return &Conn{socket: socket, reader: buffer.Reader}, nil
+	reader := buffer.Reader
+	if reader.Buffered() == 0 && reader.Size() < frameBufferSize {
+		reader = bufio.NewReaderSize(socket, frameBufferSize)
+	}
+	return &Conn{socket: socket, reader: reader}, nil
 }
 
 // Dial accepts ws and wss URLs. The context controls the handshake.
 func Dial(ctx context.Context, address string, headers http.Header) (*Conn, error) {
+	return DialWithTLS(ctx, address, headers, nil)
+}
+
+// DialWithTLS accepts a custom TLS configuration for wss URLs.
+func DialWithTLS(ctx context.Context, address string, headers http.Header, tlsCfg *tls.Config) (*Conn, error) {
 	u, err := url.Parse(address)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
 		(u.Scheme != "ws" && u.Scheme != "wss") {
@@ -112,7 +128,13 @@ func Dial(ctx context.Context, address string, headers http.Header) (*Conn, erro
 	target := net.JoinHostPort(u.Hostname(), port)
 	var socket net.Conn
 	if u.Scheme == "wss" {
-		dialer := tls.Dialer{Config: &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}}
+		cfg := &tls.Config{}
+		if tlsCfg != nil {
+			cfg = tlsCfg.Clone()
+		}
+		cfg.ServerName = u.Hostname()
+		cfg.MinVersion = max(cfg.MinVersion, tls.VersionTLS12)
+		dialer := tls.Dialer{Config: cfg}
 		socket, err = dialer.DialContext(ctx, "tcp", target)
 	} else {
 		socket, err = (&net.Dialer{}).DialContext(ctx, "tcp", target)
@@ -150,7 +172,7 @@ func Dial(ctx context.Context, address string, headers http.Header) (*Conn, erro
 	if err := request.Write(socket); err != nil {
 		return nil, err
 	}
-	reader := bufio.NewReader(socket)
+	reader := bufio.NewReaderSize(socket, frameBufferSize)
 	response, err := http.ReadResponse(reader, request)
 	if err != nil {
 		return nil, err
@@ -218,7 +240,8 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 	if opcode == closeFrame {
 		c.sentClose = true
 	}
-	header := [14]byte{0x80 | opcode}
+	header := c.writeBuffer[:maxFrameHeader]
+	header[0] = 0x80 | opcode
 	size := 2
 	switch {
 	case len(payload) <= 125:
@@ -232,20 +255,55 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 		binary.BigEndian.PutUint64(header[2:], uint64(len(payload)))
 		size += 8
 	}
+	var mask [4]byte
 	if c.client {
 		header[1] |= 0x80
-		mask := header[size : size+4]
-		rand.Read(mask)
+		rand.Read(mask[:])
+		copy(header[size:], mask[:])
 		size += 4
-		masked := make([]byte, len(payload))
-		for i, value := range payload {
-			masked[i] = value ^ mask[i%4]
-		}
-		payload = masked
 	}
-	buffers := net.Buffers{header[:size], payload}
-	_, err := buffers.WriteTo(c.socket)
-	return err
+	if len(payload) <= smallFrameLimit {
+		frame := c.writeBuffer[:size+len(payload)]
+		if c.client {
+			maskBytes(frame[size:], payload, mask, 0)
+		} else {
+			copy(frame[size:], payload)
+		}
+		_, err := c.socket.Write(frame)
+		return err
+	}
+	if !c.client {
+		buffers := net.Buffers{header[:size], payload}
+		_, err := buffers.WriteTo(c.socket)
+		return err
+	}
+	buffer := maskBuffers.Get().(*[frameBufferSize]byte)
+	defer maskBuffers.Put(buffer)
+	if _, err := c.socket.Write(header[:size]); err != nil {
+		return err
+	}
+	for offset := 0; offset < len(payload); offset += frameBufferSize {
+		chunk := payload[offset:min(offset+frameBufferSize, len(payload))]
+		masked := buffer[:len(chunk)]
+		maskBytes(masked, chunk, mask, offset&3)
+		if _, err := c.socket.Write(masked); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func maskBytes(dst, src []byte, mask [4]byte, offset int) {
+	rotated := [4]byte{mask[offset&3], mask[(offset+1)&3], mask[(offset+2)&3], mask[(offset+3)&3]}
+	word := uint64(binary.NativeEndian.Uint32(rotated[:]))
+	word |= word << 32
+	for len(src) >= 8 {
+		binary.NativeEndian.PutUint64(dst, binary.NativeEndian.Uint64(src)^word)
+		dst, src = dst[8:], src[8:]
+	}
+	for i, value := range src {
+		dst[i] = value ^ mask[(offset+i)&3]
+	}
 }
 
 func (c *Conn) fail(code uint16, message string) error {
@@ -309,9 +367,7 @@ func (c *Conn) readFrame() (fin bool, opcode byte, payload []byte, err error) {
 		return
 	}
 	if masked {
-		for i := range payload {
-			payload[i] ^= mask[i%4]
-		}
+		maskBytes(payload, payload, mask, 0)
 	}
 	return
 }

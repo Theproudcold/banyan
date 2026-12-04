@@ -22,6 +22,7 @@ func TestPresets(t *testing.T) {
 		{"workstation", protocol.Workstation, map[string]string{"gui": "protected"}, nil, nil},
 		{"win-runner", protocol.Runner, map[string]string{"gui": "dedicated"}, nil, nil},
 		{"win-runner", protocol.Runner, map[string]string{"gui": "dedicated"}, []string{"playwright", "mobile-adb", "windows-gui"}, []string{"playwright", "windows-gui", "mobile-adb"}},
+		{"win-runner", protocol.Runner, map[string]string{"gui": "dedicated"}, []string{"ego-lite"}, []string{"ego-lite"}},
 		{"linux-server", protocol.Server, map[string]string{"headless": "true"}, nil, nil},
 		{"linux-server", protocol.Server, map[string]string{"headless": "true"}, []string{"docker"}, []string{"docker"}},
 	}
@@ -48,11 +49,16 @@ func TestPresets(t *testing.T) {
 				var args []string
 				switch plugin.Name {
 				case "playwright":
-					command, args = "npx", []string{"-y", "@playwright/mcp@latest"}
+					command, args = "npx", []string{"-y", "@playwright/mcp@latest", "--browser", "msedge"}
 				case "windows-gui":
-					command, args = "uvx", []string{"windows-mcp"}
+					command, args = "uvx", []string{"windows-mcp", "serve", "--transport", "stdio"}
 				case "mobile-adb":
 					command, args = "npx", []string{"-y", "@mobilenext/mobile-mcp@latest"}
+				case "ego-lite":
+					command, args = "@self", []string{"plugin", "ego-lite"}
+					if !slices.Equal(plugin.Capabilities, []string{"browser", "ego-lite"}) || plugin.TimeoutSec != 120 {
+						t.Errorf("unexpected ego-lite capabilities or timeout: %+v", plugin)
+					}
 				case "docker":
 					command, args = "docker", []string{"mcp", "gateway", "run"}
 				}
@@ -85,7 +91,7 @@ func TestPresetValidationAndRandomToken(t *testing.T) {
 
 func TestConfigDefaultsAndRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "banyan.json")
-	if err := os.WriteFile(path, []byte(`{"role":"runner","labels":{"group":"lab"},"token":"secret"}`), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(`{"role":"runner","labels":{"group":"lab"},"token":"secret","allowed_transfer_roots":["deliveries","other"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := Load(path)
@@ -97,6 +103,9 @@ func TestConfigDefaultsAndRoundTrip(t *testing.T) {
 		cfg.HeartbeatIntervalMS != 2000 || cfg.Labels["gui"] != "" ||
 		cfg.MaxOutputBytes != 4096 || cfg.MaxImageBytes != 153600 || cfg.UseRTK || cfg.CodexBin != "codex" {
 		t.Fatalf("incorrect defaults: %+v", cfg)
+	}
+	if !slices.Equal(cfg.AllowedTransferRoots, []string{"deliveries", "other"}) {
+		t.Fatalf("allowed_transfer_roots = %v", cfg.AllowedTransferRoots)
 	}
 	newPath := filepath.Join(filepath.Dir(path), "generated.json")
 	if err := cfg.SaveNew(newPath); err != nil {

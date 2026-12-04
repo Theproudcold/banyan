@@ -2,20 +2,25 @@ package logclean
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"time"
 
 	"banyan/internal/protocol"
 )
 
 const (
 	DefaultMaxImageBytes = 153600
+	MaxRawArtifactBytes  = 16 << 20
 	MaxSliceLines        = 200
 	defaultSliceLines    = 80
 	maxSliceLineBytes    = 8 << 10
@@ -27,6 +32,34 @@ type ArtifactStore struct {
 }
 
 var artifactID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+const binaryArtifactMIME = "application/octet-stream"
+const TextArtifactMIME = "text/plain"
+
+type imageFormat struct{ ext, mimeType string }
+
+var imageFormats = [...]imageFormat{
+	{".png", "image/png"},
+	{".jpg", "image/jpeg"},
+	{".webp", "image/webp"},
+	{".gif", "image/gif"},
+	{".bmp", "image/bmp"},
+	{".tiff", "image/tiff"},
+	{".bin", binaryArtifactMIME},
+}
+
+// RawArtifactMIME returns the safe Content-Type for a raw artifact response.
+func RawArtifactMIME(mimeType string) string {
+	if mimeType == TextArtifactMIME {
+		return mimeType
+	}
+	for _, format := range imageFormats {
+		if format.mimeType == mimeType {
+			return mimeType
+		}
+	}
+	return binaryArtifactMIME
+}
 
 func ValidArtifactID(id string) bool {
 	return artifactID.MatchString(id) && filepath.IsLocal(id+".log")
@@ -41,6 +74,96 @@ func NewArtifactStore(dataDir string) (*ArtifactStore, error) {
 		return nil, err
 	}
 	return &ArtifactStore{dir: dir}, nil
+}
+
+func (store *ArtifactStore) Prune(now time.Time, maxAge time.Duration, maxBytes int64, protectedJobIDs map[string]struct{}) (removed int, freedBytes int64, err error) {
+	root, err := os.OpenRoot(store.dir)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer root.Close()
+	entries, err := os.ReadDir(store.dir)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	var totalBytes int64
+	var remaining []fs.FileInfo
+	remove := func(info fs.FileInfo) error {
+		err := root.Remove(info.Name())
+		if err == nil {
+			removed++
+			freedBytes += info.Size()
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		totalBytes -= info.Size()
+		return nil
+	}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		ext := filepath.Ext(name)
+		base := strings.TrimSuffix(name, ext)
+		if !entry.Type().IsRegular() || !ValidArtifactID(base) ||
+			(ext != ".log" && !slices.ContainsFunc(imageFormats[:], func(format imageFormat) bool {
+				return format.ext == ext
+			})) {
+			continue
+		}
+		info, err := root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return removed, freedBytes, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		totalBytes += info.Size()
+		if protectedArtifact(base, protectedJobIDs) {
+			continue
+		}
+		if maxAge > 0 && now.Sub(info.ModTime()) > maxAge {
+			if err := remove(info); err != nil {
+				return removed, freedBytes, err
+			}
+			continue
+		}
+		remaining = append(remaining, info)
+	}
+	if maxBytes <= 0 || totalBytes <= maxBytes {
+		return removed, freedBytes, nil
+	}
+	slices.SortFunc(remaining, func(a, b fs.FileInfo) int {
+		if order := a.ModTime().Compare(b.ModTime()); order != 0 {
+			return order
+		}
+		return strings.Compare(a.Name(), b.Name())
+	})
+	for _, info := range remaining {
+		if totalBytes <= maxBytes {
+			break
+		}
+		if err := remove(info); err != nil {
+			return removed, freedBytes, err
+		}
+	}
+	return removed, freedBytes, nil
+}
+
+func protectedArtifact(base string, jobIDs map[string]struct{}) bool {
+	for {
+		if _, ok := jobIDs[base]; ok {
+			return true
+		}
+		i := strings.LastIndexByte(base, '-')
+		if i < 0 {
+			return false
+		}
+		base = base[:i]
+	}
 }
 
 func (store *ArtifactStore) CreateText(id string) (*os.File, error) {
@@ -90,12 +213,19 @@ func (store *ArtifactStore) ReadSlice(id string, offsetLine, limitLines int, gre
 }
 
 func (store *ArtifactStore) ReadSliceContext(ctx context.Context, id string, offsetLine, limitLines int, grepPattern string) (protocol.ReadArtifactResponse, error) {
+	return store.readText(ctx, id, max(offsetLine, 1), limitLines, grepPattern, false)
+}
+
+func (store *ArtifactStore) ReadTailContext(ctx context.Context, id string, limitLines int, grepPattern string) (protocol.ReadArtifactResponse, error) {
+	return store.readText(ctx, id, 1, limitLines, grepPattern, true)
+}
+
+func (store *ArtifactStore) readText(ctx context.Context, id string, offsetLine, limitLines int, grepPattern string, tail bool) (protocol.ReadArtifactResponse, error) {
 	result := protocol.ReadArtifactResponse{ArtifactID: id, Lines: []string{}}
 	if limitLines <= 0 {
 		limitLines = defaultSliceLines
 	}
 	limitLines = min(limitLines, MaxSliceLines)
-	offsetLine = max(offsetLine, 1)
 	file, err := store.OpenText(id)
 	if err != nil {
 		return result, err
@@ -106,50 +236,130 @@ func (store *ArtifactStore) ReadSliceContext(ctx context.Context, id string, off
 	if grepPattern != "" {
 		lineLimit = maxGrepLineBytes
 	}
-	reader := bufio.NewReader(file)
-	line := make([]byte, 0, maxSliceLineBytes)
+	reader := bufio.NewReaderSize(file, 64<<10)
+	var lineBuffer []byte
+	var tailOffsets []int
+	if tail {
+		tailOffsets = make([]int, limitLines)
+	}
+	tailStart := 0
+	var skippingLine bool
 	for {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
+		if result.TotalLines+1 < offsetLine {
+			part, err := reader.ReadSlice('\n')
+			switch err {
+			case nil:
+				result.TotalLines++
+				skippingLine = false
+			case bufio.ErrBufferFull:
+				skippingLine = true
+			case io.EOF:
+				if skippingLine || len(part) > 0 {
+					result.TotalLines++
+				}
+				return result, nil
+			default:
+				return result, err
+			}
+			continue
+		}
+		if !tail && result.NextOffset != 0 {
+			remaining, err := countArtifactLines(ctx, reader)
+			result.TotalLines += remaining
+			return result, err
+		}
 		part, prefix, err := reader.ReadLine()
 		if err == io.EOF {
+			if tail && len(result.Lines) > 0 {
+				result.StartOffset = tailOffsets[tailStart]
+				slices.Reverse(result.Lines[:tailStart])
+				slices.Reverse(result.Lines[tailStart:])
+				slices.Reverse(result.Lines)
+			}
 			return result, nil
 		}
 		if err != nil {
 			return result, err
 		}
-		line = append(line[:0], part...)
-		dropped := false
-		for prefix {
-			if err := ctx.Err(); err != nil {
-				return result, err
+		line := part[:min(lineLimit, len(part))]
+		dropped := len(line) < len(part)
+		if prefix {
+			lineBuffer = append(lineBuffer[:0], line...)
+			for prefix {
+				if err := ctx.Err(); err != nil {
+					return result, err
+				}
+				part, prefix, err = reader.ReadLine()
+				if err != nil && err != io.EOF {
+					return result, err
+				}
+				count := min(lineLimit-len(lineBuffer), len(part))
+				lineBuffer = append(lineBuffer, part[:count]...)
+				dropped = dropped || count < len(part)
 			}
-			part, prefix, err = reader.ReadLine()
-			if err != nil && err != io.EOF {
-				return result, err
-			}
-			count := min(lineLimit-len(line), len(part))
-			line = append(line, part[:count]...)
-			dropped = dropped || count < len(part)
+			line = lineBuffer
 		}
 		result.TotalLines++
-		if result.TotalLines < offsetLine {
-			continue
-		}
 		if grepPattern != "" {
 			result.Truncated = result.Truncated || dropped
+			result.LinesClipped = result.LinesClipped || (tail && dropped)
 			if pattern != nil && !pattern.Match(line) || pattern == nil && !strings.Contains(string(line), grepPattern) {
 				continue
 			}
 		}
-		if len(result.Lines) >= limitLines {
+		if !tail && len(result.Lines) >= limitLines {
+			result.NextOffset = result.TotalLines
 			result.Truncated = true
 			continue
 		}
 		lineText := strings.ToValidUTF8(string(line), "�")
-		result.Truncated = result.Truncated || dropped || len(lineText) > maxSliceLineBytes
-		result.Lines = append(result.Lines, Limit(lineText, maxSliceLineBytes))
+		result.LinesClipped = result.LinesClipped || dropped || len(lineText) > maxSliceLineBytes
+		result.Truncated = result.Truncated || result.LinesClipped
+		if len(lineText) > maxSliceLineBytes {
+			// The clipped prefix must not retain a large grep buffer.
+			lineText = strings.Clone(Limit(lineText, maxSliceLineBytes))
+		}
+		if tail && len(result.Lines) == limitLines {
+			result.Lines[tailStart] = lineText
+			tailOffsets[tailStart] = result.TotalLines
+			tailStart = (tailStart + 1) % limitLines
+			result.Truncated = true
+			continue
+		}
+		if tail {
+			tailOffsets[len(result.Lines)] = result.TotalLines
+		} else if len(result.Lines) == 0 {
+			result.StartOffset = result.TotalLines
+		}
+		result.Lines = append(result.Lines, lineText)
+	}
+}
+
+func countArtifactLines(ctx context.Context, reader *bufio.Reader) (int, error) {
+	var count int
+	var unterminated bool
+	for {
+		if err := ctx.Err(); err != nil {
+			return count, err
+		}
+		chunk, err := reader.Peek(reader.Size())
+		if len(chunk) > 0 {
+			count += bytes.Count(chunk, []byte{'\n'})
+			unterminated = chunk[len(chunk)-1] != '\n'
+		}
+		if err == io.EOF {
+			if unterminated {
+				count++
+			}
+			return count, ctx.Err()
+		}
+		if err != nil {
+			return count, err
+		}
+		_, _ = reader.Discard(len(chunk))
 	}
 }
 
@@ -178,12 +388,13 @@ func (store *ArtifactStore) SpillImage(data []byte, mimeType, id string) (ImageR
 func (store *ArtifactStore) saveImage(data []byte, mimeType, id, reason string) (ImageResult, error) {
 	result := ImageResult{MIMEType: mimeType}
 	mediaType, _, _ := strings.Cut(mimeType, ";")
-	ext := map[string]string{
-		"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
-		"image/gif": ".gif", "image/bmp": ".bmp", "image/tiff": ".tiff",
-	}[strings.ToLower(strings.TrimSpace(mediaType))]
-	if ext == "" {
-		ext = ".bin"
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	ext := ".bin"
+	for _, format := range imageFormats {
+		if format.mimeType == mediaType {
+			ext = format.ext
+			break
+		}
 	}
 	if err := store.save(id, ext, data); err != nil {
 		return result, err
@@ -191,4 +402,91 @@ func (store *ArtifactStore) saveImage(data []byte, mimeType, id, reason string) 
 	result.ArtifactID = id
 	result.Notice = fmt.Sprintf("%s. Image saved as artifact %s%s (%d bytes)", reason, id, ext, len(data))
 	return result, nil
+}
+
+func (store *ArtifactStore) ReadImage(ctx context.Context, id string) ([]byte, string, error) {
+	return store.readRaw(ctx, id, imageFormats[:])
+}
+
+func (store *ArtifactStore) ReadRaw(ctx context.Context, id string) ([]byte, string, error) {
+	formats := append(imageFormats[:], imageFormat{".log", TextArtifactMIME})
+	return store.readRaw(ctx, id, formats)
+}
+
+func (store *ArtifactStore) readRaw(ctx context.Context, id string, formats []imageFormat) ([]byte, string, error) {
+	if !ValidArtifactID(id) {
+		return nil, "", errors.New("invalid artifact ID")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	root, err := os.OpenRoot(store.dir)
+	if err != nil {
+		return nil, "", err
+	}
+	defer root.Close()
+	for _, format := range formats {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		name := id + format.ext
+		info, err := root.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		if err := checkRawArtifact(info); err != nil {
+			return nil, "", err
+		}
+		data, err := readRawArtifact(ctx, root, name, info)
+		if err != nil {
+			return nil, "", err
+		}
+		return data, format.mimeType, nil
+	}
+	return nil, "", fs.ErrNotExist
+}
+
+func checkRawArtifact(info fs.FileInfo) error {
+	if !info.Mode().IsRegular() {
+		return errors.New("artifact is not a regular file")
+	}
+	if info.Size() > MaxRawArtifactBytes {
+		return fmt.Errorf("artifact exceeds the %d-byte raw limit", MaxRawArtifactBytes)
+	}
+	return nil
+}
+
+func readRawArtifact(ctx context.Context, root *os.Root, name string, expected fs.FileInfo) ([]byte, error) {
+	file, err := root.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRawArtifact(info); err != nil {
+		return nil, err
+	}
+	if !os.SameFile(expected, info) {
+		return nil, errors.New("artifact changed while opening")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(file, MaxRawArtifactBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxRawArtifactBytes {
+		return nil, fmt.Errorf("artifact exceeds the %d-byte raw limit", MaxRawArtifactBytes)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return data, nil
 }

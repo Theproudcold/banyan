@@ -65,7 +65,7 @@ func waitServer(t *testing.T, done <-chan error) {
 }
 
 func TestDialUpgradeTextAndAuth(t *testing.T) {
-	sizes := []int{0, 10, 125, 126, 4096, 65535, 65536, 128 * 1024}
+	sizes := []int{0, 10, 125, 126, 4096, 4097, 65535, 65536, 128*1024 + 7}
 	address, done := startServer(t, "secret", func(conn *Conn) error {
 		for range sizes {
 			data, err := conn.ReadText()
@@ -89,9 +89,13 @@ func TestDialUpgradeTextAndAuth(t *testing.T) {
 	conn := dialTest(t, address, http.Header{"authorization": {"Bearer secret"}})
 	for _, size := range sizes {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
-			want := bytes.Repeat([]byte("x"), size)
-			if err := conn.WriteText(want); err != nil {
+			payload := bytes.Repeat([]byte("abcd1234XYZ"), (size+10)/11)[:size]
+			want := bytes.Clone(payload)
+			if err := conn.WriteText(payload); err != nil {
 				t.Fatal(err)
+			}
+			if !bytes.Equal(payload, want) {
+				t.Fatal("WriteText modified its input")
 			}
 			got, err := conn.ReadText()
 			if err != nil || !bytes.Equal(got, want) {
@@ -100,6 +104,93 @@ func TestDialUpgradeTextAndAuth(t *testing.T) {
 		})
 	}
 	waitServer(t, done)
+}
+
+func TestMaskBytes(t *testing.T) {
+	mask := [4]byte{0x13, 0x7e, 0x85, 0xc2}
+	for _, length := range []int{0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 31, 65539} {
+		for offset := range 4 {
+			t.Run(fmt.Sprintf("length=%d/offset=%d", length, offset), func(t *testing.T) {
+				src := make([]byte, length)
+				want := make([]byte, length)
+				for i := range src {
+					src[i] = byte(i*31 + 17)
+					want[i] = src[i] ^ mask[(offset+i)%4]
+				}
+				untouched := bytes.Clone(src)
+				dst := make([]byte, length)
+				maskBytes(dst, src, mask, offset)
+				if !bytes.Equal(dst, want) || !bytes.Equal(src, untouched) {
+					t.Fatal("out-of-place masking differs from reference or modified its input")
+				}
+				maskBytes(src, src, mask, offset)
+				if !bytes.Equal(src, want) {
+					t.Fatal("in-place masking differs from reference")
+				}
+			})
+		}
+	}
+}
+
+func TestUpgradeReadBuffer(t *testing.T) {
+	for _, prebuffered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prebuffered=%t", prebuffered), func(t *testing.T) {
+			socket, remote := net.Pipe()
+			defer socket.Close()
+			defer remote.Close()
+			deadline := time.Now().Add(5 * time.Second)
+			_ = socket.SetDeadline(deadline)
+			_ = remote.SetDeadline(deadline)
+			reader := bufio.NewReader(socket)
+			if prebuffered {
+				frame := []byte{0x81, 0x81, 1, 2, 3, 4, 'x' ^ 1}
+				reader.Reset(io.MultiReader(bytes.NewReader(frame), socket))
+				if _, err := reader.Peek(len(frame)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writer := testUpgradeWriter{
+				ResponseWriter: httptest.NewRecorder(), socket: socket,
+				buffer: bufio.NewReadWriter(reader, bufio.NewWriter(socket)),
+			}
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+			req.Header.Set("Sec-WebSocket-Version", "13")
+			req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+			done := make(chan error, 1)
+			go func() {
+				_, err := http.ReadResponse(bufio.NewReader(remote), req)
+				done <- err
+			}()
+			conn, err := Upgrade(writer, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitServer(t, done)
+			if prebuffered {
+				if conn.reader != reader {
+					t.Fatal("Upgrade replaced a reader with buffered data")
+				}
+				got, err := conn.ReadText()
+				if err != nil || string(got) != "x" {
+					t.Fatalf("buffered frame = %q, %v", got, err)
+				}
+			} else if conn.reader.Size() != 64<<10 {
+				t.Fatalf("read buffer size = %d, want 64 KiB", conn.reader.Size())
+			}
+		})
+	}
+}
+
+type testUpgradeWriter struct {
+	http.ResponseWriter
+	socket net.Conn
+	buffer *bufio.ReadWriter
+}
+
+func (w testUpgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.socket, w.buffer, nil
 }
 
 func TestConcurrentWrites(t *testing.T) {

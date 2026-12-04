@@ -196,7 +196,7 @@ func cliProcess(t *testing.T, args []string) *exec.Cmd {
 	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestCLIHelper$")
 	cmd.Env = append(os.Environ(), "AUDIT_CLI_ARGS="+string(raw),
-		"BANYAN_HUB_URL=", "BANYAN_TOKEN=")
+		"BANYAN_HUB_URL=", "BANYAN_TOKEN=", "BANYAN_TLS_CA=")
 	return cmd
 }
 

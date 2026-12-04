@@ -2,12 +2,15 @@ package logclean
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"unicode/utf8"
 )
 
@@ -24,6 +27,114 @@ func TestCleanerStripsEscapesCollapsesProgressAndFolds(t *testing.T) {
 	if !slices.Equal(result.ErrorHighlights, []string{"--- FAIL: TestBroken (0.01s)"}) {
 		t.Fatalf("highlight = %q", result.ErrorHighlights)
 	}
+}
+
+func TestScanLogMatchesBytewiseReference(t *testing.T) {
+	const bufferSize = 64 << 10
+	readErr := errors.New("build log interrupted")
+	for _, tc := range []struct {
+		name, input string
+		limit       int
+		readErr     error
+	}{
+		{name: "plain long log", input: strings.Repeat("compile package\n\nlink binary\n", 12000), limit: 8192},
+		{name: "ANSI and carriage returns", input: "10%\r\x1b[32m100%\x1b[0m\r\n\x1b]title\nignored\x07text\n\x1b]link\x1bXignored\x1b\\last\nold\r", limit: 8192},
+		{name: "split CSI", input: strings.Repeat("a", bufferSize-1) + "\x1b[31mred\x1b[0m\nplain\n", limit: bufferSize + 8},
+		{name: "split OSC terminator", input: "\x1b]" + strings.Repeat("x", bufferSize-3) + "\x1b\\text\n", limit: 8192},
+		{name: "split CRLF", input: strings.Repeat("x", bufferSize-1) + "\r\nnew", limit: bufferSize},
+		{name: "exact buffer with no newline", input: strings.Repeat("x", bufferSize), limit: bufferSize},
+		{name: "no trailing newline and invalid UTF-8", input: "first\xff\n\nlast\xff\xfe界", limit: 8192},
+		{name: "clipped head and tail", input: "HEAD界" + strings.Repeat("0123456789", 20000) + "界TAIL\nfinal", limit: 8193},
+		{name: "clipped progress overwritten", input: strings.Repeat("x", bufferSize+1) + "\rfinished\n", limit: 8192},
+		{name: "read error with partial line", input: "first\n\x1b[32mpartial", limit: 8192, readErr: readErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var raw io.Reader = strings.NewReader(tc.input)
+			if tc.readErr != nil {
+				raw = io.MultiReader(raw, iotest.ErrReader(tc.readErr))
+			}
+			var got []string
+			count, clipped, err := scanLog(raw, tc.limit, func(line string) { got = append(got, line) })
+			want, wantClipped := scanLogBytewiseReference(tc.input, tc.limit)
+			if !slices.Equal(got, want) || count != uint64(len(tc.input)) || clipped != wantClipped || err != tc.readErr {
+				t.Fatalf("scan returned %d lines, %d bytes, clipped=%t, err=%v; want %d lines, %d bytes, clipped=%t, err=%v",
+					len(got), count, clipped, err, len(want), len(tc.input), wantClipped, tc.readErr)
+			}
+		})
+	}
+}
+
+// The reference keeps whole lines so the expected clipping is independent of the scanner's ring buffer.
+func scanLogBytewiseReference(input string, limit int) (lines []string, clipped bool) {
+	const (
+		text = iota
+		escape
+		csi
+		osc
+		oscEscape
+	)
+	state := text
+	var line []byte
+	var overwrite bool
+	emit := func() {
+		var preview string
+		if len(line) > limit {
+			clipped = true
+			head := limit / 2
+			preview = string(line[:head]) + " … " + string(line[len(line)-(limit-head):])
+		} else {
+			preview = string(line)
+		}
+		lines = append(lines, strings.ToValidUTF8(preview, ""))
+		line, overwrite = line[:0], false
+	}
+	for i := range len(input) {
+		b := input[i]
+		switch state {
+		case escape:
+			switch b {
+			case '[':
+				state = csi
+			case ']':
+				state = osc
+			default:
+				state = text
+			}
+		case csi:
+			if b >= '@' && b <= '~' {
+				state = text
+			}
+		case osc:
+			if b == '\a' {
+				state = text
+			} else if b == '\x1b' {
+				state = oscEscape
+			}
+		case oscEscape:
+			state = osc
+			if b == '\\' || b == '\a' {
+				state = text
+			}
+		case text:
+			switch b {
+			case '\x1b':
+				state = escape
+			case '\r':
+				overwrite = true
+			case '\n':
+				emit()
+			default:
+				if overwrite {
+					line, overwrite = line[:0], false
+				}
+				line = append(line, b)
+			}
+		}
+	}
+	if len(line) > 0 {
+		emit()
+	}
+	return lines, clipped
 }
 
 func TestCommandAwareDiagnostics(t *testing.T) {

@@ -6,9 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"banyan/internal/protocol"
 )
@@ -19,6 +21,18 @@ type Config struct {
 	DataDir      string `json:"data_dir"`
 	GlobalPaused bool   `json:"global_paused"`
 
+	WorkerTokens map[string]string `json:"worker_tokens,omitempty"`
+	TLSCert      string            `json:"tls_cert,omitempty"`
+	TLSKey       string            `json:"tls_key,omitempty"`
+	TLSCA        string            `json:"tls_ca,omitempty"`
+
+	JobRetentionDays      int   `json:"job_retention_days,omitempty"`
+	MaxStoredJobs         int   `json:"max_stored_jobs,omitempty"`
+	ArtifactRetentionDays int   `json:"artifact_retention_days,omitempty"`
+	ArtifactMaxBytes      int64 `json:"artifact_max_bytes,omitempty"`
+	BranchRetentionDays   int   `json:"branch_retention_days,omitempty"`
+	MaxBranchesPerRepo    int   `json:"max_branches_per_repo,omitempty"`
+
 	HubURL                  string            `json:"hub_url"`
 	NodeID                  string            `json:"node_id"`
 	NodeName                string            `json:"node_name"`
@@ -28,7 +42,10 @@ type Config struct {
 	WorkstationMaxCPU       float64           `json:"workstation_max_cpu"`
 	WorkstationMinFreeMemMB uint64            `json:"workstation_min_free_mem_mb"`
 	HeartbeatIntervalMS     int               `json:"heartbeat_interval_ms"`
+	MaxConcurrentJobs       int               `json:"max_concurrent_jobs,omitempty"`
+	MaxWorktreesPerRepo     int               `json:"max_worktrees_per_repo,omitempty"`
 	WorkspaceRoot           string            `json:"workspace_root"`
+	AllowedTransferRoots    []string          `json:"allowed_transfer_roots,omitempty"`
 	Plugins                 []PluginConfig    `json:"plugins"`
 	MaxOutputBytes          int               `json:"max_output_bytes"`
 	MaxImageBytes           int               `json:"max_image_bytes"`
@@ -37,16 +54,26 @@ type Config struct {
 	CodexArgs               []string          `json:"codex_args,omitempty"`
 }
 
+// RetentionAge converts a validated day count to a duration without overflow.
+func RetentionAge(days int) time.Duration {
+	const day = 24 * time.Hour
+	if int64(days) > math.MaxInt64/int64(day) {
+		return math.MaxInt64
+	}
+	return time.Duration(days) * day
+}
+
 type PluginConfig struct {
-	Name         string            `json:"name"`
-	Enabled      bool              `json:"enabled"`
-	Command      string            `json:"command"`
-	Args         []string          `json:"args,omitempty"`
-	Env          map[string]string `json:"env,omitempty"`
-	Capabilities []string          `json:"capabilities,omitempty"`
-	GUIExclusive bool              `json:"gui_exclusive"`
-	TimeoutSec   int               `json:"timeout_sec"`
-	Description  string            `json:"description"`
+	Name           string            `json:"name"`
+	Enabled        bool              `json:"enabled"`
+	Command        string            `json:"command"`
+	Args           []string          `json:"args,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	Capabilities   []string          `json:"capabilities,omitempty"`
+	GUIExclusive   bool              `json:"gui_exclusive"`
+	TimeoutSec     int               `json:"timeout_sec"`
+	IdleTimeoutSec int               `json:"idle_timeout_sec,omitempty"`
+	Description    string            `json:"description"`
 }
 
 func Defaults() Config {
@@ -121,9 +148,10 @@ func GeneratePreset(preset string, plugins []string, hubURL, token string) (Conf
 		cfg.Role = protocol.Runner
 		cfg.Labels = map[string]string{"gui": "dedicated"}
 		available = []PluginConfig{
-			{Name: "playwright", Command: "npx", Args: []string{"-y", "@playwright/mcp@latest"}, Capabilities: []string{"browser"}, GUIExclusive: true, TimeoutSec: 120, Description: "Playwright browser automation"},
-			{Name: "windows-gui", Command: "uvx", Args: []string{"windows-mcp"}, Capabilities: []string{"desktop"}, GUIExclusive: true, TimeoutSec: 120, Description: "Windows desktop automation"},
+			{Name: "playwright", Command: "npx", Args: []string{"-y", "@playwright/mcp@latest", "--browser", "msedge"}, Capabilities: []string{"browser"}, GUIExclusive: true, TimeoutSec: 120, Description: "Playwright browser automation"},
+			{Name: "windows-gui", Command: "uvx", Args: []string{"windows-mcp", "serve", "--transport", "stdio"}, Capabilities: []string{"desktop"}, GUIExclusive: true, TimeoutSec: 120, Description: "Windows desktop automation"},
 			{Name: "mobile-adb", Command: "npx", Args: []string{"-y", "@mobilenext/mobile-mcp@latest"}, Capabilities: []string{"mobile"}, GUIExclusive: true, TimeoutSec: 120, Description: "Mobile device automation"},
+			{Name: "ego-lite", Command: "@self", Args: []string{"plugin", "ego-lite"}, Capabilities: []string{"browser", "ego-lite"}, GUIExclusive: true, TimeoutSec: 120, Description: "Ego Lite browser automation via ego-browser"},
 		}
 	case "linux-server":
 		cfg.Role = protocol.Server

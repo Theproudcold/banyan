@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"banyan/internal/config"
 	"banyan/internal/gitsync"
@@ -43,6 +45,69 @@ func TestCodexSandboxArguments(t *testing.T) {
 	}
 	if _, err := codexExecArgs(nil, protocol.RemoteCodexRequest{Sandbox: "unknown"}); err == nil {
 		t.Fatal("unknown sandbox accepted")
+	}
+}
+
+func TestJobTimeoutsOverHTTP(t *testing.T) {
+	cfg := integrationConfig(t)
+	server := startMesh(t, cfg)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slow := protocol.PipelineStep{
+		Name: "slow", Command: exe, Args: []string{"-test.run=^TestMilestoneTwoStepProcess$"},
+		Env: map[string]string{"BANYAN_M2_STEP": "slow"},
+	}
+	command := protocol.JobRequest{Command: slow.Command, Args: slow.Args, Env: slow.Env}
+	for _, seconds := range []int{-1, 86401} {
+		command.TimeoutSec = seconds
+		request(t, server, cfg.Token, http.MethodPost, "/api/jobs/run", command, http.StatusBadRequest, nil)
+		request(t, server, cfg.Token, http.MethodPost, "/api/jobs/pipeline", protocol.PipelineRequest{
+			TimeoutSec: seconds, Steps: []protocol.PipelineStep{slow},
+		}, http.StatusBadRequest, nil)
+		invalidStep := slow
+		invalidStep.TimeoutSec = seconds
+		request(t, server, cfg.Token, http.MethodPost, "/api/jobs/pipeline", protocol.PipelineRequest{
+			Steps: []protocol.PipelineStep{slow, invalidStep},
+		}, http.StatusBadRequest, nil)
+	}
+
+	command.TimeoutSec = 1
+	stepTimeout := slow
+	stepTimeout.TimeoutSec = 1
+	for _, test := range []struct {
+		name, path, message string
+		input               any
+	}{
+		{"command", "/api/jobs/run", "command timed out after 1s", command},
+		{"pipeline", "/api/jobs/pipeline", "pipeline timed out after 1s", protocol.PipelineRequest{
+			TimeoutSec: 1, Steps: []protocol.PipelineStep{slow, slow},
+		}},
+		{"step", "/api/jobs/pipeline", `step "slow" timed out after 1s`, protocol.PipelineRequest{
+			TimeoutSec: 10, Steps: []protocol.PipelineStep{stepTimeout, slow},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var accepted protocol.JobRecord
+			request(t, server, cfg.Token, http.MethodPost, test.path, test.input, http.StatusAccepted, &accepted)
+			result := waitResult(t, server, cfg.Token, accepted.JobID)
+			if result.Status != protocol.Failed || !strings.Contains(result.Summary, test.message) {
+				t.Fatalf("timeout result: %+v", result.JobResult)
+			}
+			if test.path == "/api/jobs/pipeline" && (len(result.Steps) != 1 || result.Steps[0].Status != protocol.Failed) {
+				t.Fatalf("pipeline should stop with one failed step: %+v", result.Steps)
+			}
+		})
+	}
+}
+
+func TestWorkerRejectsNegativePluginIdleTimeout(t *testing.T) {
+	cfg := integrationConfig(t)
+	cfg.HubURL = "http://localhost:7788"
+	cfg.Plugins = []config.PluginConfig{{Name: "invalid-ttl", IdleTimeoutSec: -1}}
+	if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "idle_timeout_sec") {
+		t.Fatalf("New with negative idle timeout returned %v", err)
 	}
 }
 
@@ -163,11 +228,12 @@ func TestSyncPipelineStopsOnFailureAndReadsArtifactOverWS(t *testing.T) {
 	}
 }
 
-func TestRemoteCodexRunsMockOnIsolatedBranchWithWriteLease(t *testing.T) {
+func TestConcurrentSameRepoJobsUseIsolatedWorktrees(t *testing.T) {
 	source := integrationRepo(t)
 	writeFixture(t, source, "base.txt", "dirty source should not transfer\n")
 	writeFixture(t, source, "source-only.txt", "not part of clean HEAD")
 	cfg := integrationConfig(t)
+	cfg.MaxWorktreesPerRepo = 1
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -175,47 +241,126 @@ func TestRemoteCodexRunsMockOnIsolatedBranchWithWriteLease(t *testing.T) {
 	cfg.CodexBin = exe
 	cfg.CodexArgs = []string{"--mock-default"}
 	control := t.TempDir()
-	ready, gate := filepath.Join(control, "ready"), filepath.Join(control, "gate")
-	t.Setenv("BANYAN_M2_CODEX_READY", ready)
-	t.Setenv("BANYAN_M2_CODEX_GATE", gate)
+	t.Setenv("BANYAN_M2_CODEX_CONTROL", control)
 	server := startMesh(t, cfg)
 	input := protocol.RemoteCodexRequest{
 		RepoPath: source, Prompt: "make a mock change", TimeoutSec: 45, ExtraArgs: []string{"--mock-argument"},
 	}
-	var first protocol.JobRecord
-	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/codex", input, http.StatusAccepted, &first)
-	await(t, "mock Codex holds the workspace lease", func() bool {
-		branch, err := os.ReadFile(ready)
-		return err == nil && string(branch) == "banyan/"+first.JobID
-	})
+	startWriter := func() protocol.JobRecord {
+		t.Helper()
+		var job protocol.JobRecord
+		request(t, server, cfg.Token, http.MethodPost, "/api/jobs/codex", input, http.StatusAccepted, &job)
+		await(t, "mock Codex holds its checkout lease for "+job.JobID, func() bool {
+			branch, err := os.ReadFile(filepath.Join(control, job.JobID+".ready"))
+			return err == nil && string(branch) == "banyan/"+job.JobID
+		})
+		return job
+	}
+	first, second := startWriter(), startWriter()
 	var blocked protocol.JobRecord
 	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/codex", input, http.StatusAccepted, &blocked)
 	blocked = waitResult(t, server, cfg.Token, blocked.JobID)
 	if blocked.Status != protocol.Failed || !strings.Contains(blocked.Summary, "workspace is busy") {
 		t.Fatalf("concurrent write result: %+v", blocked)
 	}
-	writeFixture(t, control, "gate", "go")
-	first = waitResult(t, server, cfg.Token, first.JobID)
-	if first.Status != protocol.Succeeded || first.Sync == nil || first.Sync.Branch != "banyan/"+first.JobID ||
-		first.ArtifactID != first.JobID || !strings.Contains(first.Summary, "mock Codex finished") ||
-		!slices.Equal(first.ChangedFiles, []string{"base.txt", "worker.txt"}) ||
-		!strings.Contains(first.DiffPatch, "+committed by mock") || !strings.Contains(first.DiffPatch, "+untracked by mock") ||
-		strings.Contains(first.DiffPatch, "dirty source") || first.ReturnedBytes > 4096 {
-		t.Fatalf("remote Codex result: %+v", first)
+	finishWriter := func(job protocol.JobRecord, otherID string) {
+		t.Helper()
+		writeFixture(t, control, job.JobID+".gate", "go")
+		job = waitResult(t, server, cfg.Token, job.JobID)
+		if job.Status != protocol.Succeeded || job.Sync == nil || job.Sync.Branch != "banyan/"+job.JobID ||
+			job.ArtifactID != job.JobID || !strings.Contains(job.Summary, "mock Codex finished") ||
+			!slices.Equal(job.ChangedFiles, []string{"base.txt", "worker.txt"}) ||
+			!strings.Contains(job.DiffPatch, "+committed by mock "+job.JobID) || !strings.Contains(job.DiffPatch, "+untracked by mock") ||
+			strings.Contains(job.DiffPatch, otherID) || strings.Contains(job.DiffPatch, "dirty source") || job.ReturnedBytes > 4096 {
+			t.Fatalf("remote Codex result: %+v", job)
+		}
 	}
-	var second protocol.JobRecord
-	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/codex", input, http.StatusAccepted, &second)
-	second = waitResult(t, server, cfg.Token, second.JobID)
-	if second.Status != protocol.Succeeded || second.Sync == nil || second.Sync.Branch != "banyan/"+second.JobID {
-		t.Fatalf("lease was not released for next job: %+v", second)
+	finishWriter(second, first.JobID)
+	var pipeline protocol.JobRecord
+	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/pipeline", protocol.PipelineRequest{
+		RepoPath: source, IncludeOverlay: true, Steps: []protocol.PipelineStep{{
+			Command: exe, Args: []string{"-test.run=^TestMilestoneTwoStepProcess$"},
+			Env: map[string]string{"BANYAN_M2_STEP": "worktree-overlay"},
+		}},
+	}, http.StatusAccepted, &pipeline)
+	pipeline = waitResult(t, server, cfg.Token, pipeline.JobID)
+	if pipeline.Status != protocol.Succeeded || pipeline.Sync == nil || pipeline.Sync.Branch != "" || len(pipeline.Steps) != 1 {
+		t.Fatalf("pipeline while a write job held the primary checkout: %+v", pipeline)
 	}
+	finishWriter(first, second.JobID)
 	if got, err := os.ReadFile(filepath.Join(source, "base.txt")); err != nil || string(got) != "dirty source should not transfer\n" {
 		t.Fatalf("source repo was changed: %q %v", got, err)
 	}
 }
 
+func TestWorkerRejectsNegativeWorktreeCount(t *testing.T) {
+	cfg := integrationConfig(t)
+	cfg.MaxWorktreesPerRepo = -1
+	if _, err := New(cfg); err == nil || !strings.Contains(err.Error(), "max_worktrees_per_repo") {
+		t.Fatalf("negative worktree count: %v", err)
+	}
+}
+
+func TestJobOutputLiveBatchesPreserveDiskLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "job.log")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	node := &Worker{logCh: make(chan protocol.JobLogPayload, 128)}
+	node.logConnected.Store(true)
+	output := &jobOutput{file: file, jobID: "live-test", offerLog: node.offerLog}
+	write := func(data []byte, stderr bool) {
+		t.Helper()
+		if n, err := output.write(data, stderr); err != nil || n != len(data) {
+			t.Fatalf("log write = %d, %v", n, err)
+		}
+	}
+	prefix := bytes.Repeat([]byte{'x'}, liveLogBatchBytes-1)
+	runeBytes := []byte("林")
+	write(append(bytes.Clone(prefix), runeBytes[0]), false)
+	write(runeBytes[1:], false)
+	invalid := bytes.Repeat([]byte{0xff, 'y'}, liveLogBatchBytes/2)
+	write(invalid, true)
+	output.flushLive(true)
+	var streamed strings.Builder
+	for seq := uint64(1); len(node.logCh) > 0; seq++ {
+		chunk := <-node.logCh
+		if chunk.Seq != seq || chunk.JobID != "live-test" || !utf8.ValidString(chunk.Chunk) || len(chunk.Chunk) > protocol.MaxJobLogChunkBytes {
+			t.Fatalf("invalid log frame %d with %d bytes", chunk.Seq, len(chunk.Chunk))
+		}
+		streamed.WriteString(chunk.Chunk)
+	}
+	if want := string(prefix) + string(runeBytes) + strings.ToValidUTF8(string(invalid), "\uFFFD"); streamed.String() != want {
+		t.Fatal("live batching changed valid bytes or split a UTF-8 rune")
+	}
+	for range cap(node.logCh) {
+		node.offerLog(protocol.JobLogPayload{})
+	}
+	write([]byte("queue full\n"), false)
+	output.flushLive(true)
+	if len(node.logCh) != cap(node.logCh) {
+		t.Fatal("a full queue should drop new chunks")
+	}
+	node.logConnected.Store(false)
+	<-node.logCh
+	write([]byte("disconnected\n"), true)
+	output.flushLive(true)
+	if len(node.logCh) != cap(node.logCh)-1 {
+		t.Fatal("a disconnected worker should drop new chunks")
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := bytes.Join([][]byte{prefix, runeBytes, invalid, []byte("queue full\ndisconnected\n")}, nil)
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, want) {
+		t.Fatalf("disk log changed: %d bytes, %v", len(raw), err)
+	}
+}
+
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == "exec" && os.Getenv("BANYAN_M2_CODEX_READY") != "" {
+	if len(os.Args) > 1 && os.Args[1] == "exec" && os.Getenv("BANYAN_M2_CODEX_CONTROL") != "" {
 		if err := runMockCodex(); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
@@ -243,11 +388,13 @@ func runMockCodex() error {
 	if _, err := os.Stat("worker.txt"); !os.IsNotExist(err) {
 		return fmt.Errorf("previous job's untracked file leaked into write job (%v)", err)
 	}
-	if err := os.WriteFile(os.Getenv("BANYAN_M2_CODEX_READY"), []byte(branch), 0o600); err != nil {
+	id := strings.TrimPrefix(branch, "banyan/")
+	control := os.Getenv("BANYAN_M2_CODEX_CONTROL")
+	if err := os.WriteFile(filepath.Join(control, id+".ready"), []byte(branch), 0o600); err != nil {
 		return err
 	}
 	fmt.Println("mock Codex started")
-	gate := os.Getenv("BANYAN_M2_CODEX_GATE")
+	gate := filepath.Join(control, id+".gate")
 	for deadline := time.Now().Add(30 * time.Second); ; {
 		if _, err := os.Stat(gate); err == nil {
 			break
@@ -257,7 +404,7 @@ func runMockCodex() error {
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if err := os.WriteFile("base.txt", []byte("committed by mock\n"), 0o600); err != nil {
+	if err := os.WriteFile("base.txt", []byte("committed by mock "+id+"\n"), 0o600); err != nil {
 		return err
 	}
 	if _, err := fixtureGit(".", "commit", "-am", "mock committed change"); err != nil {
@@ -272,6 +419,8 @@ func runMockCodex() error {
 
 func TestMilestoneTwoStepProcess(t *testing.T) {
 	switch os.Getenv("BANYAN_M2_STEP") {
+	case "slow":
+		time.Sleep(15 * time.Second)
 	case "verify":
 		for name, want := range map[string]string{
 			"base.txt": "dirty source\n", "overlay.txt": "untracked input\n",
@@ -283,6 +432,16 @@ func TestMilestoneTwoStepProcess(t *testing.T) {
 			}
 		}
 		fmt.Println("workspace verified")
+	case "worktree-overlay":
+		for name, want := range map[string]string{"base.txt": "dirty source should not transfer\n", "source-only.txt": "not part of clean HEAD"} {
+			got, err := os.ReadFile(name)
+			if err != nil || string(got) != want {
+				t.Fatalf("unexpected overlay file %s: %q %v", name, got, err)
+			}
+		}
+		if _, err := os.Stat("worker.txt"); !os.IsNotExist(err) {
+			t.Fatalf("previous writer's file leaked into the overlay: %v", err)
+		}
 	case "fail":
 		for i := range 220 {
 			if i == 100 {

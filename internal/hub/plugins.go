@@ -65,6 +65,10 @@ func (hub *Hub) servePluginCall(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	session, ok := readJobSession(w, r, nil, "")
+	if !ok {
+		return
+	}
 	if strings.TrimSpace(input.Plugin) == "" || strings.TrimSpace(input.Tool) == "" {
 		writeError(w, http.StatusBadRequest, "plugin and tool are required")
 		return
@@ -75,6 +79,7 @@ func (hub *Hub) servePluginCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	input.Selector.RequirePlugin = input.Plugin
+	session.setHints("", input.Plugin+"."+input.Tool)
 	payload, err := json.Marshal(input)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -82,7 +87,7 @@ func (hub *Hub) servePluginCall(w http.ResponseWriter, r *http.Request) {
 	}
 	job, status, err := hub.dispatch(protocol.JobRequest{
 		Kind: protocol.PluginJob, Selector: input.Selector, Payload: payload,
-	}, "")
+	}, "", session)
 	if err != nil {
 		writeError(w, status, err.Error())
 		return
@@ -96,21 +101,15 @@ func (hub *Hub) servePluginCall(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	ticker := time.NewTicker(40 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		if current, ok := hub.store.Get(job.JobID); ok {
-			job = current
-		}
-		if job.Terminal() {
-			writeJSON(w, http.StatusOK, publicJob(job))
-			return
-		}
-		select {
-		case <-ctx.Done():
-			writeJSON(w, http.StatusAccepted, publicJob(job))
-			return
-		case <-ticker.C:
-		}
+	if current, ok, _ := hub.waitJob(ctx, job.JobID); ok {
+		job = current
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	if job.Terminal() {
+		writeJSON(w, http.StatusOK, publicJob(job))
+	} else {
+		writeJSON(w, http.StatusAccepted, publicJob(job))
 	}
 }

@@ -1,21 +1,26 @@
 package hub
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"banyan/internal/config"
+	"banyan/internal/logclean"
 	"banyan/internal/protocol"
 	"banyan/internal/worker"
 	"banyan/internal/ws"
@@ -85,6 +90,532 @@ func TestSelectNodeCPUAndMemoryOffload(t *testing.T) {
 	expect(protocol.ScheduleSelector{}, "runner")
 	nodes[0].Metrics.CPUPercent, nodes[1].Paused = 75, true
 	expect(protocol.ScheduleSelector{}, "dev")
+}
+
+func TestSelectNodePrefersIdleGUI(t *testing.T) {
+	nodes := []protocol.NodeInfo{
+		{NodeID: "busy", Role: protocol.Runner, Online: true, Metrics: protocol.NodeMetrics{InteractiveDesktopOK: true, GUIBusy: true}},
+		{NodeID: "idle", Role: protocol.Runner, Online: true, Metrics: protocol.NodeMetrics{InteractiveDesktopOK: true, ActiveJobs: 100}},
+	}
+	for _, tc := range []struct{ target, want string }{{"", "idle"}, {"busy", "busy"}} {
+		got, err := selectNode(nodes, protocol.ScheduleSelector{TargetNode: tc.target}, true)
+		if err != nil || got.NodeID != tc.want {
+			t.Fatalf("target %q: got %q, %v", tc.target, got.NodeID, err)
+		}
+	}
+	nodes[1].Metrics.GUIBusy = true
+	if got, err := selectNode(nodes, protocol.ScheduleSelector{}, true); err != nil || got.NodeID != "busy" {
+		t.Fatalf("queueing with all GUI nodes busy: %q, %v", got.NodeID, err)
+	}
+}
+
+func TestDispatchAccountsForInflightBeforeHeartbeat(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir = "scheduler-test", t.TempDir()
+	mesh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	t.Cleanup(mesh.Close)
+	first, _ := registerTestWorker(t, server, cfg.Token, protocol.NodeInfo{
+		NodeID: "a", Role: protocol.Runner, MaxConcurrentJobs: 3, Metrics: protocol.NodeMetrics{InteractiveDesktopOK: true},
+	})
+	registerTestWorker(t, server, cfg.Token, protocol.NodeInfo{
+		NodeID: "b", Role: protocol.Runner, MaxConcurrentJobs: 3, Metrics: protocol.NodeMetrics{InteractiveDesktopOK: true},
+	})
+	var firstJob protocol.JobRecord
+	for i, want := range []string{"a", "b", "a", "b", "a", "b"} {
+		job, _, err := mesh.dispatch(protocol.JobRequest{Command: "fixture", GUIExclusive: i < 2}, "", sessionInput{})
+		if err != nil || job.NodeID != want {
+			t.Fatalf("dispatch %d = %q, %v, want node %q", i, job.NodeID, err, want)
+		}
+		if i == 0 {
+			firstJob = job
+			if got, err := mesh.selectJobNode(protocol.ScheduleSelector{}, true); err != nil || got.NodeID != "b" {
+				t.Fatalf("GUI placement after dispatch = %q, %v", got.NodeID, err)
+			}
+		}
+	}
+	for _, node := range mesh.Status().Nodes {
+		if node.Metrics.ActiveJobs != 0 || node.Metrics.GUIBusy {
+			t.Fatalf("status changed worker telemetry: %+v", node.Metrics)
+		}
+	}
+	for _, fixed := range []string{"", "a"} {
+		if _, status, err := mesh.dispatch(protocol.JobRequest{Command: "fixture"}, fixed, sessionInput{}); status != http.StatusConflict || err == nil || !strings.Contains(err.Error(), "at max concurrency (3/3)") {
+			t.Fatalf("saturated dispatch (fixed %q) = %d, %v", fixed, status, err)
+		}
+	}
+	if _, err := mesh.selectJobNode(protocol.ScheduleSelector{}, false); err == nil || !strings.Contains(err.Error(), "at max concurrency (3/3)") {
+		t.Fatalf("saturated selection: %v", err)
+	}
+	sendTestWorker(t, first, protocol.JobResultMessage, firstJob.JobID, "a", protocol.JobResult{JobID: firstJob.JobID, Status: protocol.Succeeded})
+	waitUntil(t, "worker result frees a slot", func() bool {
+		job, _ := mesh.store.Get(firstJob.JobID)
+		return job.Terminal()
+	})
+	if job, _, err := mesh.dispatch(protocol.JobRequest{Command: "fixture"}, "", sessionInput{}); err != nil || job.NodeID != "a" {
+		t.Fatalf("dispatch after result = %q, %v", job.NodeID, err)
+	}
+}
+
+func TestWorkerRestartReconcilesOrphanedJobs(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir = "restart-test", t.TempDir()
+	store, err := OpenJobStore(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const nodeID = "restarting"
+	before := time.Now().UTC().Add(-time.Minute)
+	seed := func(nodeID, status, kind string) string {
+		t.Helper()
+		id := requestID()
+		err := store.Save(protocol.JobRecord{
+			JobResult: protocol.JobResult{JobID: id, Status: status}, NodeID: nodeID, CreatedAt: before, UpdatedAt: before,
+			Request: protocol.JobRequest{JobID: id, Kind: kind, GUIExclusive: kind == protocol.Pipeline, Stdin: "fixture input", Payload: json.RawMessage(`{"steps":[]}`)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	running := seed(nodeID, protocol.Running, protocol.Pipeline)
+	cancelling := seed(nodeID, protocol.Cancelling, protocol.Command)
+	pending := seed(nodeID, protocol.Cancelling, protocol.Pipeline)
+	dispatched := seed(nodeID, protocol.Dispatched, protocol.Command)
+	other := seed("another-worker", protocol.Running, protocol.Command)
+	mesh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jobs := mesh.inflight[nodeID]; len(jobs) != 4 || !jobs[running] || jobs[cancelling] {
+		t.Fatalf("restored in-flight jobs: %v", jobs)
+	}
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	t.Cleanup(mesh.Close)
+	legacy, state := registerTestWorker(t, server, cfg.Token, protocol.NodeInfo{NodeID: nodeID, Role: protocol.Runner})
+	if len(state.CancelJobs) != 2 || !slices.Contains(state.CancelJobs, cancelling) || !slices.Contains(state.CancelJobs, pending) {
+		t.Fatalf("legacy cancellation acknowledgement: %+v", state)
+	}
+	if job, _ := mesh.store.Get(running); job.Status != protocol.Running {
+		t.Fatalf("legacy registration changed running job: %+v", job)
+	}
+	stream, _ := openTestJobStream(t, server, cfg.Token, running)
+	if got := readTestJobStatus(t, stream, "status"); got.Status != protocol.Running {
+		t.Fatalf("initial orphan stream status: %+v", got)
+	}
+	_ = legacy.Close()
+	waitUntil(t, "old worker disconnects", func() bool { return !mesh.Status().Nodes[0].Online })
+	known := []string{pending, "invalid-job-id"}
+	current, state := registerTestWorker(t, server, cfg.Token, protocol.NodeInfo{NodeID: nodeID, Role: protocol.Runner, KnownJobs: &known})
+	if got := readTestJobStatus(t, stream, "done"); got.Status != protocol.Failed {
+		t.Fatalf("orphan stream completion: %+v", got)
+	}
+	if !slices.Equal(state.CancelJobs, []string{pending}) {
+		t.Fatalf("restart cancellation acknowledgement: %+v", state)
+	}
+	if replay, err := readEnvelope(current); err != nil || replay.Type != protocol.DispatchJob || replay.RequestID != dispatched {
+		t.Fatalf("dispatch replay: %+v, %v", replay, err)
+	}
+	for _, tc := range []struct{ id, status, summary string }{
+		{running, protocol.Failed, "worker restarted before job completed"},
+		{cancelling, protocol.Cancelled, "job cancelled while worker was disconnected or restarted"},
+	} {
+		job, _ := mesh.store.Get(tc.id)
+		if job.Status != tc.status || job.Summary != tc.summary || job.ExitCode != -1 || !job.UpdatedAt.After(before) ||
+			job.Request.Stdin != "" || (job.Request.Payload == nil) != (job.Request.Kind != protocol.Command) {
+			t.Errorf("reconciled job: %+v", job)
+		}
+	}
+	if job, _ := mesh.store.Get(other); job.Status != protocol.Running {
+		t.Fatalf("job for another worker changed: %+v", job)
+	}
+	mesh.mu.Lock()
+	count := len(mesh.inflight[nodeID])
+	mesh.mu.Unlock()
+	if count != 2 {
+		t.Fatalf("expected pending and replayed jobs in flight, got %d", count)
+	}
+	if job, _ := mesh.store.Get(pending); job.Status != protocol.Cancelling {
+		t.Fatalf("known pending result was reconciled: %+v", job)
+	}
+	sendTestWorker(t, current, protocol.JobResultMessage, pending, nodeID, protocol.JobResult{JobID: pending, Status: protocol.Succeeded, Summary: "completed while offline"})
+	waitUntil(t, "pending result is accepted", func() bool {
+		job, _ := mesh.store.Get(pending)
+		return job.Status == protocol.Succeeded && job.Request.Stdin == ""
+	})
+	if node := mesh.Status().Nodes[0]; node.KnownJobs != nil {
+		t.Fatalf("known jobs leaked in status: %+v", node)
+	}
+}
+
+func TestJobStreamTailsRunningWorkerCommand(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir, cfg.WorkspaceRoot = "live-log-test", t.TempDir(), t.TempDir()
+	cfg.Role, cfg.HeartbeatIntervalMS = protocol.Runner, 50
+	mesh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	t.Cleanup(mesh.Close)
+	apiRequest(t, server, "", http.MethodGet, "/api/jobs/missing/stream", nil, http.StatusUnauthorized, nil)
+	var missing map[string]string
+	apiRequest(t, server, cfg.Token, http.MethodGet, "/api/jobs/missing/stream", nil, http.StatusNotFound, &missing)
+	if missing["error"] != "job not found" {
+		t.Fatalf("missing stream response: %v", missing)
+	}
+	cfg.HubURL = server.URL
+	client, err := worker.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- client.Run(ctx) }()
+	t.Cleanup(func() {
+		stop()
+		select {
+		case err := <-workerDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("worker shutdown: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("worker shutdown timed out")
+		}
+	})
+	waitUntil(t, "live log worker registers", func() bool {
+		nodes := mesh.Status().Nodes
+		return len(nodes) == 1 && nodes[0].Online
+	})
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := filepath.Join(cfg.DataDir, "finish-live-job")
+	var job protocol.JobRecord
+	apiRequest(t, server, cfg.Token, http.MethodPost, "/api/jobs/run", protocol.JobRequest{
+		Command: exe, Args: []string{"-test.run=^TestReconnectJobProcess$"},
+		Env: map[string]string{"BANYAN_TEST_GATE": gate},
+	}, http.StatusAccepted, &job)
+	stream, _ := openTestJobStream(t, server, cfg.Token, job.JobID)
+	if status := readTestJobStatus(t, stream, "status"); status.JobID != job.JobID || status.Terminal() {
+		t.Fatalf("initial status event: %+v", status)
+	}
+	kind, data := readTestEvent(t, stream)
+	if kind == "status" {
+		var running protocol.JobRecord
+		if err := json.Unmarshal(data, &running); err != nil || running.Status != protocol.Running {
+			t.Fatalf("running update: %s (%v)", data, err)
+		}
+		kind, data = readTestEvent(t, stream)
+	}
+	var first protocol.JobLogPayload
+	if kind != "log" || json.Unmarshal(data, &first) != nil || first.JobID != job.JobID || first.Stream != "stdout" ||
+		first.Seq != 1 || !strings.Contains(first.Chunk, "job started") {
+		t.Fatalf("first log event: %s %s", kind, data)
+	}
+	if current, _ := mesh.store.Get(job.JobID); current.Status != protocol.Running {
+		t.Fatalf("log was not delivered during the command: %+v", current)
+	}
+	late, disconnect := openTestJobStream(t, server, cfg.Token, job.JobID)
+	if status := readTestJobStatus(t, late, "status"); status.Status != protocol.Running {
+		t.Fatalf("late subscriber status: %+v", status)
+	}
+	if kind, data := readTestEvent(t, late); kind != "log" || !strings.Contains(string(data), "job started") {
+		t.Fatalf("late subscriber replay: %s %s", kind, data)
+	}
+	disconnect()
+	waitUntil(t, "disconnected SSE client unsubscribes", func() bool {
+		mesh.mu.Lock()
+		defer mesh.mu.Unlock()
+		return len(mesh.logStreams[job.JobID].subscribers) == 1
+	})
+	if err := os.WriteFile(gate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkCompletion := func(reader *bufio.Reader, seq uint64) {
+		t.Helper()
+		var tail strings.Builder
+		for {
+			kind, data := readTestEvent(t, reader)
+			if kind == "done" {
+				var result protocol.JobRecord
+				if err := json.Unmarshal(data, &result); err != nil || result.JobID != job.JobID || result.Status != protocol.Succeeded {
+					t.Fatalf("done event: %s (%v)", data, err)
+				}
+				break
+			}
+			var chunk protocol.JobLogPayload
+			if kind != "log" || json.Unmarshal(data, &chunk) != nil || chunk.Seq <= seq || len(chunk.Chunk) > protocol.MaxJobLogChunkBytes {
+				t.Fatalf("invalid log frame %s with sequence %d and %d bytes", kind, chunk.Seq, len(chunk.Chunk))
+			}
+			seq = chunk.Seq
+			tail.WriteString(chunk.Chunk)
+		}
+		if !strings.Contains(tail.String(), "job finished") || !strings.Contains(tail.String(), "stderr marker") {
+			t.Fatal("terminal event arrived before the final stdout/stderr tail")
+		}
+		if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+			t.Fatalf("stream did not close after done: %v", err)
+		}
+	}
+	checkCompletion(stream, first.Seq)
+	replay, _ := openTestJobStream(t, server, cfg.Token, job.JobID)
+	if got := readTestJobStatus(t, replay, "status"); got.Status != protocol.Succeeded {
+		t.Fatalf("terminal stream status: %+v", got)
+	}
+	checkCompletion(replay, 0)
+}
+
+func TestJobStreamStatusAndShutdown(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir = "log-lifecycle-test", t.TempDir()
+	mesh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	t.Cleanup(mesh.Close)
+	const node = "stream-owner"
+	conn, _ := registerTestWorker(t, server, cfg.Token, protocol.NodeInfo{NodeID: node, Role: protocol.Runner})
+	foreign, _ := registerTestWorker(t, server, cfg.Token, protocol.NodeInfo{NodeID: "another-node", Role: protocol.Runner})
+	var job protocol.JobRecord
+	apiRequest(t, server, cfg.Token, http.MethodPost, "/api/jobs/run", protocol.JobRequest{
+		Command: "unused", Selector: protocol.ScheduleSelector{TargetNode: node},
+	}, http.StatusAccepted, &job)
+	stream, _ := openTestJobStream(t, server, cfg.Token, job.JobID)
+	if got := readTestJobStatus(t, stream, "status"); got.Status != protocol.Dispatched {
+		t.Fatalf("initial status = %s", got.Status)
+	}
+	sendTestWorker(t, conn, protocol.JobAckMessage, job.JobID, node, protocol.JobAck{JobID: job.JobID})
+	if got := readTestJobStatus(t, stream, "status"); got.Status != protocol.Running {
+		t.Fatalf("acknowledged status = %s", got.Status)
+	}
+	sendTestWorker(t, foreign, protocol.JobLogChunk, job.JobID, "another-node", protocol.JobLogPayload{JobID: job.JobID, Chunk: "foreign"})
+	sendTestWorker(t, foreign, protocol.Heartbeat, "", "another-node", protocol.NodeMetrics{})
+	if reply, err := readEnvelope(foreign); err != nil || reply.Type != protocol.Heartbeat {
+		t.Fatalf("foreign peer heartbeat: %+v, %v", reply, err)
+	}
+	apiRequest(t, server, cfg.Token, http.MethodPost, "/api/jobs/"+job.JobID+"/cancel", nil, http.StatusOK, nil)
+	if got := readTestJobStatus(t, stream, "status"); got.Status != protocol.Cancelling {
+		t.Fatalf("cancel status = %s", got.Status)
+	}
+	mesh.Close()
+	if got := readTestJobStatus(t, stream, "done"); got.JobID != job.JobID || got.Status != protocol.Cancelling {
+		t.Fatalf("shutdown done status: %+v", got)
+	}
+	if _, err := stream.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("stream did not shut down: %v", err)
+	}
+}
+
+func TestJobStreamRetention(t *testing.T) {
+	mesh := &Hub{logStreams: make(map[string]*jobLogStream)}
+	stream := mesh.jobLogLocked("first")
+	slow := &jobLogSubscriber{logs: make(chan protocol.JobLogPayload, 64)}
+	stream.subscribers[slow] = struct{}{}
+	chunk := strings.Repeat("x", protocol.MaxJobLogChunkBytes)
+	for i := 1; i <= 100; i++ {
+		stream.append(protocol.JobLogPayload{JobID: "first", Chunk: chunk, Seq: uint64(i)})
+	}
+	if buffered := stream.replay(); len(buffered) != 4 || buffered[0].Seq != 97 || stream.bytes != maxJobLogBytes || len(slow.logs) != 64 {
+		t.Fatalf("byte retention or subscriber bounds: %d chunks, %d bytes, %d queued", len(buffered), stream.bytes, len(slow.logs))
+	}
+	for i := 0; i < maxJobLogChunks*2; i++ {
+		stream.append(protocol.JobLogPayload{JobID: "first", Chunk: "x"})
+	}
+	if stream.count != maxJobLogChunks || stream.bytes != maxJobLogChunks {
+		t.Fatalf("small chunk retention: %d chunks, %d bytes", stream.count, stream.bytes)
+	}
+	mesh.closeJobLogLocked("first", nil)
+	for i := range maxClosedJobLogs {
+		id := fmt.Sprintf("closed-%d", i)
+		mesh.jobLogLocked(id)
+		mesh.closeJobLogLocked(id, nil)
+	}
+	if len(mesh.logStreams) != maxClosedJobLogs || mesh.logStreams["first"] != nil {
+		t.Fatalf("closed log streams: %d retained, oldest present = %t", len(mesh.logStreams), mesh.logStreams["first"] != nil)
+	}
+}
+
+func openTestJobStream(t *testing.T, server *httptest.Server, token, id string) (*bufio.Reader, func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/jobs/"+id+"/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	response, err := server.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := func() { cancel(); _ = response.Body.Close() }
+	t.Cleanup(stop)
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "text/event-stream; charset=utf-8" ||
+		response.Header.Get("Cache-Control") != "no-cache, no-store" || response.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("SSE response: %s, %v", response.Status, response.Header)
+	}
+	return bufio.NewReader(response.Body), stop
+}
+
+func readTestEvent(t *testing.T, reader *bufio.Reader) (kind string, data []byte) {
+	t.Helper()
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("reading SSE frame: %v", err)
+		}
+		line = strings.TrimSuffix(line, "\n")
+		if value, ok := strings.CutPrefix(line, "event: "); ok {
+			kind = value
+		} else if value, ok := strings.CutPrefix(line, "data: "); ok {
+			data = []byte(value)
+		} else if line == "" && kind != "" && data != nil {
+			return kind, data
+		}
+	}
+}
+
+func readTestJobStatus(t *testing.T, reader *bufio.Reader, event string) protocol.JobRecord {
+	t.Helper()
+	kind, data := readTestEvent(t, reader)
+	var job protocol.JobRecord
+	if kind != event || json.Unmarshal(data, &job) != nil {
+		t.Fatalf("expected %s event, got %s %s", event, kind, data)
+	}
+	return job
+}
+
+func registerTestWorker(t *testing.T, server *httptest.Server, token string, node protocol.NodeInfo) (*ws.Conn, protocol.PauseState) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	address := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws/worker"
+	conn, err := ws.Dial(ctx, address, http.Header{"Authorization": {"Bearer " + token}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	sendTestWorker(t, conn, protocol.Register, "", node.NodeID, node)
+	ack, err := readEnvelope(conn)
+	var state protocol.PauseState
+	if err != nil || ack.Type != protocol.RegisterAck || json.Unmarshal(ack.Payload, &state) != nil {
+		t.Fatalf("register acknowledgement: %+v, %v", ack, err)
+	}
+	return conn, state
+}
+
+func sendTestWorker(t *testing.T, conn *ws.Conn, kind protocol.MessageType, id, nodeID string, payload any) {
+	t.Helper()
+	envelope, err := protocol.NewEnvelope(kind, id, nodeID, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteText(raw); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestServeArtifactRawFromWorker(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir = "artifact-test", t.TempDir()
+	mesh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	t.Cleanup(mesh.Close)
+	workerCfg := cfg
+	workerCfg.HubURL, workerCfg.NodeID = server.URL, "runner/artifacts"
+	workerCfg.DataDir, workerCfg.WorkspaceRoot = t.TempDir(), t.TempDir()
+	store, err := logclean.NewArtifactStore(workerCfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGOw/w8AAYABP9XTFikAAAAASUVORK5CYII="
+	data, err := base64.StdEncoding.DecodeString(png)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SpillImage(data, "image/png", "capture"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SpillImage([]byte("<svg/>"), "image/svg+xml", "unsupported"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(workerCfg.DataDir, "artifacts", "directory.png"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	client, err := worker.New(workerCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- client.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("worker shutdown: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("worker shutdown timed out")
+		}
+	})
+	waitUntil(t, "worker registers", func() bool {
+		nodes := mesh.Status().Nodes
+		return len(nodes) == 1 && nodes[0].Online
+	})
+	const path = "/api/artifacts/runner%2Fartifacts/"
+	apiRequest(t, server, "", http.MethodGet, path+"capture/raw", nil, http.StatusUnauthorized, nil)
+	apiRequest(t, server, cfg.Token, http.MethodGet, path+"missing/raw", nil, http.StatusNotFound, nil)
+	apiRequest(t, server, cfg.Token, http.MethodGet, path+"..%2Fcapture/raw", nil, http.StatusBadRequest, nil)
+	apiRequest(t, server, cfg.Token, http.MethodGet, path+"directory/raw", nil, http.StatusBadGateway, nil)
+	for _, tc := range []struct {
+		id, mime string
+		data     []byte
+	}{
+		{"capture", "image/png", data},
+		{"unsupported", "application/octet-stream", []byte("<svg/>")},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+path+tc.id+"/raw", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+cfg.Token)
+			response, err := server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			raw, err := io.ReadAll(response.Body)
+			if err != nil || response.StatusCode != http.StatusOK || !bytes.Equal(raw, tc.data) ||
+				response.ContentLength != int64(len(tc.data)) || response.Header.Get("Content-Type") != tc.mime ||
+				response.Header.Get("X-Content-Type-Options") != "nosniff" || response.Header.Get("Cache-Control") != "private, no-store" {
+				t.Fatalf("raw artifact: status=%s headers=%v body=%q err=%v", response.Status, response.Header, raw, err)
+			}
+		})
+	}
 }
 
 func TestWorkerReconnectPersistsCommandAndResult(t *testing.T) {

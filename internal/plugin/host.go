@@ -4,6 +4,7 @@ package plugin
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"mime"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,13 +39,18 @@ type Host struct {
 	maxImage  int
 	paused    atomic.Bool
 	closed    atomic.Bool
+	idleWG    sync.WaitGroup
 }
 
 type instance struct {
-	cfg  config.PluginConfig
-	gate chan struct{}
-	mu   sync.Mutex
-	proc *process
+	cfg                 config.PluginConfig
+	gate                chan struct{}
+	mu                  sync.Mutex
+	proc                *process
+	discovery           *protocol.PluginDiscoverResponse
+	idleTimer           *time.Timer
+	idleGen             uint64
+	idleTimeoutOverride time.Duration
 }
 
 func New(cfg config.Config, artifacts *logclean.ArtifactStore, enterGUI GUILease) *Host {
@@ -66,7 +73,8 @@ func New(cfg config.Config, artifacts *logclean.ArtifactStore, enterGUI GUILease
 }
 
 func (host *Host) SetPaused(paused bool) {
-	if host.paused.Swap(paused) != paused && paused {
+	host.paused.Store(paused)
+	if paused {
 		host.stopProcesses(false)
 	}
 }
@@ -74,60 +82,146 @@ func (host *Host) SetPaused(paused bool) {
 func (host *Host) Close() {
 	host.closed.Store(true)
 	host.stopProcesses(true)
+	host.idleWG.Wait()
 }
 
 func (host *Host) stopProcesses(wait bool) {
 	for _, item := range host.plugins {
 		item.mu.Lock()
+		host.cancelIdleLocked(item)
 		proc := item.proc
 		item.mu.Unlock()
 		if proc != nil {
 			proc.stop()
 			if wait {
 				<-proc.done
+				<-proc.readDone
 			}
 		}
 	}
 }
 
-func (host *Host) Discover(ctx context.Context, name string) (protocol.PluginDiscoverResponse, error) {
-	result := protocol.PluginDiscoverResponse{Plugin: name, Tools: []protocol.MCPTool{}}
-	err := host.withProcess(ctx, name, true, false, func(ctx context.Context, proc *process) error {
-		cursor := ""
-		for page := 0; page < 8; page++ {
-			var reply struct {
-				Tools      []protocol.MCPTool `json:"tools"`
-				NextCursor string             `json:"nextCursor"`
-			}
-			var params any
-			if cursor != "" {
-				params = map[string]string{"cursor": cursor}
-			}
-			if err := proc.call(ctx, "tools/list", params, &reply); err != nil {
-				return err
-			}
-			for _, tool := range reply.Tools {
-				if len(result.Tools) == maxTools {
-					result.Truncated = true
-					return nil
-				}
-				tool.Description = logclean.Limit(strings.Join(strings.Fields(tool.Description), " "), 180)
-				schema, err := compactSchema(tool.InputSchema)
-				if err != nil {
-					return fmt.Errorf("tool %q input schema: %w", tool.Name, err)
-				}
-				tool.InputSchema = schema
-				result.Tools = append(result.Tools, tool)
-			}
-			if reply.NextCursor == "" {
-				return nil
-			}
-			cursor = reply.NextCursor
+func (host *Host) cancelIdleLocked(item *instance) {
+	item.idleGen++
+	if item.idleTimer != nil {
+		if item.idleTimer.Stop() {
+			// A stopped timer will not run its callback to release the wait group.
+			host.idleWG.Done()
 		}
-		result.Truncated = true
+		item.idleTimer = nil
+	}
+}
+
+func (host *Host) scheduleIdleLocked(item *instance, proc *process) {
+	const maxIdleSeconds = int64((1<<63 - 1) / time.Second)
+	seconds := min(int64(cmp.Or(item.cfg.IdleTimeoutSec, 600)), maxIdleSeconds)
+	idleDuration := cmp.Or(item.idleTimeoutOverride, time.Duration(seconds)*time.Second)
+	generation := item.idleGen
+	host.idleWG.Add(1)
+	item.idleTimer = time.AfterFunc(idleDuration, func() {
+		defer host.idleWG.Done()
+		item.mu.Lock()
+		if item.idleGen != generation || item.proc != proc {
+			item.mu.Unlock()
+			return
+		}
+		select {
+		case item.gate <- struct{}{}:
+			defer func() { <-item.gate }()
+		default:
+			item.mu.Unlock()
+			return
+		}
+		item.idleTimer = nil
+		item.proc = nil
+		item.mu.Unlock()
+		proc.stop()
+		<-proc.done
+		<-proc.readDone
+	})
+}
+
+func (host *Host) Discover(ctx context.Context, name string) (protocol.PluginDiscoverResponse, error) {
+	return host.DiscoverWithRefresh(ctx, name, false)
+}
+
+func (host *Host) DiscoverWithRefresh(ctx context.Context, name string, refresh bool) (protocol.PluginDiscoverResponse, error) {
+	result := protocol.PluginDiscoverResponse{Plugin: name, Tools: []protocol.MCPTool{}}
+	item := host.plugins[name]
+	if item == nil {
+		return result, fmt.Errorf("plugin %q is not enabled", name)
+	}
+	item.mu.Lock()
+	cached := item.discovery
+	closed := host.closed.Load()
+	item.mu.Unlock()
+	if closed {
+		return result, errors.New("plugin host is closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if !refresh && cached != nil {
+		return cloneDiscovery(*cached), nil
+	}
+	err := host.withProcess(ctx, name, true, false, func(ctx context.Context, proc *process) error {
+		if err := discoverTools(ctx, proc, &result); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cached := cloneDiscovery(result)
+		item.mu.Lock()
+		item.discovery = &cached
+		item.mu.Unlock()
 		return nil
 	})
 	return result, err
+}
+
+func cloneDiscovery(result protocol.PluginDiscoverResponse) protocol.PluginDiscoverResponse {
+	result.Tools = slices.Clone(result.Tools)
+	for i := range result.Tools {
+		result.Tools[i].InputSchema = bytes.Clone(result.Tools[i].InputSchema)
+	}
+	return result
+}
+
+func discoverTools(ctx context.Context, proc *process, result *protocol.PluginDiscoverResponse) error {
+	cursor := ""
+	for page := 0; page < 8; page++ {
+		var reply struct {
+			Tools      []protocol.MCPTool `json:"tools"`
+			NextCursor string             `json:"nextCursor"`
+		}
+		var params any
+		if cursor != "" {
+			params = map[string]string{"cursor": cursor}
+		}
+		if err := proc.call(ctx, "tools/list", params, &reply); err != nil {
+			return err
+		}
+		for _, tool := range reply.Tools {
+			if len(result.Tools) == maxTools {
+				result.Truncated = true
+				return nil
+			}
+			tool.Description = logclean.Limit(strings.Join(strings.Fields(tool.Description), " "), 180)
+			schema, err := compactSchema(tool.InputSchema)
+			if err != nil {
+				return fmt.Errorf("tool %q input schema: %w", tool.Name, err)
+			}
+			tool.InputSchema = schema
+			result.Tools = append(result.Tools, tool)
+		}
+		if reply.NextCursor == "" {
+			return nil
+		}
+		cursor = reply.NextCursor
+	}
+	result.Truncated = true
+	return nil
 }
 
 type CallResult struct {
@@ -283,10 +377,25 @@ func (host *Host) withProcess(ctx context.Context, name string, discovery, gui b
 	}
 	select {
 	case item.gate <- struct{}{}:
-		defer func() { <-item.gate }()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	item.mu.Lock()
+	host.cancelIdleLocked(item)
+	generation := item.idleGen
+	item.mu.Unlock()
+	defer func() {
+		item.mu.Lock()
+		defer item.mu.Unlock()
+		<-item.gate
+		if proc := item.proc; proc != nil && item.idleGen == generation && !host.closed.Load() {
+			select {
+			case <-proc.stopped:
+			default:
+				host.scheduleIdleLocked(item, proc)
+			}
+		}
+	}()
 	if err := checkState(); err != nil {
 		return err
 	}
@@ -305,14 +414,18 @@ func (host *Host) withProcess(ctx context.Context, name string, discovery, gui b
 		item.mu.Unlock()
 		return err
 	}
+	// Discovery can acquire a process after a concurrent pause has stopped the old one.
+	generation = item.idleGen
 	proc := item.proc
 	if proc != nil {
 		select {
 		case <-proc.stopped:
 			<-proc.done
+			<-proc.readDone
 			proc = nil
 		case <-proc.done:
 			proc.stop()
+			<-proc.readDone
 			proc = nil
 		default:
 		}
@@ -336,17 +449,15 @@ func (host *Host) withProcess(ctx context.Context, name string, discovery, gui b
 	if err == nil {
 		err = use(ctx, proc)
 	}
-	if err != nil || ctx.Err() != nil {
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		err = errors.Join(err, ctxErr)
+	}
+	if err != nil {
 		proc.stop()
 		<-proc.done
 		<-proc.readDone
 		if proc.readErr != nil && !errors.Is(err, proc.readErr) {
 			err = errors.Join(err, fmt.Errorf("read plugin MCP stream: %w", proc.readErr))
-		}
-	}
-	if ctx.Err() != nil {
-		if !errors.Is(err, ctx.Err()) {
-			err = errors.Join(err, ctx.Err())
 		}
 	}
 	if !discovery && host.paused.Load() {
@@ -408,10 +519,20 @@ type process struct {
 	stderr   *tailBuffer
 	notices  *tailBuffer
 	readErr  error
+	self     bool
 }
 
 func launch(cfg config.PluginConfig) (*process, error) {
-	cmd, err := procutil.Command(cfg.Command, cfg.Args...)
+	command := cfg.Command
+	self := command == "@self"
+	if self {
+		var err error
+		command, err = os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("resolve executable for plugin %q: %w", cfg.Name, err)
+		}
+	}
+	cmd, err := procutil.Command(command, cfg.Args...)
 	if err != nil {
 		return nil, fmt.Errorf("start plugin %q: %w", cfg.Name, err)
 	}
@@ -431,6 +552,7 @@ func launch(cfg config.PluginConfig) (*process, error) {
 		in: in, out: out, frames: make(chan protocol.RPCMessage, 4),
 		stopped: make(chan struct{}), done: make(chan struct{}), readDone: make(chan struct{}),
 		stderr: &tailBuffer{data: make([]byte, 4096)}, notices: &tailBuffer{data: make([]byte, 1024)},
+		self: self,
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, proc.stderr
 	cmd.WaitDelay = 2 * time.Second
@@ -457,9 +579,22 @@ func launch(cfg config.PluginConfig) (*process, error) {
 func (proc *process) stop() {
 	proc.once.Do(func() {
 		close(proc.stopped)
-		proc.kill()
+		if !proc.self {
+			proc.kill()
+		}
 		_ = proc.in.Close()
 		_ = proc.out.Close()
+		if proc.self {
+			// EOF lets built-in servers clean up child process groups and temp files.
+			timer := time.NewTimer(3 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-proc.done:
+				return
+			case <-timer.C:
+				proc.kill()
+			}
+		}
 	})
 }
 

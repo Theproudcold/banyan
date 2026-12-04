@@ -1,13 +1,13 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light">
-<meta name="description" content="Monitor Banyan workers, pause dispatch, and read job artifacts.">
-<title>Banyan · Cluster dashboard</title>
+<meta name="description" content="查看 Banyan 设备、任务与运行日志">
+<title>Banyan · 控制台</title>
 <style>
-/* Sunlit Paper & Forest Canopy. Keep the embedded tokens aligned with assets/brand/design-tokens.css. */
+/* Embedded copy of assets/brand/design-tokens.css. */
 :root {
   color-scheme: light;
   --page: #F8F7F2; --surface: #FFFFFF; --inset: #F1EFE6; --raised: #E9E6DA;
@@ -21,524 +21,1560 @@
   --radius: 12px; --radius-control: 7px; --radius-code: 8px; --radius-badge: 20px; --radius-meter: 6px;
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --gap: 20px;
   --content: 1460px;
+  --motion: 150ms cubic-bezier(.2,.8,.2,1);
+  --shadow-float: 0 12px 30px rgba(28, 36, 30, .09);
 }
 *, *::before, *::after { box-sizing: border-box; }
-html, body { overflow-x: clip; }
+[hidden] { display: none !important; }
 body { margin: 0; background: var(--page); color: var(--ink); font: var(--body-size)/var(--body-leading) var(--sans); }
+body:has(dialog[open]) { overflow: hidden; }
 h1, h2, h3, p, dl, dd { margin: 0; }
-h1, h2, h3 { min-width: 0; overflow-wrap: break-word; line-height: 1.18; }
-h1, h2 { text-wrap: balance; }
-h1 { font-size: 1.85rem; letter-spacing: -.055em; font-weight: 690; }
-h2 { font-size: 1.15rem; font-weight: 650; }
-h3 { font-size: 1rem; font-weight: 650; }
-button, input { font: inherit; }
-button, input { border: 1px solid var(--control-line); border-radius: var(--radius-control); min-height: 37px; }
-button { cursor: pointer; padding: 8px 12px; background: var(--raised); color: var(--ink); font-weight: 600; }
-button:hover:not(:disabled) { border-color: var(--muted); background: var(--line); }
-button:active:not(:disabled) { transform: translateY(1px); }
-input { width: 100%; min-width: 0; background: var(--inset); color: var(--ink); padding: 8px 12px; }
+h1, h2, h3 { line-height: 1.25; overflow-wrap: anywhere; }
+h1 { font-size: 1.65rem; }
+h2 { font-size: 1.32rem; }
+h3 { font-size: 1.02rem; }
+button, input, select { font: inherit; }
+button, input, select, .button {
+  min-height: 38px; border: 1px solid var(--line); border-radius: var(--radius-control);
+  color: var(--ink); background: var(--surface);
+  transition: background var(--motion), border-color var(--motion), color var(--motion), transform var(--motion);
+}
+button, .button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 7px 12px; font-weight: 600; cursor: pointer; text-decoration: none; }
+button:hover:not(:disabled), .button:hover { background: var(--inset); border-color: var(--control-line); }
+button:active:not(:disabled), .button:active { transform: translateY(1px); }
+button:disabled { color: var(--muted); background: var(--inset); cursor: not-allowed; opacity: .7; }
+input, select { min-width: 0; max-width: 100%; padding: 7px 10px; }
+input:hover, select:hover { border-color: var(--control-line); }
+input:focus, select:focus { border-color: var(--forest); }
 input::placeholder { color: var(--muted); opacity: 1; }
 :focus-visible { outline: 2px solid var(--forest); outline-offset: 3px; }
-button.primary { background: var(--forest); border-color: var(--forest); color: var(--action-ink); }
-button.primary:hover:not(:disabled) { background: var(--forest-hover); border-color: var(--forest-hover); }
-button.danger { color: var(--red); background: var(--red-surface); border-color: var(--red-line); }
-button.danger:hover:not(:disabled) { background: var(--red); border-color: var(--red); color: var(--action-ink); }
-button.quiet { background: transparent; }
-button:disabled { background: var(--inset); border-color: var(--line); color: var(--muted); cursor: not-allowed; }
-.container { width: min(calc(100% - 56px), var(--content)); margin-inline: auto; }
-.top { border-bottom: 1px solid var(--line); background: var(--inset); }
-.top-inner { display: flex; align-items: center; justify-content: space-between; gap: var(--gap); min-height: 78px; }
-.identity { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-4); }
-.identity-name { display: flex; align-items: center; gap: var(--space-2); }
-.identity-mark { display: block; flex: none; }
+.primary { background: var(--forest); border-color: var(--forest); color: var(--action-ink); }
+.primary:hover:not(:disabled) { background: var(--forest-hover); border-color: var(--forest-hover); }
+.danger { color: var(--red); }
+.danger:hover:not(:disabled) { background: var(--red-surface); border-color: var(--red-line); }
+.quiet { background: transparent; border-color: transparent; }
+.icon-only { width: 38px; padding: 7px; flex: none; }
+.icon { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
+.brand { display: inline-flex; align-items: center; gap: 9px; color: var(--trunk); font-size: 1.28rem; font-weight: 740; letter-spacing: -.045em; white-space: nowrap; }
+.brand-icon { width: 32px; height: 32px; flex: none; }
 .muted, small { color: var(--muted); }
-.top small, label { font-size: .85rem; }
-.access { display: flex; align-items: center; gap: 8px; }
-.access input { width: min(16rem, 32vw); }
-.control-state { font-variant-numeric: tabular-nums; }
-main { padding-block: 28px 36px; }
-.notice { border-radius: var(--radius-control); padding: var(--space-3) var(--space-4); margin-bottom: var(--gap); color: var(--red); background: var(--red-surface); }
-.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(10rem, .85fr); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: var(--gap); }
-.stats, .section { box-shadow: var(--card-shadow); }
-.stat { padding: 16px 20px; min-width: 0; }
-.stat + .stat { border-left: 1px solid var(--line); }
-.stat dt { color: var(--muted); font-size: .86rem; font-variant-numeric: tabular-nums; }
-.stat dd { font-size: 1.8rem; line-height: 1.3; font-variant-numeric: tabular-nums; font-weight: 670; overflow-wrap: anywhere; }
-.stat .metric-saved { color: var(--forest); }
-.stat .muted { display: block; font-size: .78rem; margin-top: 4px; font-variant-numeric: tabular-nums; }
-.stat.control { display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 8px; }
-.stat.control dd { font-size: 1rem; }
-.layout { display: grid; grid-template-columns: minmax(0, 2.35fr) minmax(17rem, 1fr); gap: var(--gap); align-items: start; }
-.stack { display: grid; min-width: 0; gap: var(--gap); }
-.section { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--ink); min-width: 0; }
-.section-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; padding: 16px; }
-.nodes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-top: 1px solid var(--line); }
-.node { min-width: 0; padding: 16px; border-bottom: 1px solid var(--line); }
-.node:nth-child(odd) { border-right: 1px solid var(--line); }
-.node:nth-last-child(-n+2) { border-bottom: 0; }
-.node-head, .node-foot, .usage { display: flex; justify-content: space-between; align-items: center; gap: 8px 12px; }
-.node-head { align-items: flex-start; margin-bottom: 12px; }
-.node-head p, .node-foot, .usage { font-size: .83rem; }
-.node-head p { margin-top: 4px; overflow-wrap: anywhere; }
-.node-foot { margin-top: 12px; flex-wrap: wrap; }
-.labels { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
-.badge { display: inline-block; border-radius: var(--radius-badge); padding: 2px 8px; background: var(--raised); color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
+.numeric { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--mono); }
+.visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.container { width: min(calc(100% - 64px), var(--content)); margin-inline: auto; }
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.field { display: grid; gap: 6px; min-width: 0; font-size: .86rem; font-weight: 600; }
+.field input { width: 100%; font-weight: 400; }
+.notice { padding: 10px 13px; border: 1px solid var(--red-line); border-radius: var(--radius-control); color: var(--red); background: var(--red-surface); overflow-wrap: anywhere; }
+.notice:empty { display: none; }
+.gate {
+  min-height: 100vh; min-height: 100svh; display: grid; place-items: center; padding: 24px;
+  background: radial-gradient(ellipse at 50% 0%, var(--sage-tint), transparent 64%);
+}
+.gate-card { width: min(100%, 424px); padding: clamp(22px, 5vw, 34px); border: 1px solid var(--line); border-radius: 20px; background: var(--surface); box-shadow: var(--shadow-float); }
+.gate-card .brand { margin-bottom: 25px; }
+.gate-card h1 { margin-bottom: 22px; }
+.gate-card form { display: grid; gap: 13px; }
+.password-field { position: relative; }
+.password-field input { min-height: 46px; padding-right: 52px; background: var(--page); }
+.password-field button { position: absolute; right: 4px; top: 4px; }
+.gate-card button[type="submit"] { min-height: 43px; }
+.gate-host { margin-top: 16px; font-size: .8rem; overflow-wrap: anywhere; }
+.workbench { animation: reveal var(--motion) both; }
+@keyframes reveal { from { opacity: 0; } to { opacity: 1; } }
+.top { position: sticky; z-index: 2; top: 0; background: var(--surface); border-bottom: 1px solid var(--line); }
+.top-inner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px 22px; min-height: 66px; padding-block: 10px; }
+.top-identity { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px; min-width: 0; }
+.connection { display: inline-flex; align-items: center; gap: 7px; min-width: 0; padding: 4px 10px; border: 1px solid var(--line); border-radius: var(--radius-badge); font-size: .78rem; white-space: nowrap; }
+.connection .muted { min-width: 0; max-width: 34vw; overflow: hidden; text-overflow: ellipsis; padding-left: 7px; border-left: 1px solid var(--line); }
+.dot { display: inline-block; width: 7px; height: 7px; flex: none; border-radius: 50%; background: currentColor; }
+.pulse { animation: breathe 2.8s ease-out infinite; }
+@keyframes breathe { 0%, 100% { box-shadow: 0 0 0 0 transparent; } 45% { box-shadow: 0 0 0 4px var(--sage-tint); } }
+.ok { color: var(--forest); }
+.warn { color: var(--amber); }
+.bad { color: var(--red); }
+main { padding-block: 22px 44px; }
+main > .notice { margin-bottom: 14px; }
+.health { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 0; padding: 12px 3px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--card-shadow); }
+.health > div { display: flex; align-items: center; gap: 7px 10px; min-width: 0; padding: 0 17px; }
+.health > div + div { border-left: 1px solid var(--line); }
+.health .icon, .health dt { color: var(--muted); }
+.health dt { font-size: .83rem; }
+.health dd { font-weight: 670; font-variant-numeric: tabular-nums; }
+.health .savings { margin-left: auto; }
+.health .savings dd { color: var(--muted); font-size: .83rem; font-weight: 550; }
+.cluster-state { display: flex; align-items: center; gap: 7px; font-size: .86rem; }
+.dashboard-section { margin-top: 26px; }
+.section-head { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; margin-bottom: 12px; }
+.section-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.nodes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.node { display: flex; flex-direction: column; gap: 12px; min-width: 0; padding: 15px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: var(--card-shadow); transition: transform var(--motion), box-shadow var(--motion), border-color var(--motion); }
+.node:hover, .node:focus-within { border-color: var(--sage); box-shadow: var(--shadow-float); }
+.node:hover { transform: translateY(-2px); }
+.node-head { display: flex; align-items: flex-start; gap: 10px; }
+.node-thumb { display: grid; place-items: center; width: 36px; height: 36px; flex: none; border-radius: 9px; background: var(--sage-tint); color: var(--trunk); }
+.node-identity { flex: 1; min-width: 0; }
+.node-identity p { margin-top: 3px; font-size: .78rem; overflow-wrap: anywhere; }
+.badge { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; padding: 3px 8px; border-radius: var(--radius-badge); background: var(--inset); color: var(--muted); font-size: .77rem; line-height: 1.4; overflow-wrap: anywhere; }
 .badge.ok { color: var(--forest); background: var(--sage-tint); }
 .badge.warn { color: var(--amber); background: var(--amber-surface); }
-.usage { color: var(--muted); font-variant-numeric: tabular-nums; }
-progress { display: block; width: 100%; height: 6px; margin: 4px 0 8px; border-radius: var(--radius-meter); border: 0; background: var(--raised); }
-progress::-webkit-progress-bar { background: var(--raised); border-radius: var(--radius-meter); }
-progress::-webkit-progress-value { background: var(--leaf); border-radius: var(--radius-meter); box-shadow: inset 0 0 0 1px var(--forest); }
-progress::-moz-progress-bar { background: var(--leaf); border-radius: var(--radius-meter); box-shadow: inset 0 0 0 1px var(--forest); }
-.desktop-note { margin-top: 8px; font-size: .8rem; color: var(--amber); overflow-wrap: anywhere; }
-.empty { padding: 20px 16px; color: var(--muted); }
-.nodes > .empty { grid-column: 1 / -1; }
-.table-scroll { overflow: auto; border-top: 1px solid var(--line); }
-table { border-collapse: collapse; width: 100%; min-width: 500px; font-size: .88rem; font-variant-numeric: tabular-nums; }
-th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); }
-th { color: var(--muted); font-weight: 550; font-size: .82rem; }
+.badge.bad { color: var(--red); background: var(--red-surface); }
+.labels { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.usage { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; color: var(--muted); font-size: .8rem; }
+.meters { display: grid; gap: 8px; }
+progress { --meter-color: var(--leaf); display: block; width: 100%; height: 6px; margin-top: 4px; border: 0; border-radius: var(--radius-meter); background: var(--raised); }
+progress.warn { --meter-color: var(--amber); }
+progress.bad { --meter-color: var(--red); }
+progress::-webkit-progress-bar { border-radius: var(--radius-meter); background: var(--raised); }
+progress::-webkit-progress-value { border-radius: var(--radius-meter); background: var(--meter-color); }
+progress::-moz-progress-bar { border-radius: var(--radius-meter); background: var(--meter-color); }
+.desktop-note { margin-top: 5px; color: var(--amber); font-size: .78rem; overflow-wrap: anywhere; }
+.node-foot { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: auto; padding-top: 11px; border-top: 1px solid var(--inset); }
+.node-foot button, .row-actions button { min-height: 32px; padding: 4px 8px; font-size: .8rem; }
+.empty { padding: 24px 16px; color: var(--muted); text-align: center; }
+.nodes > .empty { grid-column: 1 / -1; border: 1px dashed var(--line); border-radius: var(--radius); }
+.jobs-section { scroll-margin-top: var(--header-offset, 86px); }
+.job-box { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: var(--card-shadow); }
+.job-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 11px 12px; }
+.segments { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 9px; background: var(--inset); }
+.segments button { min-height: 31px; padding: 4px 9px; font-size: .83rem; background: transparent; border-color: transparent; }
+.segments button[aria-pressed="true"], .segments button[aria-selected="true"] { border-color: var(--line); background: var(--surface); color: var(--trunk); box-shadow: var(--card-shadow); }
+.job-fields { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: auto; min-width: 0; }
+.job-fields select { max-width: min(13rem, 100%); }
+.search { position: relative; min-width: 0; }
+.search .icon { position: absolute; inset: 11px auto auto 10px; color: var(--muted); pointer-events: none; }
+.search input { width: 13rem; padding-left: 33px; }
+.table-scroll { overflow: auto; border-top: 1px solid var(--line); border-radius: 0 0 var(--radius) var(--radius); }
+table { border-collapse: collapse; width: 100%; font-size: .88rem; }
+th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--line); }
+th { background: var(--page); color: var(--muted); font-size: .78rem; font-weight: 600; }
 tbody tr:last-child td { border-bottom: 0; }
-td:first-child { max-width: 16rem; overflow-wrap: anywhere; }
-td .job-id { display: block; color: var(--muted); font-size: .75rem; font-family: var(--mono); }
-.log-body, .setup-body { padding: 0 16px 16px; }
-.log-controls { display: grid; grid-template-columns: minmax(0, 2fr) minmax(5rem, .65fr) minmax(5rem, .65fr) auto; align-items: end; gap: 8px; }
-.log-controls label, .hub-url { display: grid; gap: 4px; color: var(--muted); }
-pre { background: var(--inset); color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius-code); padding: 12px; font: .81rem/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0 0; overflow: auto; }
-#log-output { min-height: 92px; max-height: 28rem; }
-#log-note, #copy-status { margin-top: 8px; font-size: .83rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.copy-list { display: grid; margin-top: 12px; }
-.copy-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; border-top: 1px solid var(--line); padding: 8px 0; gap: 8px; }
-.copy-row button:first-child { text-align: left; border-color: transparent; padding-left: 2px; font-size: .88rem; }
-.copy-row button[aria-pressed="true"] { color: var(--forest); }
-.copy-row button:last-child { font-size: .81rem; }
-@media (max-width: 920px) {
-  .layout { grid-template-columns: minmax(0, 1fr); }
-  .setup-body { max-width: 55rem; }
+td { overflow-wrap: anywhere; }
+td:first-child { width: 38%; }
+tr[data-job-id] { cursor: pointer; transition: background var(--motion); }
+tr[data-job-id]:hover, tr[data-job-id]:focus-within { background: var(--page); }
+tr[data-selected] { background: var(--sage-tint); }
+tr[data-selected]:hover, tr[data-selected]:focus-within { background: var(--sage-tint); }
+tr[data-selected] td:first-child { box-shadow: inset 3px 0 var(--forest); }
+tr[data-job-id]:focus-visible { outline-offset: -2px; }
+.job-title { font-weight: 650; }
+.job-id { color: var(--muted); font: .76rem var(--mono); }
+td .job-id { display: block; margin-top: 3px; }
+.job-timing { white-space: nowrap; }
+.job-timing small { display: block; }
+.row-actions { min-width: 72px; gap: 4px; }
+.row-actions button { white-space: nowrap; }
+.table-scroll .empty { width: auto; }
+dialog { padding: 0; border: 0; color: var(--ink); background: transparent; }
+dialog::backdrop { background: rgba(28, 36, 30, .37); opacity: 0; transition: opacity var(--motion), display var(--motion) allow-discrete, overlay var(--motion) allow-discrete; }
+dialog[open]::backdrop { opacity: 1; }
+.modal { width: min(660px, 94vw); max-width: none; max-height: 90dvh; border-radius: 16px; box-shadow: var(--shadow-float); opacity: 0; transform: translateY(8px); transition: opacity var(--motion), transform var(--motion), display var(--motion) allow-discrete, overlay var(--motion) allow-discrete; }
+.modal[open] { opacity: 1; transform: translateY(0); }
+.modal-sheet { background: var(--surface); padding: clamp(15px, 4vw, 24px); }
+.dialog-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.dialog-head h2 { align-self: center; }
+.modal .field, .modal .segments { margin-top: 14px; }
+.modal .segments { width: fit-content; }
+.modal-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.drawer { inset: 0 0 0 auto; margin: 0; width: min(680px, 94vw); max-width: none; height: 100%; max-height: none; overflow: hidden; box-shadow: var(--shadow-float); transform: translateX(100%); transition: transform var(--motion), display var(--motion) allow-discrete, overlay var(--motion) allow-discrete; }
+.drawer[open] { transform: translateX(0); }
+.drawer-sheet { display: flex; flex-direction: column; height: 100%; background: var(--surface); }
+.drawer-header { padding: 16px clamp(14px, 4vw, 24px) 12px; border-bottom: 1px solid var(--line); }
+.drawer-header .dialog-head { margin: -3px -5px 5px 0; }
+.drawer-header h2 { font-size: .85rem; color: var(--muted); }
+.drawer-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; margin-top: 7px; }
+.drawer-meta .badge { align-self: auto; }
+.drawer-header .panel-note:empty { display: none; }
+.drawer-meta button { min-height: 29px; padding: 3px 7px; font-size: .78rem; }
+.drawer-tabs { flex: none; display: flex; gap: 4px; overflow-x: auto; padding: 0 clamp(14px, 4vw, 24px); border-bottom: 1px solid var(--line); }
+.drawer-tabs button { flex: none; min-height: 41px; padding: 5px 8px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted); font-size: .85rem; }
+.drawer-tabs button[aria-selected="true"] { color: var(--forest); border-color: var(--forest); }
+.drawer-tabs button:focus-visible { outline-offset: -3px; }
+.drawer-content { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 16px clamp(14px, 4vw, 24px) 24px; }
+.drawer-content > .notice { margin-bottom: 10px; }
+.job-details dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 7px 14px; }
+.job-details dt { color: var(--muted); }
+.job-details dd, .job-details li { overflow-wrap: anywhere; }
+.job-details h3 { margin: 16px 0 4px; }
+.job-details ul, .job-details ol { margin: 4px 0; padding-inline-start: 22px; }
+.job-details .error-list { color: var(--red); }
+.log-controls { display: grid; grid-template-columns: minmax(0, 2fr) minmax(4.3rem, .75fr) minmax(4.3rem, .75fr) auto; align-items: end; gap: 8px; }
+.log-controls + .actions { margin-top: 10px; }
+.live-controls label { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: .86rem; }
+.live-controls input { min-height: 0; accent-color: var(--forest); }
+.panel-note { margin-top: 8px; font-size: .83rem; overflow-wrap: anywhere; }
+pre { margin: 10px 0 0; max-height: 51dvh; overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-code); background: var(--page); color: var(--ink); font: .81rem/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-output { white-space: pre; overflow-wrap: normal; }
+.diff-add { color: var(--trunk); background: var(--sage-tint); }
+.diff-remove { color: var(--red); background: var(--red-surface); }
+.diff-hunk { color: var(--forest); font-weight: 650; }
+#live-output { min-height: 120px; }
+#image-preview { display: block; max-width: 100%; max-height: 54dvh; margin-block: 10px; object-fit: contain; border-radius: var(--radius-code); }
+#image-download { color: var(--forest); }
+button[data-copied] { background: var(--sage-tint); color: var(--trunk); border-color: var(--sage); }
+@starting-style {
+  dialog[open]::backdrop { opacity: 0; }
+  .drawer[open] { transform: translateX(100%); }
+  .modal[open] { opacity: 0; transform: translateY(8px); }
 }
-@media (max-width: 610px) {
+@media (max-width: 1060px) { .nodes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 760px) {
   .container { width: calc(100% - 28px); }
-  .top-inner { flex-direction: column; align-items: stretch; gap: 12px; padding-block: 12px; }
-  .access input { width: 100%; }
-  main { padding-top: 16px; }
-  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .stat { padding: 12px; }
-  .stat dd { font-size: 1.4rem; }
-  .stat:nth-child(3) { border-left: 0; }
-  .stat:nth-child(n+3) { border-top: 1px solid var(--line); }
+  .health .savings { margin-left: 0; }
+  .job-fields { margin-left: 0; }
+}
+@media (max-width: 620px) {
+  .top-inner { gap: 7px; }
+  .top .actions { gap: 4px; }
+  .top button { padding-inline: 8px; font-size: .82rem; }
+  .top .icon { width: 15px; height: 15px; }
+  .health > div { padding-inline: 8px; gap: 5px; }
+  .health .icon { display: none; }
   .nodes { grid-template-columns: minmax(0, 1fr); }
-  .node:nth-child(odd) { border-right: 0; }
-  .node:nth-last-child(2) { border-bottom: 1px solid var(--line); }
+  .job-fields { width: 100%; }
+  .search { flex: 1; }
+  .search input { width: 100%; }
+  table, tbody { display: block; }
+  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px 8px; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+  tbody tr:last-child { border-bottom: 0; }
+  tbody td { padding: 0; border: 0; }
+  tbody td:first-child { grid-column: 1 / -1; width: auto; }
+  tbody td:nth-child(3) { justify-self: end; }
+  tbody td:last-child { justify-self: end; }
+  tr[data-selected] { box-shadow: inset 3px 0 var(--forest); }
+  tr[data-selected] td:first-child { box-shadow: none; }
+  .row-actions { min-width: 0; }
   .log-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .log-controls label:first-child { grid-column: 1 / -1; }
 }
-@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
-[hidden] { display: none !important; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+  .node:hover, button:active:not(:disabled) { transform: none; }
+}
 </style>
 </head>
 <body>
-<header class="top">
-  <div class="container top-inner">
-    <div class="identity">
-      <div class="identity-name">
-        <svg class="identity-mark" viewBox="0 0 64 64" width="36" height="36" aria-hidden="true" focusable="false">
-          <path fill="#184E36" d="M24 25.5 C24.8 31 29.2 33.4 29 39.1 C28.7 45.8 27 51.2 21.4 55 H43.5 C37.6 52.6 34.7 47.7 35 41.7 C35.3 35.2 39.2 32.1 43 28.3 L38.7 26.3 C35.8 29.1 33.7 31.1 32.5 34.5 C31.6 30.9 29 28.5 28.6 25.5 Z"/>
-          <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-            <path stroke="#1F6B48" stroke-width="1.65" d="M20.7 28.3 C16.1 31.5 14.8 37.4 15.9 43.6 C16.9 49.1 14.5 52.2 11.3 55 M28.7 32.6 C23.6 33.8 20 39.3 20.1 45 C20.2 49.3 18.4 52.9 16.5 55 M36.4 32.7 C41.3 34.1 44.1 38.8 43 44.3 C42.1 49.1 44 52.7 47.4 55 M45 28.8 C49.1 32.2 48.6 37.6 47.7 42.4 C46.6 48.4 49.1 52.8 53 55"/>
-            <path stroke="#184E36" stroke-width="1.8" d="M8 55H56"/>
-          </g>
-          <g id="banyan-canopy">
-            <path fill="#1F6B48" d="M12 33.1 C6.5 32.9 3.3 29.8 4.3 25.7 C5 22.4 7.2 20 10.4 18.8 C10.9 14.1 15.2 10.8 20.6 11.8 C23.3 8.4 27.2 6.7 31.9 6.8 C36.7 6.8 41 8.2 43.5 11.6 C49.4 10.7 53.6 14.3 54.1 19.5 C57.7 20.8 60.1 23.7 59.7 27.3 C59.3 31.2 55.9 33.5 51.7 33.5 C46.3 33.5 42.3 29.8 37.3 30.9 C33.7 31.7 31.7 33.4 27.6 33 C22.6 32.6 19.7 30.5 16.1 32 C14.7 32.7 13.3 33.1 12 33.1 Z"/>
-            <path fill="#3A9D6B" d="M14.1 30.1 C9.7 30.1 8 27.8 8.9 25 C9.6 22.9 11.7 21.3 14 20.9 C14.9 17.1 18.3 14.7 22.7 15.5 C24.9 12.7 28.3 11.3 32.2 11.5 C36.6 11.5 39.5 12.9 41.6 15.8 C46.1 14.9 50.3 17.7 50.7 21.3 C53.3 22.2 55.2 24.4 54.9 26.9 C54.7 29.2 52.5 30.8 49.6 30.5 C45.5 30.1 42.2 27.6 37.4 28.2 C33.7 28.6 31.9 30.6 27.4 30.2 C23.2 30 20.7 27.7 17.2 29.1 C15.9 29.7 15 30.1 14.1 30.1 Z"/>
-            <path fill="#8FD1AE" d="M20.3 26.9 C17 27 15.6 25.2 16.6 23.1 C17.6 21 20.5 19.8 24 20.4 C25.7 17.7 28.7 15.9 32.5 16 C36 16 38.9 17.5 40.1 20 C43.7 19.5 47 21.6 47.6 24 C48.3 26.8 45.5 27.5 42.7 27.1 C39.5 26.6 37.9 25.6 34.2 26.3 C30.9 26.9 28.8 27.9 25.6 27 C23.7 26.4 22.2 26.8 20.3 26.9 Z"/>
-          </g>
-        </svg>
-        <h1>Banyan</h1>
+<svg width="0" height="0" class="visually-hidden" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-brand" viewBox="0 0 64 64">
+    <path fill="#184E36" d="M24 25.5 C24.8 31 29.2 33.4 29 39.1 C28.7 45.8 27 51.2 21.4 55 H43.5 C37.6 52.6 34.7 47.7 35 41.7 C35.3 35.2 39.2 32.1 43 28.3 L38.7 26.3 C35.8 29.1 33.7 31.1 32.5 34.5 C31.6 30.9 29 28.5 28.6 25.5 Z"/>
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path stroke="#1F6B48" stroke-width="1.65" d="M20.7 28.3 C16.1 31.5 14.8 37.4 15.9 43.6 C16.9 49.1 14.5 52.2 11.3 55 M28.7 32.6 C23.6 33.8 20 39.3 20.1 45 C20.2 49.3 18.4 52.9 16.5 55 M36.4 32.7 C41.3 34.1 44.1 38.8 43 44.3 C42.1 49.1 44 52.7 47.4 55 M45 28.8 C49.1 32.2 48.6 37.6 47.7 42.4 C46.6 48.4 49.1 52.8 53 55"/>
+      <path stroke="#184E36" stroke-width="1.8" d="M8 55H56"/>
+    </g>
+    <path fill="#1F6B48" d="M12 33.1 C6.5 32.9 3.3 29.8 4.3 25.7 C5 22.4 7.2 20 10.4 18.8 C10.9 14.1 15.2 10.8 20.6 11.8 C23.3 8.4 27.2 6.7 31.9 6.8 C36.7 6.8 41 8.2 43.5 11.6 C49.4 10.7 53.6 14.3 54.1 19.5 C57.7 20.8 60.1 23.7 59.7 27.3 C59.3 31.2 55.9 33.5 51.7 33.5 C46.3 33.5 42.3 29.8 37.3 30.9 C33.7 31.7 31.7 33.4 27.6 33 C22.6 32.6 19.7 30.5 16.1 32 C14.7 32.7 13.3 33.1 12 33.1 Z"/>
+    <path fill="#3A9D6B" d="M14.1 30.1 C9.7 30.1 8 27.8 8.9 25 C9.6 22.9 11.7 21.3 14 20.9 C14.9 17.1 18.3 14.7 22.7 15.5 C24.9 12.7 28.3 11.3 32.2 11.5 C36.6 11.5 39.5 12.9 41.6 15.8 C46.1 14.9 50.3 17.7 50.7 21.3 C53.3 22.2 55.2 24.4 54.9 26.9 C54.7 29.2 52.5 30.8 49.6 30.5 C45.5 30.1 42.2 27.6 37.4 28.2 C33.7 28.6 31.9 30.6 27.4 30.2 C23.2 30 20.7 27.7 17.2 29.1 C15.9 29.7 15 30.1 14.1 30.1 Z"/>
+    <path fill="#8FD1AE" d="M20.3 26.9 C17 27 15.6 25.2 16.6 23.1 C17.6 21 20.5 19.8 24 20.4 C25.7 17.7 28.7 15.9 32.5 16 C36 16 38.9 17.5 40.1 20 C43.7 19.5 47 21.6 47.6 24 C48.3 26.8 45.5 27.5 42.7 27.1 C39.5 26.6 37.9 25.6 34.2 26.3 C30.9 26.9 28.8 27.9 25.6 27 C23.7 26.4 22.2 26.8 20.3 26.9 Z"/>
+  </symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v2"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6Z"/><circle cx="12" cy="12" r="2.5"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 24 24"><path d="m3 3 18 18M10 6.2a12 12 0 0 1 2-.2c6.5 0 10 6 10 6a16 16 0 0 1-3 3.5M6.2 7.8A16 16 0 0 0 2 12s3.5 6 10 6a11 11 0 0 0 3.5-.6"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-13.5-5.5L4 7m0-4v4h4m-4 7a8 8 0 0 0 13.5 5.5L20 17m0 4v-4h-4"/></symbol>
+  <symbol id="i-device" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M2 12h5l3-7 4 14 3-7h5"/></symbol>
+  <symbol id="i-cluster" viewBox="0 0 24 24"><path d="M9 6h6m-3 3v4m-6 0h12m-12 0v3m12-3v3"/><rect x="9" y="3" width="6" height="6" rx="1"/><rect x="3" y="16" width="6" height="5" rx="1"/><rect x="15" y="16" width="6" height="5" rx="1"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 5 5"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h13m-5-5 5 5-5 5"/></symbol>
+</svg>
+<section class="gate" id="gate" aria-labelledby="gate-title">
+  <div class="gate-card">
+    <div class="brand"><svg class="brand-icon" aria-hidden="true"><use href="#i-brand"/></svg>Banyan</div>
+    <h1 id="gate-title">连接 Banyan 主机</h1>
+    <form id="unlock">
+      <div class="field">
+        <label for="token">访问密钥</label>
+        <div class="password-field">
+          <input id="token" type="password" placeholder="输入访问密钥" autocomplete="off" spellcheck="false" required>
+          <button id="show-token" class="quiet icon-only" type="button" aria-label="显示密钥" title="显示密钥"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
+        </div>
       </div>
-      <small id="connection">Dashboard locked</small>
-    </div>
-    <form class="access" id="unlock">
-      <input id="token" type="password" aria-label="Hub bearer token" placeholder="Hub bearer token" autocomplete="off" spellcheck="false" required>
-      <button class="primary" type="submit">Connect</button>
-      <button class="quiet" type="button" id="lock" hidden>Lock</button>
+      <p class="notice" id="gate-error" role="alert"></p>
+      <button class="primary" id="unlock-button" type="submit">连接</button>
     </form>
+    <p class="gate-host muted" id="gate-host"></p>
+    <noscript><p class="notice">启用 JavaScript 后即可连接主机。</p></noscript>
   </div>
-</header>
-<main class="container">
-  <p class="notice" id="error" role="alert" hidden></p>
-  <noscript><p class="notice">JavaScript is required to connect to the Hub API.</p></noscript>
-  <dl class="stats" aria-label="Cluster health">
-    <div class="stat"><dt>Online nodes</dt><dd id="online">…</dd><small class="muted" id="node-count">Workers</small></div>
-    <div class="stat"><dt>Active jobs</dt><dd id="active">…</dd><small class="muted">On online workers</small></div>
-    <div class="stat"><dt>Output bytes saved</dt><dd class="metric-saved" id="saved">…</dd><small class="muted" id="savings-detail">Raw vs. returned</small></div>
-    <div class="stat control"><dt>Global kill switch</dt><dd><button id="pause-all" class="danger" type="button" disabled>Pause all</button></dd></div>
-  </dl>
-  <div class="layout">
-    <div class="stack">
-      <section class="section" aria-labelledby="nodes-title">
-        <div class="section-head"><h2 id="nodes-title">Nodes</h2><small id="node-state">Awaiting token</small></div>
-        <div class="nodes" id="nodes"><p class="empty">Connect to load workers.</p></div>
-      </section>
-      <section class="section" aria-labelledby="jobs-title">
-        <div class="section-head"><h2 id="jobs-title">Recent jobs</h2><small id="job-state">Awaiting token</small></div>
+</section>
+<div class="workbench" id="workbench" hidden>
+  <header class="top" id="top">
+    <div class="container top-inner">
+      <div class="top-identity">
+        <h1 class="brand" id="workbench-title" tabindex="-1"><svg class="brand-icon" aria-hidden="true"><use href="#i-brand"/></svg>Banyan</h1>
+        <div class="connection ok" id="connection" role="status">
+          <span class="dot pulse" aria-hidden="true"></span><strong id="connection-state">已连接</strong><span class="muted" id="connection-host"></span>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="primary" id="open-connect" type="button" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加设备 / 接入</button>
+        <button class="danger" id="pause-all" type="button">全部暂停</button>
+        <button class="quiet" id="lock" type="button"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>锁定</button>
+      </div>
+    </div>
+  </header>
+  <main class="container">
+    <p class="notice" id="error" role="alert"></p>
+    <dl class="health" aria-label="集群概况">
+      <div><svg class="icon" aria-hidden="true"><use href="#i-device"/></svg><dt>在线设备</dt><dd id="online"></dd></div>
+      <div><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg><dt>运行中任务</dt><dd id="active"></dd></div>
+      <div><svg class="icon" aria-hidden="true"><use href="#i-cluster"/></svg><dt>集群状态</dt><dd id="cluster-state" class="cluster-state"></dd></div>
+      <div class="savings"><dt>日志节省</dt><dd id="saved"></dd></div>
+    </dl>
+    <section class="dashboard-section" aria-labelledby="nodes-title">
+      <div class="section-head">
+        <div class="section-title"><h2 id="nodes-title">设备</h2><small id="node-count"></small></div>
+        <button id="refresh" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
+      </div>
+      <div class="nodes" id="nodes"></div>
+    </section>
+    <section class="dashboard-section jobs-section" id="jobs-section" aria-labelledby="jobs-title">
+      <div class="section-head"><div class="section-title"><h2 id="jobs-title" tabindex="-1">任务记录</h2><small id="job-count"></small></div></div>
+      <div class="job-box">
+        <div class="job-filters">
+          <div class="segments" id="job-status-filter" role="group" aria-label="任务状态">
+            <button type="button" data-filter="all" aria-pressed="true">全部</button>
+            <button type="button" data-filter="active" aria-pressed="false">运行中</button>
+            <button type="button" data-filter="succeeded" aria-pressed="false">已完成</button>
+            <button type="button" data-filter="failed" aria-pressed="false">失败</button>
+          </div>
+          <div class="job-fields">
+            <select id="job-node-filter" aria-label="按设备筛选"><option value="">全部设备</option></select>
+            <label class="search"><span class="visually-hidden">搜索任务</span><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="job-search" type="search" placeholder="搜索任务或 ID"></label>
+          </div>
+        </div>
         <div class="table-scroll">
-          <table>
-            <thead><tr><th scope="col">Job</th><th scope="col">Node</th><th scope="col">State</th><th scope="col">Bytes saved</th><th scope="col">Artifact</th></tr></thead>
-            <tbody id="jobs"><tr><td colspan="5" class="empty">Connect to load jobs.</td></tr></tbody>
+          <table aria-labelledby="jobs-title">
+            <thead><tr><th scope="col">任务</th><th scope="col">设备</th><th scope="col">状态</th><th scope="col">耗时 / 节省</th><th scope="col">操作</th></tr></thead>
+            <tbody id="jobs"></tbody>
           </table>
         </div>
-      </section>
-      <section class="section" id="artifact" aria-labelledby="artifact-title">
-        <div class="section-head"><h2 id="artifact-title">Artifact log</h2><small id="artifact-name">Select an artifact in Recent jobs</small></div>
-        <div class="log-body">
-          <form class="log-controls" id="log-form">
-            <label>Grep<input name="grep" type="text" placeholder="Regex or literal" maxlength="4096"></label>
-            <label>From line<input name="offset" type="number" value="1" min="1" required></label>
-            <label>Lines<input name="limit" type="number" value="80" min="1" max="200" required></label>
-            <button type="submit" id="read-log" disabled>Read log</button>
-          </form>
-          <pre id="log-output" tabindex="0" aria-label="Artifact output">No artifact selected.</pre>
-          <p id="log-note" role="status"></p>
-        </div>
-      </section>
-    </div>
-    <aside class="section" aria-labelledby="connect-title">
-      <div class="section-head"><h2 id="connect-title">Quick connect &amp; expand</h2></div>
-      <div class="setup-body">
-        <label class="hub-url">Hub URL for clients and workers<input id="hub-url" type="url" spellcheck="false"></label>
-        <div class="copy-list" id="connect-options"></div>
-        <pre id="snippet" tabindex="0" aria-label="Configuration snippet"></pre>
-        <p id="copy-status" role="status"></p>
       </div>
-    </aside>
+    </section>
+  </main>
+</div>
+<dialog class="drawer" id="drawer" aria-labelledby="drawer-title detail-title">
+  <div class="drawer-sheet">
+    <header class="drawer-header">
+      <div class="dialog-head"><h2 id="drawer-title">任务详情</h2><button type="button" class="quiet icon-only" id="close-drawer" aria-label="关闭任务详情" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+      <h3 id="detail-title"></h3>
+      <div class="drawer-meta">
+        <span class="job-id" id="detail-id"></span><button class="quiet" id="copy-id" type="button" aria-label="复制任务 ID"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>复制</span></button>
+        <span id="detail-state"></span><span id="detail-node" class="muted"></span>
+        <button class="danger" id="detail-cancel" type="button">取消任务</button>
+      </div>
+      <p class="panel-note muted" id="id-feedback" role="status"></p>
+    </header>
+    <div class="drawer-tabs" id="drawer-tabs" role="tablist" aria-label="任务详情">
+      <button type="button" role="tab" id="tab-summary" aria-controls="panel-summary" aria-selected="true">摘要</button>
+      <button type="button" role="tab" id="tab-live" aria-controls="panel-live" aria-selected="false" tabindex="-1" hidden>实时输出</button>
+      <button type="button" role="tab" id="tab-log" aria-controls="panel-log" aria-selected="false" tabindex="-1" hidden>完整日志</button>
+      <button type="button" role="tab" id="tab-diff" aria-controls="panel-diff" aria-selected="false" tabindex="-1" hidden>变更 Diff</button>
+      <button type="button" role="tab" id="tab-images" aria-controls="panel-images" aria-selected="false" tabindex="-1" hidden>截图</button>
+    </div>
+    <div class="drawer-content" id="drawer-content">
+      <p class="notice" id="detail-error" role="alert"></p>
+      <div id="panel-summary" role="tabpanel" aria-labelledby="tab-summary" tabindex="0"><div class="job-details" id="job-details"></div></div>
+      <div id="panel-live" role="tabpanel" aria-labelledby="tab-live" tabindex="0" hidden>
+        <div class="live-controls actions">
+          <label><input type="checkbox" id="auto-scroll" checked>自动滚动</label>
+          <button type="button" id="stop-live">停止</button>
+          <button type="button" id="restart-live" hidden>重新连接</button>
+        </div>
+        <pre id="live-output" tabindex="0" aria-label="实时输出"></pre>
+        <p class="panel-note muted" id="live-note" role="status"></p>
+      </div>
+      <div id="panel-log" role="tabpanel" aria-labelledby="tab-log" tabindex="0" hidden></div>
+      <div id="panel-diff" role="tabpanel" aria-labelledby="tab-diff" tabindex="0" hidden></div>
+      <div id="panel-images" role="tabpanel" aria-labelledby="tab-images" tabindex="0" hidden>
+        <label class="field" id="image-field" hidden>选择截图<select id="image-picker"></select></label>
+        <img id="image-preview" alt="任务截图" hidden>
+        <a class="button" id="image-download" download hidden>下载截图</a>
+        <p class="panel-note muted" id="image-note" role="status"></p>
+      </div>
+    </div>
   </div>
-</main>
+</dialog>
+<dialog class="modal" id="connect-modal" aria-labelledby="connect-title">
+  <div class="modal-sheet">
+    <div class="dialog-head"><h2 id="connect-title">添加设备 / 客户端接入</h2><button class="quiet icon-only" id="close-connect" type="button" aria-label="关闭客户端接入" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <label class="field">主机地址<input id="hub-url" type="url" spellcheck="false" autocomplete="off"></label>
+    <div class="segments" id="connect-options" role="group" aria-label="接入配置">
+      <button type="button" aria-pressed="true">Antigravity (mcp_config.json)</button>
+      <button type="button" aria-pressed="false">Codex (config.toml)</button>
+      <button type="button" aria-pressed="false">Windows 副机</button>
+      <button type="button" aria-pressed="false">Linux 服务器</button>
+    </div>
+    <pre id="snippet" tabindex="0" aria-label="配置预览"></pre>
+    <div class="modal-foot"><button class="primary" id="copy-config" type="button"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>一键复制配置</span></button><p id="copy-status" class="muted" role="status"></p></div>
+  </div>
+</dialog>
 <script>
 (() => {
   'use strict';
   const by = id => document.getElementById(id);
-  const make = (tag, value, className) => {
-    const el = document.createElement(tag);
-    if (className) el.className = className;
-    if (value !== undefined) el.textContent = value;
-    return el;
+  const make = (tag, text, className) => {
+    const element = document.createElement(tag);
+    if (text !== undefined) element.textContent = text;
+    if (className) element.className = className;
+    return element;
   };
+  function icon(name) {
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    const use = document.createElementNS(ns, 'use');
+    svg.setAttribute('class', 'icon');
+    svg.setAttribute('aria-hidden', 'true');
+    use.setAttribute('href', '#i-' + name);
+    svg.append(use);
+    return svg;
+  }
+  function button(text, handler, className) {
+    const control = make('button', text, className);
+    control.type = 'button';
+    control.addEventListener('click', handler);
+    return control;
+  }
+
   const storeKey = 'banyan-token';
   const initialURL = new URL(location.href);
-  let token = initialURL.searchParams.get('token') || '';
+  let initialToken = initialURL.searchParams.get('token') || '';
   if (initialURL.searchParams.has('token')) {
     initialURL.searchParams.delete('token');
     history.replaceState(null, '', initialURL.pathname + initialURL.search + initialURL.hash);
   }
-  try { token = token || sessionStorage.getItem(storeKey) || ''; } catch {}
-  let currentStatus;
-  let selection;
-  let statusRevision = 0;
-  let lastPoll = false;
-  let changingPause = false;
-  let logRevision = 0;
-  let displaySnippet = 0;
-  const log = by('log-form');
+  try { initialToken ||= sessionStorage.getItem(storeKey) || ''; } catch {}
+
+  const drawer = by('drawer');
+  const connectModal = by('connect-modal');
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const tabs = [...by('drawer-tabs').querySelectorAll('[role="tab"]')];
+  const stateNames = {
+    pending: '等待分派', queued: '排队中', dispatched: '已分派', running: '运行中',
+    cancelling: '取消中', succeeded: '已完成', failed: '失败', cancelled: '已取消',
+    timed_out: '已超时', rejected: '已拒绝'
+  };
+  const kindNames = {
+    command: '命令', sync: '同步', pipeline: '流水线', transfer: '文件传输',
+    codex: 'Codex', plugin: '插件调用', plugin_call: '插件调用', git_sync: 'Git 同步'
+  };
+  const roleNames = {workstation: '工作站', runner: '执行机', server: '服务器'};
+  const pendingCancels = new Set();
+  const knownStreams = new Set();
+  const copyTimers = new WeakMap();
+  let session = new AbortController();
+  let token = '';
+  let status;
+  let jobs = [];
+  let totalJobs = 0;
+  let statusFilter = 'all';
+  let poll;
+  let refreshQueued = false;
+  let pausePending = false;
+  let unlocking = false;
+  let detail;
+  let lastJobID;
+  let templateIndex = 0;
 
   function saveToken(value) {
-    token = value;
     try {
       if (value) sessionStorage.setItem(storeKey, value);
       else sessionStorage.removeItem(storeKey);
     } catch {}
   }
-  function message(text = '') {
-    by('error').textContent = text;
-    by('error').hidden = !text;
+  function passwordVisible(visible) {
+    by('token').type = visible ? 'text' : 'password';
+    const toggle = by('show-token');
+    const label = visible ? '隐藏密钥' : '显示密钥';
+    toggle.setAttribute('aria-label', label);
+    toggle.title = label;
+    toggle.querySelector('use').setAttribute('href', visible ? '#i-eye-off' : '#i-eye');
   }
-  function locked(error = '') {
-    ++statusRevision;
-    lastPoll = false;
+  function lock(message = '') {
+    session.abort();
+    session = new AbortController();
+    token = '';
     saveToken('');
-    currentStatus = undefined;
-    selection = undefined;
-    ++logRevision;
-    by('lock').hidden = true;
-    by('connection').textContent = 'Dashboard locked';
-    by('pause-all').disabled = true;
-    by('pause-all').textContent = 'Pause all';
-    by('pause-all').className = 'danger';
-    by('node-state').textContent = by('job-state').textContent = 'Awaiting token';
-    by('online').textContent = by('active').textContent = by('saved').textContent = '…';
-    by('node-count').textContent = 'Workers';
-    by('savings-detail').textContent = 'Raw vs. returned';
-    by('nodes').replaceChildren(make('p', 'Connect to load workers.', 'empty'));
-    renderJobs(undefined);
-    by('read-log').disabled = true;
-    by('artifact-name').textContent = 'Select an artifact in Recent jobs';
-    by('log-output').textContent = 'No artifact selected.';
-    by('log-note').textContent = '';
-    message(error);
+    discardDetail();
+    drawer.close();
+    connectModal.close();
+    by('snippet').replaceChildren();
+    status = undefined;
+    jobs = [];
+    totalJobs = 0;
+    poll = undefined;
+    refreshQueued = pausePending = unlocking = false;
+    pendingCancels.clear();
+    knownStreams.clear();
+    lastJobID = undefined;
+    statusFilter = 'all';
+    by('job-search').value = '';
+    by('job-node-filter').value = '';
+    updateFilters();
+    by('nodes').replaceChildren();
+    by('jobs').replaceChildren();
+    by('refresh').removeAttribute('aria-busy');
+    by('workbench').hidden = true;
+    by('error').textContent = '';
+    by('gate').hidden = false;
+    by('gate-error').textContent = message;
+    by('token').value = '';
+    passwordVisible(false);
+    unlockBusy(false);
+    by('token').focus();
   }
-  async function api(path, options = {}) {
-    const response = await fetch(path, { ...options, cache: 'no-store', headers: {
-      Authorization: 'Bearer ' + token, ...(options.body ? {'Content-Type': 'application/json'} : {})
-    } });
-    const result = await response.json();
+  function unlockBusy(busy) {
+    unlocking = busy;
+    by('unlock-button').disabled = busy;
+    by('unlock-button').textContent = busy ? '正在连接…' : '连接';
+    by('token').readOnly = busy;
+  }
+  async function request(path, options = {}) {
+    const {signal, stream, ...settings} = options;
+    const signals = [session.signal];
+    if (signal) signals.push(signal);
+    if (!stream) signals.push(AbortSignal.timeout(35_000));
+    const response = await fetch(path, {
+      ...settings, cache: 'no-store', redirect: 'error', signal: AbortSignal.any(signals),
+      headers: {Authorization: 'Bearer ' + token, ...(settings.body ? {'Content-Type': 'application/json'} : {})}
+    });
     if (!response.ok) {
-      const failure = new Error(result.error || ('HTTP ' + response.status));
+      const failure = new Error('HTTP ' + response.status);
       failure.status = response.status;
       throw failure;
     }
-    return result;
+    return response;
   }
-  function failed(err) {
-    if (err.status === 401) locked('Hub rejected the bearer token. Enter a valid token to connect.');
-    else message(err.message || 'Unable to reach the Hub.');
+  async function api(path, options) {
+    return (await request(path, options)).json();
   }
-  function size(value) {
-    let amount = Number(value) || 0;
-    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
-    let idx = 0;
-    while (amount >= 1024 && idx < units.length - 1) { amount /= 1024; idx++; }
-    return new Intl.NumberFormat(undefined, {maximumFractionDigits: idx ? 1 : 0}).format(amount) + ' ' + units[idx];
+  function errorText(error, missing = '找不到所选内容。', unavailable = '设备暂时不可用，请稍后重试。') {
+    return ({
+      401: '访问密钥无效或已失效，请重新输入。',
+      400: '请求参数有误，请检查后重试。',
+      404: missing,
+      429: '尝试次数过多，请稍后重试。',
+      502: '设备未能返回数据，请检查设备状态后重试。',
+      503: unavailable
+    })[error.status] || (error.status ? '主机处理失败（HTTP ' + error.status + '）。' : '无法连接 Banyan 主机，请检查网络后重试。');
   }
-  function ratio(used, total) { return total > 0 ? 100 * used / total : 0; }
-  function progress(label, text, value) {
-    const row = make('div', undefined, 'usage');
-    row.append(make('span', label), make('span', text));
-    const bar = make('progress');
-    bar.max = 100;
-    bar.value = Math.max(0, Math.min(100, Number(value) || 0));
-    bar.setAttribute('aria-label', label);
-    return [row, bar];
+  function report(error, target = by('error'), missing, unavailable) {
+    const message = errorText(error, missing, unavailable);
+    if (error.status === 401) lock(message);
+    else target.textContent = message;
   }
-  function renderStatus(status) {
-    currentStatus = status;
-    const nodes = status.nodes || [];
-    const online = nodes.filter(node => node.online);
-    const stats = status.stats || {};
-    const saved = stats.total_saved_bytes || 0;
-    by('online').textContent = online.length;
-    by('active').textContent = online.reduce((total, node) => total + (node.metrics.active_jobs || 0), 0);
-    by('saved').textContent = size(saved) + ' (' + ratio(saved, stats.total_raw_bytes).toFixed(0) + '%)';
-    by('node-count').textContent = 'of ' + nodes.length + ' registered';
-    by('savings-detail').textContent = size(stats.total_raw_bytes) + ' raw / ' + size(stats.total_returned_bytes) + ' returned';
-    const pause = by('pause-all');
-    pause.textContent = status.global_paused ? 'Resume all' : 'Pause all';
-    pause.className = status.global_paused ? 'primary' : 'danger';
-    pause.disabled = changingPause;
-    by('node-state').textContent = status.global_paused ? 'Cluster paused' : online.length + ' online';
-    const grid = by('nodes');
-    const focused = document.activeElement?.dataset.pauseNode;
-    grid.replaceChildren();
-    for (const node of nodes) {
-      const m = node.metrics;
-      const card = make('article', undefined, 'node');
-      const head = make('div', undefined, 'node-head');
-      const identity = make('div');
-      identity.append(make('h3', node.name || node.node_id), make('p', node.os + ' / ' + node.arch, 'muted'));
-      head.append(identity, make('span', node.role, 'badge'));
-      const state = !node.online ? 'Offline' : node.paused ? 'Paused' : 'Online';
-      const foot = make('div', undefined, 'node-foot');
-      foot.append(make('span', state + ' / ' + (m.active_jobs || 0) + ' active', 'muted'));
-      const btn = make('button', node.paused ? 'Resume' : 'Pause');
-      btn.type = 'button';
-      btn.dataset.pauseNode = node.node_id;
-      btn.disabled = !node.online || status.global_paused || changingPause;
-      btn.setAttribute('aria-label', btn.textContent + ' ' + (node.name || node.node_id));
-      btn.addEventListener('click', () => setPause(!node.paused, node.node_id));
-      foot.append(btn);
-      card.append(head,
-        ...progress('CPU', Number(m.cpu_percent || 0).toFixed(1) + '%', m.cpu_percent),
-        ...progress('RAM', m.mem_total_mb ? size(m.mem_used_mb * 1048576) + ' / ' + size(m.mem_total_mb * 1048576) : 'Unavailable', ratio(m.mem_used_mb, m.mem_total_mb)));
-      const labels = make('div', undefined, 'labels');
-      labels.append(make('span', node.online ? (m.interactive_desktop_ok ? 'Desktop ready' : 'Desktop unavailable') : 'Desktop unknown',
-        'badge ' + (node.online ? (m.interactive_desktop_ok ? 'ok' : 'warn') : '')));
-      for (const plugin of node.plugins || []) labels.append(make('span', plugin.name, 'badge'));
-      card.append(labels);
-      if (node.online && !m.interactive_desktop_ok && m.desktop_warning) card.append(make('p', m.desktop_warning, 'desktop-note'));
-      card.append(foot);
-      grid.append(card);
-    }
-    if (!nodes.length) grid.append(make('p', 'No workers registered. Use Quick connect & expand to add one.', 'empty'));
-    if (focused) {
-      const replacement = [...grid.querySelectorAll('button')].find(button => button.dataset.pauseNode === focused);
-      if (replacement && !replacement.disabled) replacement.focus({preventScroll: true});
-    }
+  function connection(connected) {
+    const label = connected ? '已连接' : '连接中断';
+    if (by('connection-state').textContent !== label) by('connection-state').textContent = label;
+    by('connection').classList.toggle('ok', connected);
+    by('connection').classList.toggle('bad', !connected);
+    by('connection').querySelector('.dot').classList.toggle('pulse', connected);
   }
-  function renderJobs(jobs) {
-    const body = by('jobs');
-    const focused = document.activeElement?.dataset.jobLog;
-    body.replaceChildren();
-    if (!jobs?.length) {
-      const row = make('tr');
-      const cell = make('td', jobs ? 'No jobs submitted yet.' : 'Connect to load jobs.', 'empty');
-      cell.colSpan = 5;
-      row.append(cell);
-      body.append(row);
-      if (jobs) by('job-state').textContent = '0 jobs';
-      return;
-    }
-    by('job-state').textContent = 'Latest ' + Math.min(jobs.length, 20) + ' of ' + jobs.length;
-    for (const job of jobs.slice(0, 20)) {
-      const row = make('tr');
-      const title = make('td', job.request.command || job.plugin?.tool || (job.request.kind || 'job').replaceAll('_', ' '));
-      const id = make('span', job.job_id.slice(0, 10), 'job-id');
-      id.title = job.job_id;
-      title.append(id);
-      const state = make('td');
-      state.append(make('span', job.status, 'badge ' + (job.status === 'succeeded' ? 'ok' : job.status === 'failed' || job.status === 'cancelled' ? 'warn' : '')));
-      const action = make('td', 'None', 'muted');
-      for (const [artifactID, label] of [[job.artifact_id, 'View log'], [job.diff_artifact_id, 'View diff']]) {
-        if (!artifactID) continue;
-        if (!action.children.length) action.textContent = '';
-        const button = make('button', label, 'quiet');
-        button.type = 'button';
-        button.dataset.jobLog = artifactID;
-        button.setAttribute('aria-label', label + ' for ' + job.job_id.slice(0, 10));
-        button.addEventListener('click', () => selectArtifact(job.node_id, artifactID));
-        action.append(button);
-      }
-      row.append(title, make('td', job.node_id), state, make('td', size(job.saved_bytes)), action);
-      body.append(row);
-    }
-    if (focused) [...body.querySelectorAll('button')].find(button => button.dataset.jobLog === focused)?.focus({preventScroll: true});
-  }
-  async function refresh() {
-    if (!token || lastPoll || changingPause) return;
-    const revision = statusRevision;
-    lastPoll = true;
+  async function unlock(key) {
+    if (!key || unlocking) return;
+    const scope = session;
+    token = key;
+    unlockBusy(true);
+    by('gate-error').textContent = '';
     try {
-      const [status, jobs] = await Promise.all([api('/api/status'), api('/api/jobs')]);
-      if (revision !== statusRevision) return;
-      by('connection').textContent = 'Connected';
-      by('lock').hidden = false;
-      renderStatus(status);
-      renderJobs(jobs);
-      message();
-    } catch (err) {
-      if (revision === statusRevision) {
-        by('connection').textContent = 'Connection interrupted';
-        failed(err);
+      const snapshot = await loadDashboard(scope.signal, true);
+      if (scope.signal.aborted) return;
+      saveToken(token);
+      renderDashboard(snapshot);
+      connection(true);
+      by('token').value = '';
+      passwordVisible(false);
+      by('gate').hidden = true;
+      by('workbench').hidden = false;
+      by('workbench-title').focus();
+    } catch (error) {
+      if (scope.signal.aborted) return;
+      if (error.status === 401) lock(errorText(error));
+      else {
+        token = '';
+        by('gate-error').textContent = errorText(error, '找不到 Banyan 主机。', '主机暂时无法连接，请稍后重试。');
       }
     } finally {
-      if (revision === statusRevision) lastPoll = false;
+      if (!scope.signal.aborted) unlockBusy(false);
+    }
+  }
+  async function loadDashboard(signal, verifyKey = false) {
+    const statusRequest = api('/api/status', {signal});
+    if (verifyKey) await statusRequest;
+    const [nextStatus, response] = await Promise.all([statusRequest, request('/api/jobs?limit=50', {signal})]);
+    const nextJobs = (await response.json()) || [];
+    return {nextStatus, nextJobs, total: response.headers.get('X-Total-Count') ?? nextJobs.length};
+  }
+  function renderDashboard({nextStatus, nextJobs, total}) {
+    status = nextStatus;
+    jobs = nextJobs;
+    totalJobs = total;
+    renderStatus();
+    updateFilters();
+    renderJobs();
+    const current = detail && jobs.find(job => job.job_id === detail.job.job_id);
+    if (current) updateDetail(detail, current);
+  }
+  function stopPoll() {
+    poll?.abort();
+    poll = undefined;
+  }
+  async function refresh(immediate = false) {
+    if (!token || unlocking) return;
+    if (pausePending || poll) {
+      refreshQueued ||= immediate;
+      return;
+    }
+    refreshQueued = false;
+    const controller = new AbortController();
+    poll = controller;
+    by('refresh').setAttribute('aria-busy', 'true');
+    try {
+      const snapshot = await loadDashboard(controller.signal);
+      if (poll !== controller) return;
+      renderDashboard(snapshot);
+      connection(true);
+      if (by('error').dataset.source === 'poll') by('error').textContent = '';
+    } catch (error) {
+      if (poll !== controller) return;
+      connection(false);
+      by('error').dataset.source = 'poll';
+      report(error, by('error'), '找不到 Banyan 主机。', '主机暂时无法连接，请稍后重试。');
+    } finally {
+      if (poll === controller) {
+        stopPoll();
+        by('refresh').removeAttribute('aria-busy');
+        if (refreshQueued) void refresh();
+      }
     }
   }
   async function setPause(paused, nodeID) {
-    if (!token || changingPause) return;
-    changingPause = true;
-    const revision = ++statusRevision;
-    lastPoll = false;
+    if (!status || pausePending) return;
+    const scope = session;
+    const source = document.activeElement;
+    pausePending = true;
+    stopPoll();
+    by('error').textContent = '';
     by('pause-all').disabled = true;
-    for (const button of by('nodes').querySelectorAll('button')) button.disabled = true;
+    for (const control of by('nodes').querySelectorAll('[data-pause-node]')) control.disabled = true;
     try {
-      const status = await api('/api/kill-switch', {method: 'POST', body: JSON.stringify({paused, ...(nodeID ? {node_id: nodeID} : {})})});
-      if (revision === statusRevision) {
-        currentStatus = status;
-        message();
-      }
-    } catch (err) {
-      if (revision === statusRevision) failed(err);
-    } finally {
-      changingPause = false;
-      if (revision === statusRevision && currentStatus) renderStatus(currentStatus);
-    }
-  }
-  function selectArtifact(node, id) {
-    selection = {node, id};
-    log.reset();
-    by('artifact-name').textContent = node + ' / ' + id;
-    by('read-log').disabled = false;
-    by('log-output').focus();
-    void readLog();
-  }
-  async function readLog() {
-    if (!selection || !token) return;
-    const revision = ++logRevision;
-    const {node, id} = selection;
-    const query = new URLSearchParams(new FormData(log));
-    by('read-log').disabled = true;
-    by('log-note').textContent = 'Reading…';
-    try {
-      const result = await api('/api/artifacts/' + encodeURIComponent(node) + '/' + encodeURIComponent(id) + '?' + query);
-      if (revision !== logRevision) return;
-      by('log-output').textContent = result.lines?.length ? result.lines.join('\n') : 'No matching lines.';
-      by('log-note').textContent = result.total_lines + ' total lines' + (result.truncated ? ' / slice truncated' : '');
-    } catch (err) {
-      if (revision === logRevision) {
-        by('log-output').textContent = 'Could not read the artifact.';
-        by('log-note').textContent = err.message;
-        if (err.status === 401) failed(err);
+      const nextStatus = await api('/api/kill-switch', {
+        method: 'POST', body: JSON.stringify({paused, ...(nodeID ? {node_id: nodeID} : {})})
+      });
+      if (!scope.signal.aborted) status = nextStatus;
+    } catch (error) {
+      if (!scope.signal.aborted) {
+        delete by('error').dataset.source;
+        report(error, by('error'), '找不到该设备。');
       }
     } finally {
-      if (revision === logRevision) by('read-log').disabled = false;
+      if (!scope.signal.aborted) {
+        pausePending = false;
+        renderStatus();
+        if (source !== document.body && document.activeElement === document.body) {
+          (nodeID ? findFocus(by('nodes'), source.dataset.focusKey) : by('pause-all'))?.focus({preventScroll: true});
+        }
+        void refresh(true);
+      }
     }
   }
-  log.addEventListener('submit', e => { e.preventDefault(); void readLog(); });
-  by('pause-all').addEventListener('click', () => { if (currentStatus) void setPause(!currentStatus.global_paused); });
-  by('lock').addEventListener('click', () => { locked(); by('token').focus(); });
-  by('unlock').addEventListener('submit', e => {
-    e.preventDefault();
-    const entered = by('token').value.trim();
-    if (!entered) return;
-    locked();
-    saveToken(entered);
-    by('token').value = '';
-    by('connection').textContent = 'Connecting…';
-    by('node-state').textContent = by('job-state').textContent = 'Loading…';
-    void refresh();
-  });
-  by('hub-url').value = location.origin;
-  const snippets = ['Antigravity / mcp_config.json', 'Codex / config.toml', 'Secondary Windows runner', 'Linux server node'];
+
+  function size(value) {
+    let amount = Number(value) || 0;
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let unit = 0;
+    while (amount >= 1024 && unit < units.length - 1) {
+      amount /= 1024;
+      unit++;
+    }
+    return new Intl.NumberFormat('zh-CN', {maximumFractionDigits: unit ? 1 : 0}).format(amount) + ' ' + units[unit];
+  }
+  function percent(value) {
+    return Math.max(0, Math.min(100, Number(value) || 0));
+  }
+  function duration(milliseconds) {
+    if (milliseconds == null) return '—';
+    if (milliseconds < 1000) return milliseconds + ' 毫秒';
+    const seconds = Math.floor(milliseconds / 1000);
+    if (seconds < 60) return (milliseconds / 1000).toFixed(1) + ' 秒';
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return minutes + ' 分 ' + (seconds % 60) + ' 秒';
+    return Math.floor(minutes / 60) + ' 时 ' + (minutes % 60) + ' 分';
+  }
+  const jobActive = job => ['dispatched', 'running', 'cancelling'].includes(job.status);
+  const jobFailed = job => ['failed', 'timed_out', 'rejected'].includes(job.status);
+  const stateName = name => Object.hasOwn(stateNames, name) ? stateNames[name] : '未知状态';
+  const kindName = kind => Object.hasOwn(kindNames, kind) ? kindNames[kind] : '任务';
+  const jobTitle = job => job.request?.command || job.plugin?.tool || kindName(job.request?.kind);
+  const shortID = id => id.slice(0, 10);
+  const nodeName = id => status?.nodes?.find(node => node.node_id === id)?.name || id || '—';
+  const imageIDs = job => job.plugin?.image_artifacts || [];
+  const jobPath = id => '/api/jobs/' + encodeURIComponent(id);
+  const artifactPath = (node, id) => '/api/artifacts/' + encodeURIComponent(node) + '/' + encodeURIComponent(id);
+
+  function dot(pulse = false) {
+    const element = make('span', undefined, pulse ? 'dot pulse' : 'dot');
+    element.setAttribute('aria-hidden', 'true');
+    return element;
+  }
+  function badge(text, tone, withDot = false, pulse = false) {
+    const element = make('span', text, 'badge' + (tone ? ' ' + tone : ''));
+    if (withDot) element.prepend(dot(pulse));
+    return element;
+  }
+  function jobBadge(job) {
+    const active = jobActive(job);
+    const tone = jobFailed(job) ? 'bad' : job.status === 'cancelling' ? 'warn' : active || job.status === 'succeeded' ? 'ok' : '';
+    return badge(stateName(job.status), tone, active, job.status === 'running');
+  }
+  function findFocus(root, key) {
+    if (!key) return undefined;
+    return [...root.querySelectorAll('[data-focus-key]')].find(element => element.dataset.focusKey === key);
+  }
+  function meter(label, text, value) {
+    const track = make('div');
+    const caption = make('div', undefined, 'usage numeric');
+    caption.append(make('span', label), make('span', text));
+    const bar = make('progress');
+    bar.max = 100;
+    bar.value = percent(value);
+    if (bar.value > 85) bar.classList.add('bad');
+    else if (bar.value >= 65) bar.classList.add('warn');
+    bar.setAttribute('aria-label', label);
+    track.append(caption, bar);
+    return track;
+  }
+  function renderStatus() {
+    const nodes = status.nodes || [];
+    const online = nodes.filter(node => node.online);
+    const stats = status.stats || {};
+    const saved = Number(stats.total_saved_bytes) || 0;
+    const savings = stats.total_raw_bytes ? ' · ' + percent(100 * saved / stats.total_raw_bytes).toFixed(0) + '%' : '';
+    by('online').textContent = online.length + ' / ' + nodes.length;
+    by('active').textContent = online.reduce((sum, node) => sum + (Number(node.metrics?.active_jobs) || 0), 0);
+    by('node-count').textContent = '共 ' + nodes.length + ' 台';
+    by('saved').textContent = size(saved) + savings;
+    by('saved').title = '原始 ' + size(stats.total_raw_bytes) + ' / 返回 ' + size(stats.total_returned_bytes);
+    const cluster = by('cluster-state');
+    const paused = status.global_paused;
+    cluster.className = 'cluster-state ' + (paused ? 'warn' : 'ok');
+    cluster.replaceChildren(dot(), paused ? '已全局暂停' : '正常接单');
+    const toggle = by('pause-all');
+    toggle.textContent = paused ? '恢复分派' : '全部暂停';
+    toggle.className = paused ? 'primary' : 'danger';
+    toggle.disabled = pausePending;
+
+    const grid = by('nodes');
+    const focusKey = grid.contains(document.activeElement) && document.activeElement.dataset.focusKey;
+    grid.replaceChildren(...nodes.map(nodeCard));
+    if (!nodes.length) grid.append(make('p', '还没有设备。可通过「添加设备 / 接入」连接。', 'empty'));
+    findFocus(grid, focusKey)?.focus({preventScroll: true});
+  }
+  function nodeCard(node) {
+    const {node_id: id, online, paused, metrics = {}} = node;
+    const stopped = paused || status.global_paused;
+    const card = make('article', undefined, 'node');
+    const head = make('div', undefined, 'node-head');
+    const thumb = make('span', undefined, 'node-thumb');
+    thumb.append(icon('device'));
+    const identity = make('div', undefined, 'node-identity');
+    const name = node.name || id;
+    identity.append(make('h3', name), make('p', [node.os, node.arch].filter(Boolean).join(' / ') || '系统未知', 'muted'));
+    head.append(thumb, identity, badge(!online ? '离线' : stopped ? '已暂停' : '在线', !online ? '' : stopped ? 'warn' : 'ok', true, online && !stopped));
+
+    const meters = make('div', undefined, 'meters');
+    const cpu = metrics.cpu_percent == null ? '—' : percent(metrics.cpu_percent).toFixed(1) + '%';
+    const memory = metrics.mem_total_mb;
+    const memoryText = memory ? size(metrics.mem_used_mb * 1048576) + ' / ' + size(memory * 1048576) : '—';
+    meters.append(meter('CPU', online ? cpu : '—', online ? metrics.cpu_percent : 0),
+      meter('内存', online ? memoryText : '—', online && memory ? 100 * metrics.mem_used_mb / memory : 0));
+
+    const deviceInfo = make('div');
+    const labels = make('div', undefined, 'labels');
+    const ready = metrics.interactive_desktop_ok;
+    const desktop = badge(!online ? '桌面状态未知' : ready ? '桌面就绪' : '桌面不可用', !online ? '' : ready ? 'ok' : 'warn');
+    labels.append(badge(Object.hasOwn(roleNames, node.role) ? roleNames[node.role] : '设备'), desktop);
+    for (const plugin of node.plugins || []) labels.append(badge(plugin.name));
+    deviceInfo.append(labels);
+    if (online && !ready && metrics.desktop_warning) {
+      deviceInfo.append(make('p', metrics.desktop_warning, 'desktop-note'));
+    }
+
+    const foot = make('div', undefined, 'node-foot');
+    const actions = make('div', undefined, 'actions');
+    const view = button('查看任务', () => viewNodeJobs(id), 'quiet');
+    view.dataset.focusKey = 'view:' + id;
+    view.setAttribute('aria-label', '查看 ' + name + ' 的任务');
+    const toggle = button(paused ? '恢复接单' : '暂停接单', () => void setPause(!paused, id), paused ? '' : 'danger');
+    toggle.dataset.focusKey = 'pause:' + id;
+    toggle.dataset.pauseNode = id;
+    toggle.disabled = !online || status.global_paused || pausePending;
+    if (status.global_paused) toggle.title = '恢复全局分派后可操作';
+    actions.append(view, toggle);
+    const active = make('small', (metrics.active_jobs || 0) + ' 个任务运行中', 'numeric');
+    foot.append(active, actions);
+    card.append(head, meters, deviceInfo, foot);
+    return card;
+  }
+
+  function updateFilters() {
+    const select = by('job-node-filter');
+    const selected = select.value;
+    const options = new Map((status?.nodes || []).map(node => [node.node_id, node.name || node.node_id]));
+    for (const job of jobs) if (job.node_id && !options.has(job.node_id)) options.set(job.node_id, job.node_id);
+    if (selected && !options.has(selected)) options.set(selected, selected);
+    const entries = [['', '全部设备'], ...options];
+    if (select.options.length !== entries.length || entries.some(([id, name], i) =>
+      select.options[i].value !== id || select.options[i].textContent !== name)) {
+      select.replaceChildren(...entries.map(([id, name]) => {
+        const option = make('option', name);
+        option.value = id;
+        return option;
+      }));
+      select.value = selected;
+    }
+    for (const control of by('job-status-filter').querySelectorAll('button')) {
+      control.setAttribute('aria-pressed', control.dataset.filter === statusFilter);
+    }
+  }
+  function viewNodeJobs(id) {
+    statusFilter = 'all';
+    by('job-search').value = '';
+    by('job-node-filter').value = id;
+    updateFilters();
+    renderJobs();
+    const section = by('jobs-section');
+    section.style.setProperty('--header-offset', by('top').offsetHeight + 12 + 'px');
+    by('jobs-title').focus({preventScroll: true});
+    section.scrollIntoView({behavior: reduceMotion.matches ? 'auto' : 'smooth', block: 'start'});
+  }
+  function renderJobs() {
+    const body = by('jobs');
+    const focusKey = body.contains(document.activeElement) && document.activeElement.dataset.focusKey;
+    const node = by('job-node-filter').value;
+    const query = by('job-search').value.trim().toLowerCase();
+    const visible = jobs.filter(job => {
+      if (node && job.node_id !== node) return false;
+      if (statusFilter === 'active' && !jobActive(job)) return false;
+      if (statusFilter === 'succeeded' && job.status !== 'succeeded') return false;
+      if (statusFilter === 'failed' && !jobFailed(job)) return false;
+      return !query || [jobTitle(job), job.job_id, nodeName(job.node_id), job.node_id].some(text => text?.toLowerCase().includes(query));
+    });
+    by('job-count').textContent = totalJobs > jobs.length
+      ? '显示 ' + visible.length + ' 条 · 最近 ' + jobs.length + ' 条，共 ' + totalJobs + ' 条'
+      : '显示 ' + visible.length + ' / ' + totalJobs + ' 条';
+    body.replaceChildren(...visible.map(jobRow));
+    if (!visible.length) {
+      const row = make('tr');
+      const cell = make('td', jobs.length ? '没有符合条件的任务。' : '还没有任务记录。', 'empty');
+      cell.colSpan = 5;
+      row.append(cell);
+      body.append(row);
+    }
+    findFocus(body, focusKey)?.focus({preventScroll: true});
+  }
+  function jobRow(job) {
+    const id = job.job_id;
+    const row = make('tr');
+    row.tabIndex = 0;
+    row.dataset.jobId = id;
+    row.dataset.focusKey = 'row:' + id;
+    row.setAttribute('aria-haspopup', 'dialog');
+    row.setAttribute('aria-controls', 'drawer');
+    if (id === lastJobID) {
+      row.dataset.selected = '';
+      row.setAttribute('aria-current', 'true');
+    }
+    row.addEventListener('click', () => void openJob(job, 'summary', row));
+    row.addEventListener('keydown', event => {
+      if (event.target === row && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault();
+        void openJob(job, 'summary', row);
+      }
+    });
+    const title = make('td');
+    const code = make('span', shortID(id), 'job-id');
+    code.title = id;
+    title.append(make('span', jobTitle(job), 'job-title'), code);
+    const state = make('td');
+    state.append(jobBadge(job));
+    const timing = make('td', undefined, 'job-timing numeric');
+    timing.append(make('span', duration(job.duration_ms)), make('small', '节省 ' + size(job.saved_bytes)));
+    const action = make('td');
+    const controls = make('div', undefined, 'actions row-actions');
+    function add(label, key, handler, className = 'quiet') {
+      const control = button(label, event => {
+        event.stopPropagation();
+        handler(control);
+      }, className);
+      control.dataset.focusKey = key + ':' + id;
+      control.setAttribute('aria-label', label + ' · ' + shortID(id));
+      if (key !== 'cancel') control.setAttribute('aria-haspopup', 'dialog');
+      controls.append(control);
+      return control;
+    }
+    if (jobActive(job)) {
+      add('实时', 'live', opener => void openJob(job, 'live', opener));
+      add('取消', 'cancel', () => void cancelJob(job), 'danger').disabled = cannotCancel(job);
+    } else {
+      if (job.artifact_id) add('日志', 'log', opener => void openJob(job, 'log', opener));
+      if (imageIDs(job).length) add('截图', 'images', opener => void openJob(job, 'images', opener));
+      if (!controls.childElementCount) add('详情', 'summary', opener => void openJob(job, 'summary', opener));
+    }
+    action.append(controls);
+    row.append(title, make('td', nodeName(job.node_id)), state, timing, action);
+    return row;
+  }
+  function cannotCancel(job) {
+    return job.status === 'cancelling' || pendingCancels.has(job.job_id);
+  }
+  async function cancelJob(job) {
+    if (!jobActive(job) || cannotCancel(job)) return;
+    const id = job.job_id;
+    const scope = session;
+    const target = detail?.job.job_id === id ? by('detail-error') : by('error');
+    const focusKey = document.activeElement?.dataset.focusKey;
+    pendingCancels.add(id);
+    if (target === by('error')) delete target.dataset.source;
+    target.textContent = '';
+    renderJobs();
+    if (detail?.job.job_id === id) renderDetailHeader(detail);
+    try {
+      const changed = await api(jobPath(id) + '/cancel', {method: 'POST'});
+      if (scope.signal.aborted) return;
+      stopPoll();
+      jobs = jobs.map(entry => entry.job_id === id ? changed : entry);
+      if (detail?.job.job_id === id) updateDetail(detail, changed);
+      void refresh(true);
+    } catch (error) {
+      if (!scope.signal.aborted) report(error, target, '找不到该任务。');
+    } finally {
+      if (!scope.signal.aborted) {
+        pendingCancels.delete(id);
+        renderJobs();
+        if (detail?.job.job_id === id) renderDetailHeader(detail);
+        if (focusKey && document.activeElement === document.body) {
+          const control = findFocus(by('jobs'), focusKey);
+          (control && !control.disabled ? control : findFocus(by('jobs'), 'row:' + id))?.focus({preventScroll: true});
+        }
+      }
+    }
+  }
+
+  function updateSelectedRow(id) {
+    lastJobID = id;
+    for (const row of by('jobs').querySelectorAll('[data-job-id]')) {
+      const selected = row.dataset.jobId === id;
+      row.toggleAttribute('data-selected', selected);
+      if (selected) row.setAttribute('aria-current', 'true');
+      else row.removeAttribute('aria-current');
+    }
+  }
+  async function openJob(job, tab, opener) {
+    discardDetail();
+    const record = {
+      job, scope: new AbortController(), opener: opener.dataset.focusKey, activeTab: 'summary'
+    };
+    detail = record;
+    updateSelectedRow(job.job_id);
+    renderDetailHeader(record);
+    updateTabs(record);
+    selectTab(record, tab);
+    if (!drawer.open) drawer.showModal();
+    try {
+      const loaded = await api(jobPath(job.job_id), {signal: record.scope.signal});
+      if (detail !== record) return;
+      updateDetail(record, loaded, true);
+      if (record.activeTab === 'summary' && tab !== 'summary' && !by('tab-' + tab).hidden) selectTab(record, tab);
+      if (!jobActive(record.job) && !knownStreams.has(job.job_id)) void checkReplay(record);
+    } catch (error) {
+      if (detail === record) report(error, by('detail-error'), '找不到该任务。');
+    }
+  }
+  function discardDetail() {
+    if (!detail) return;
+    detail.scope.abort();
+    detail.liveController?.abort();
+    detail.imageController?.abort();
+    clearImage(detail);
+    detail = undefined;
+    resetCopy(by('copy-id'));
+    by('id-feedback').textContent = '';
+    by('detail-error').textContent = '';
+    by('auto-scroll').checked = true;
+    by('live-output').replaceChildren();
+    by('live-note').textContent = '';
+    by('stop-live').hidden = false;
+    by('restart-live').hidden = true;
+    by('job-details').replaceChildren();
+    by('panel-log').replaceChildren();
+    by('panel-diff').replaceChildren();
+    by('image-picker').replaceChildren();
+  }
+  function closeDrawer() {
+    const opener = detail?.opener;
+    const id = detail?.job.job_id;
+    drawer.close();
+    discardDetail();
+    const original = findFocus(by('jobs'), opener);
+    (original && !original.disabled ? original : findFocus(by('jobs'), 'row:' + id) || by('jobs-title')).focus({preventScroll: true});
+  }
+  function renderDetailHeader(record) {
+    const {job} = record;
+    by('detail-title').textContent = jobTitle(job);
+    by('detail-id').textContent = shortID(job.job_id);
+    by('detail-id').title = job.job_id;
+    by('detail-node').textContent = nodeName(job.node_id);
+    by('detail-state').replaceChildren(jobBadge(job));
+    const cancel = by('detail-cancel');
+    cancel.hidden = !jobActive(job);
+    cancel.disabled = cannotCancel(job);
+    cancel.textContent = job.status === 'cancelling' ? '正在取消…' : '取消任务';
+  }
+  function updateDetail(record, next, force = false) {
+    const current = record.job;
+    if (current.updated_at && next.updated_at && Date.parse(next.updated_at) < Date.parse(current.updated_at)) return;
+    if (!force && JSON.stringify(current) === JSON.stringify(next)) return;
+    record.job = next;
+    renderDetailHeader(record);
+    updateTabs(record);
+    selectTab(record, record.activeTab, false);
+  }
+  function updateTabs(record) {
+    const {job} = record;
+    by('tab-live').hidden = !(jobActive(job) || record.liveStarted || knownStreams.has(job.job_id));
+    by('tab-log').hidden = !job.artifact_id;
+    by('tab-diff').hidden = !(job.diff_artifact_id || job.diff_patch);
+    by('tab-images').hidden = !imageIDs(job).length;
+  }
+  function selectTab(record, name, resetScroll = true) {
+    if (by('tab-' + name).hidden) name = 'summary';
+    record.activeTab = name;
+    for (const tab of tabs) {
+      const selected = tab.id === 'tab-' + name;
+      tab.setAttribute('aria-selected', selected);
+      tab.tabIndex = selected ? 0 : -1;
+      by(tab.getAttribute('aria-controls')).hidden = !selected;
+    }
+    if (resetScroll) by('drawer-content').scrollTop = 0;
+    if (name === 'summary') renderSummary(record.job);
+    if (name === 'live') {
+      if (!record.liveStarted) void startLive(record);
+      else if (by('auto-scroll').checked) scrollLive();
+    }
+    if (name === 'log' && record.logID !== record.job.artifact_id) {
+      record.logID = record.job.artifact_id;
+      mountArtifactReader(by('panel-log'), record, record.logID);
+    }
+    if (name === 'diff') renderDiff(record);
+    if (name === 'images') renderImages(record);
+  }
+  function renderSummary(job) {
+    const summary = by('job-details');
+    const fields = make('dl');
+    const active = jobActive(job);
+    for (const [label, value] of [
+      ['设备', nodeName(job.node_id)], ['类型', kindName(job.request?.kind)], ['状态', stateName(job.status)],
+      ['退出码', active ? undefined : job.exit_code], ['耗时', active ? '—' : duration(job.duration_ms)],
+      ['日志节省', size(job.saved_bytes)], ['同步分支', job.sync?.branch || job.sync?.source_branch],
+      ['提交版本', job.sync?.head]
+    ]) {
+      if (value !== undefined && value !== '') fields.append(make('dt', label), make('dd', value));
+    }
+    summary.replaceChildren(fields);
+    function list(title, values, tag = 'ul', className) {
+      if (!values?.length) return;
+      const entries = make(tag, undefined, className);
+      for (const value of values) entries.append(make('li', value));
+      summary.append(make('h3', title), entries);
+    }
+    if (job.summary) summary.append(make('h3', '执行结果'), make('pre', job.summary));
+    list('执行步骤', job.steps?.map(step => step.name + ' · ' + stateName(step.status) +
+      (step.exit_code == null ? '' : ' · 退出码 ' + step.exit_code)), 'ol');
+    list('错误摘要', job.error_highlights, 'ul', 'error-list');
+    list('变更文件', job.changed_files);
+  }
+  function renderDiff(record) {
+    const job = record.job;
+    const previous = record.diffSource;
+    if (previous && job.diff_patch === previous.diff_patch && job.diff_patch_encoding === previous.diff_patch_encoding &&
+        job.diff_artifact_id === previous.diff_artifact_id) return;
+    record.diffSource = job;
+    const panel = by('panel-diff');
+    panel.replaceChildren();
+    let patch = job.diff_patch;
+    if (patch && job.diff_patch_encoding === 'base64') {
+      try {
+        patch = new TextDecoder().decode(Uint8Array.from(atob(patch), char => char.charCodeAt(0)));
+      } catch {
+        panel.append(make('p', '无法解码变更内容。', 'notice'));
+        patch = undefined;
+      }
+    }
+    if (!patch) {
+      if (job.diff_artifact_id) {
+        const artifact = make('div');
+        panel.append(artifact);
+        mountArtifactReader(artifact, record, job.diff_artifact_id);
+      }
+      return;
+    }
+    const output = make('pre', undefined, 'diff-output');
+    output.tabIndex = 0;
+    output.setAttribute('aria-label', '变更 Diff');
+    const lines = patch.split('\n');
+    output.replaceChildren(...lines.map((line, index) => {
+      let tone;
+      if (line.startsWith('@@')) tone = 'diff-hunk';
+      else if (line.startsWith('+') && !line.startsWith('+++')) tone = 'diff-add';
+      else if (line.startsWith('-') && !line.startsWith('---')) tone = 'diff-remove';
+      return make('span', line + (index < lines.length - 1 ? '\n' : ''), tone);
+    }));
+    if (job.diff_artifact_id) {
+      const artifact = make('div');
+      artifact.hidden = true;
+      let mounted = false;
+      const toggle = button('查看工件', () => {
+        artifact.hidden = !artifact.hidden;
+        output.hidden = !artifact.hidden;
+        toggle.textContent = artifact.hidden ? '查看工件' : '查看内联变更';
+        if (!artifact.hidden && !mounted) {
+          mounted = true;
+          mountArtifactReader(artifact, record, job.diff_artifact_id);
+        }
+      });
+      panel.append(toggle, artifact);
+    }
+    panel.append(output);
+  }
+
+  async function readEvents(reader, handle) {
+    const decoder = new TextDecoder();
+    let pending = '';
+    let event = '';
+    let data = [];
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) return;
+      pending += decoder.decode(value, {stream: true});
+      let start = 0;
+      for (let end; (end = pending.indexOf('\n', start)) !== -1; start = end + 1) {
+        const line = pending.slice(start, end).replace(/\r$/, '');
+        if (line.startsWith('event:')) event = line.slice(6).trimStart();
+        else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+        else if (line === '') {
+          if (data.length && !handle(event, data.join('\n'))) return;
+          event = '';
+          data = [];
+        }
+      }
+      pending = pending.slice(start);
+    }
+  }
+  async function checkReplay(record) {
+    let reader;
+    try {
+      const response = await request(jobPath(record.job.job_id) + '/stream', {signal: record.scope.signal});
+      reader = response.body.getReader();
+      await readEvents(reader, event => {
+        if (detail !== record || event === 'done') return false;
+        if (event === 'log') {
+          knownStreams.add(record.job.job_id);
+          updateTabs(record);
+          return false;
+        }
+        return true;
+      });
+    } catch (error) {
+      if (detail === record && error.status === 401) report(error);
+    } finally {
+      if (reader) await reader.cancel().catch(() => {});
+    }
+  }
+  function scrollLive() {
+    const output = by('live-output');
+    output.scrollTop = output.scrollHeight;
+  }
+  function liveControls(running, restart = false) {
+    by('stop-live').hidden = !running;
+    by('restart-live').hidden = !restart;
+  }
+  function stopLive(record) {
+    record.liveController?.abort();
+    record.liveController = undefined;
+    liveControls(false, true);
+    by('live-note').textContent = '已停止实时输出。';
+    by('restart-live').focus();
+  }
+  async function startLive(record) {
+    record.liveController?.abort();
+    const controller = new AbortController();
+    record.liveController = controller;
+    record.liveStarted = true;
+    const id = record.job.job_id;
+    const output = by('live-output');
+    const note = by('live-note');
+    const isCurrent = () => detail === record && record.liveController === controller;
+    const maxTail = 256 * 1024;
+    output.replaceChildren('');
+    const tail = output.firstChild;
+    liveControls(true);
+    note.textContent = '正在连接实时输出…';
+    let reader;
+    let finished = false;
+    try {
+      const response = await request(jobPath(id) + '/stream', {
+        signal: AbortSignal.any([record.scope.signal, controller.signal]), stream: true
+      });
+      reader = response.body.getReader();
+      await readEvents(reader, (event, data) => {
+        if (!isCurrent()) return false;
+        const payload = JSON.parse(data);
+        if (event === 'log') {
+          knownStreams.add(id);
+          tail.appendData(payload.chunk);
+          if (tail.length > maxTail) tail.deleteData(0, tail.length - maxTail);
+          if (record.activeTab === 'live' && by('auto-scroll').checked) scrollLive();
+        } else if (event === 'status' || event === 'done') {
+          finished = event === 'done';
+          if (!finished && jobActive(payload)) knownStreams.add(id);
+          note.textContent = (finished ? '实时输出已结束 · ' : '任务状态 · ') + stateName(payload.status);
+          if (payload.job_id === id) {
+            jobs = jobs.map(job => job.job_id === id ? payload : job);
+            renderJobs();
+            updateDetail(record, payload);
+          }
+          if (finished) {
+            stopPoll();
+            void refresh(true);
+          }
+        }
+        return !finished;
+      });
+      if (isCurrent() && !finished) note.textContent = '实时输出连接中断。';
+    } catch (error) {
+      if (isCurrent()) report(error, note, '找不到该任务。');
+    } finally {
+      if (reader) await reader.cancel().catch(() => {});
+      if (isCurrent()) {
+        record.liveController = undefined;
+        if (document.activeElement === by('stop-live')) output.focus();
+        liveControls(false, !finished);
+      }
+    }
+  }
+
+  function mountArtifactReader(panel, record, id) {
+    const form = make('form', undefined, 'log-controls');
+    function field(label, name, type, value) {
+      const wrapper = make('label', label, 'field');
+      const input = make('input');
+      Object.assign(input, {name, type, value});
+      wrapper.append(input);
+      form.append(wrapper);
+      return input;
+    }
+    const grep = field('搜索日志', 'grep', 'text', '');
+    grep.placeholder = '关键词或正则';
+    grep.maxLength = 4096;
+    const offset = field('起始行', 'offset', 'number', '1');
+    const limit = field('行数', 'limit', 'number', '80');
+    for (const field of [offset, limit]) {
+      field.min = '1';
+      field.required = true;
+    }
+    limit.max = '200';
+    const submit = make('button', '读取', 'primary');
+    submit.type = 'submit';
+    form.append(submit);
+
+    const toolbar = make('div', undefined, 'actions');
+    const previous = button('上一页', () => navigate(-1));
+    const next = button('下一页', () => navigate(1));
+    const output = make('pre');
+    output.tabIndex = 0;
+    output.setAttribute('aria-label', '日志内容');
+    const note = make('p', undefined, 'panel-note muted');
+    note.setAttribute('role', 'status');
+    const copyStatus = make('span', undefined, 'muted');
+    copyStatus.setAttribute('role', 'status');
+    const copy = button('', () => void copyText(copy, pageText, copyStatus), 'quiet');
+    copy.append(icon('copy'), make('span', '复制当前页'));
+    previous.disabled = next.disabled = copy.disabled = true;
+    toolbar.append(previous, next, copy, copyStatus);
+    panel.replaceChildren(form, toolbar, output, note);
+    let pageText = '';
+    let page;
+    let loading = false;
+    let readController;
+    const isMounted = () => detail === record && form.isConnected;
+
+    function navigate(direction) {
+      if (!page || loading) return;
+      offset.value = String(Math.max(1, page.from + direction * page.count));
+      limit.value = String(page.count);
+      grep.value = page.grep;
+      void read();
+    }
+    async function read() {
+      if (!isMounted()) return;
+      if (!form.reportValidity()) return;
+      readController?.abort();
+      const controller = new AbortController();
+      readController = controller;
+      const isCurrent = () => isMounted() && readController === controller;
+      const formData = new FormData(form);
+      const from = Number(formData.get('offset'));
+      const count = Number(formData.get('limit'));
+      loading = true;
+      previous.disabled = next.disabled = copy.disabled = true;
+      resetCopy(copy);
+      copyStatus.textContent = '';
+      note.textContent = '正在读取…';
+      output.replaceChildren();
+      try {
+        const result = await api(artifactPath(record.job.node_id, id) + '?' + new URLSearchParams(formData), {
+          signal: AbortSignal.any([record.scope.signal, controller.signal])
+        });
+        if (!isCurrent()) return;
+        const lines = result.lines || [];
+        const total = Number(result.total_lines) || 0;
+        page = {from, count, grep: formData.get('grep')};
+        pageText = lines.join('\n');
+        output.textContent = lines.length ? pageText : '这里没有匹配的日志。';
+        output.scrollTop = 0;
+        note.textContent = (from <= total ? '第 ' + from + '–' + Math.min(from + count - 1, total) + ' 行 · ' : '') +
+          '共 ' + total + ' 行' + (result.truncated ? ' · 日志已截断' : '');
+        previous.disabled = from <= 1;
+        next.disabled = from + count > total;
+        copy.disabled = !lines.length;
+      } catch (error) {
+        if (isCurrent()) report(error, note, '找不到这份日志。');
+      } finally {
+        if (isCurrent()) loading = false;
+      }
+    }
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      void read();
+    });
+    void read();
+  }
+
+  function clearImage(record) {
+    const preview = by('image-preview');
+    const download = by('image-download');
+    preview.hidden = download.hidden = true;
+    preview.removeAttribute('src');
+    download.removeAttribute('href');
+    if (record.imageURL) URL.revokeObjectURL(record.imageURL);
+    record.imageURL = undefined;
+  }
+  function renderImages(record) {
+    const images = imageIDs(record.job);
+    const key = JSON.stringify(images);
+    if (record.imageSet === key) return;
+    record.imageSet = key;
+    const picker = by('image-picker');
+    const selected = picker.value;
+    picker.replaceChildren(...images.map((id, index) => {
+      const option = make('option', '截图 ' + (index + 1));
+      option.value = id;
+      return option;
+    }));
+    by('image-field').hidden = images.length < 2;
+    if (images.includes(selected)) picker.value = selected;
+    if (picker.value) void readImage(record, picker.value);
+  }
+  async function readImage(record, id) {
+    record.imageController?.abort();
+    const controller = new AbortController();
+    record.imageController = controller;
+    const isCurrent = () => detail === record && record.imageController === controller;
+    clearImage(record);
+    const note = by('image-note');
+    note.textContent = '正在加载截图…';
+    try {
+      const response = await request(artifactPath(record.job.node_id, id) + '/raw', {
+        signal: AbortSignal.any([record.scope.signal, controller.signal])
+      });
+      const blob = await response.blob();
+      if (!isCurrent()) return;
+      record.imageURL = URL.createObjectURL(blob);
+      const preview = by('image-preview');
+      const download = by('image-download');
+      const isImage = blob.type.startsWith('image/');
+      if (isImage) {
+        preview.src = record.imageURL;
+        preview.hidden = false;
+      }
+      const extension = isImage ? blob.type.slice(6) : 'bin';
+      download.download = id + '.' + (extension === 'jpeg' ? 'jpg' : extension);
+      download.href = record.imageURL;
+      download.hidden = false;
+      note.textContent = (isImage ? '' : '当前格式无法预览，可下载查看。 · ') + size(blob.size);
+    } catch (error) {
+      if (isCurrent()) report(error, note, '找不到这张截图。');
+    }
+  }
+
   const ps = value => "'" + value.replaceAll("'", "''") + "'";
   const sh = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
-  function snippet(index, copy) {
+  function snippet(index, key = 'YOUR_TOKEN') {
     const address = by('hub-url').value.trim() || location.origin;
-    const key = copy && token ? token : 'YOUR_TOKEN';
     if (index === 0) return JSON.stringify({mcpServers: {banyan: {command: 'banyan', args: ['mcp'], env: {BANYAN_HUB_URL: address, BANYAN_TOKEN: key}}}}, null, 2);
     if (index === 1) return '[mcp_servers.banyan]\ncommand = "banyan"\nargs = ["mcp"]\ntool_timeout_sec = 900\n\n[mcp_servers.banyan.env]\nBANYAN_HUB_URL = ' + JSON.stringify(address) + '\nBANYAN_TOKEN = ' + JSON.stringify(key);
     if (index === 2) return 'banyan init --preset win-runner --plugins playwright,windows-gui --hub-url ' + ps(address) + ' --token ' + ps(key) + '\nbanyan worker';
     return 'banyan init --preset linux-server --hub-url ' + sh(address) + ' --token ' + sh(key) + '\nbanyan worker';
   }
-  function selectSnippet(index) {
-    displaySnippet = index;
-    by('snippet').textContent = snippet(index, false);
-    [...by('connect-options').querySelectorAll('[aria-pressed]')].forEach((button, i) => button.setAttribute('aria-pressed', i === index));
+  function selectTemplate(index) {
+    templateIndex = index;
+    for (const [i, control] of [...by('connect-options').querySelectorAll('button')].entries()) {
+      control.setAttribute('aria-pressed', i === index);
+    }
+    by('snippet').textContent = snippet(index);
+    resetCopy(by('copy-config'));
+    by('copy-status').textContent = '';
   }
-  async function copySnippet(index) {
-    const value = snippet(index, true);
+  function resetCopy(control) {
+    const state = copyTimers.get(control);
+    if (!state) return;
+    clearTimeout(state.timer);
+    control.querySelector('span').textContent = state.label;
+    control.removeAttribute('data-copied');
+    copyTimers.delete(control);
+  }
+  async function copyText(control, value, feedback) {
+    const scope = session;
+    const dialog = control.closest('dialog');
+    resetCopy(control);
+    const label = control.querySelector('span').textContent;
+    const state = {label};
+    copyTimers.set(control, state);
+    feedback.textContent = '';
+    const isCurrent = () => !scope.signal.aborted && dialog?.open && control.isConnected && copyTimers.get(control) === state;
+    let copied = false;
     try {
-      if (!navigator.clipboard) throw new Error('clipboard unavailable');
       await navigator.clipboard.writeText(value);
+      copied = true;
     } catch {
-      const temp = make('textarea');
+      if (!isCurrent()) return;
+      const temp = make('textarea', undefined, 'visually-hidden');
       temp.value = value;
-      temp.setAttribute('aria-label', 'Configuration to copy');
-      const focus = document.activeElement;
-      document.body.append(temp);
+      temp.readOnly = true;
+      dialog.append(temp);
       temp.select();
-      let copied = false;
       try { copied = document.execCommand('copy'); } catch {}
       temp.remove();
-      focus?.focus();
-      if (!copied) {
-        by('copy-status').textContent = 'Clipboard unavailable. Select the snippet to copy it manually.';
-        selectSnippet(index);
-        return;
-      }
+      control.focus({preventScroll: true});
     }
-    by('copy-status').textContent = snippets[index] + ' copied.';
+    if (!isCurrent()) return;
+    if (!copied) {
+      feedback.textContent = '无法写入剪贴板，请重试。';
+      return;
+    }
+    control.querySelector('span').textContent = '已复制 ✓';
+    control.dataset.copied = '';
+    feedback.textContent = '已复制';
+    state.timer = setTimeout(() => {
+      resetCopy(control);
+      feedback.textContent = '';
+    }, 1800);
   }
-  for (const [index, title] of snippets.entries()) {
-    const row = make('div', undefined, 'copy-row');
-    const view = make('button', title, 'quiet');
-    view.setAttribute('aria-pressed', 'false');
-    view.addEventListener('click', () => selectSnippet(index));
-    const copy = make('button', 'Copy');
-    copy.setAttribute('aria-label', 'Copy ' + title);
-    copy.addEventListener('click', () => void copySnippet(index));
-    row.append(view, copy);
-    by('connect-options').append(row);
+  function closeConnect() {
+    connectModal.close();
+    resetCopy(by('copy-config'));
+    by('copy-status').textContent = '';
+    by('open-connect').focus({preventScroll: true});
   }
-  by('hub-url').addEventListener('input', () => selectSnippet(displaySnippet));
-  selectSnippet(0);
-  if (token) { saveToken(token); by('connection').textContent = 'Connecting…'; void refresh(); }
+  function dismissible(dialog, close) {
+    dialog.addEventListener('cancel', event => {
+      event.preventDefault();
+      close();
+    });
+    let downOnBackdrop = false;
+    dialog.addEventListener('pointerdown', event => { downOnBackdrop = event.target === dialog; });
+    dialog.addEventListener('click', event => {
+      if (event.target === dialog && downOnBackdrop) close();
+      downOnBackdrop = false;
+    });
+  }
+
+  by('unlock').addEventListener('submit', event => {
+    event.preventDefault();
+    void unlock(by('token').value.trim());
+  });
+  by('show-token').addEventListener('click', () => passwordVisible(by('token').type === 'password'));
+  by('lock').addEventListener('click', () => lock());
+  by('pause-all').addEventListener('click', () => { if (status) void setPause(!status.global_paused); });
+  by('refresh').addEventListener('click', () => void refresh(true));
+  by('job-search').addEventListener('input', renderJobs);
+  by('job-node-filter').addEventListener('change', renderJobs);
+  by('job-status-filter').addEventListener('click', event => {
+    const filter = event.target.closest('button')?.dataset.filter;
+    if (!filter) return;
+    statusFilter = filter;
+    updateFilters();
+    renderJobs();
+  });
+  by('close-drawer').addEventListener('click', closeDrawer);
+  dismissible(drawer, closeDrawer);
+  for (const tab of tabs) tab.addEventListener('click', () => { if (detail) selectTab(detail, tab.id.slice(4)); });
+  by('drawer-tabs').addEventListener('keydown', event => {
+    if (!detail) return;
+    const visible = tabs.filter(tab => !tab.hidden);
+    const index = visible.indexOf(event.target);
+    if (index < 0) return;
+    let next;
+    switch (event.key) {
+      case 'ArrowLeft': next = visible[(index + visible.length - 1) % visible.length]; break;
+      case 'ArrowRight': next = visible[(index + 1) % visible.length]; break;
+      case 'Home': next = visible[0]; break;
+      case 'End': next = visible[visible.length - 1]; break;
+      default: return;
+    }
+    event.preventDefault();
+    selectTab(detail, next.id.slice(4));
+    next.focus();
+  });
+  by('detail-cancel').addEventListener('click', () => { if (detail) void cancelJob(detail.job); });
+  by('copy-id').addEventListener('click', event => {
+    if (detail) void copyText(event.currentTarget, detail.job.job_id, by('id-feedback'));
+  });
+  by('stop-live').addEventListener('click', () => { if (detail) stopLive(detail); });
+  by('restart-live').addEventListener('click', () => {
+    if (!detail) return;
+    void startLive(detail);
+    by('stop-live').focus();
+  });
+  by('auto-scroll').addEventListener('change', event => { if (event.target.checked) scrollLive(); });
+  by('image-picker').addEventListener('change', event => { if (detail) void readImage(detail, event.target.value); });
+  by('image-preview').addEventListener('error', event => {
+    if (!detail || event.currentTarget.getAttribute('src') !== detail.imageURL) return;
+    event.currentTarget.hidden = true;
+    by('image-note').textContent = '当前格式无法预览，可下载查看。';
+  });
+  by('open-connect').addEventListener('click', () => {
+    selectTemplate(templateIndex);
+    connectModal.showModal();
+  });
+  by('close-connect').addEventListener('click', closeConnect);
+  dismissible(connectModal, closeConnect);
+  by('hub-url').addEventListener('input', () => selectTemplate(templateIndex));
+  for (const [index, control] of [...by('connect-options').querySelectorAll('button')].entries()) {
+    control.addEventListener('click', () => selectTemplate(index));
+  }
+  by('copy-config').addEventListener('click', event => {
+    if (token) void copyText(event.currentTarget, snippet(templateIndex, token), by('copy-status'));
+  });
+  by('hub-url').value = location.origin;
+  by('gate-host').textContent = location.host;
+  by('connection-host').textContent = by('connection-host').title = location.host;
+  if (initialToken) {
+    void unlock(initialToken);
+    initialToken = '';
+  }
   setInterval(refresh, 3500);
 })();
 </script>

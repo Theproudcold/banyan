@@ -115,9 +115,10 @@ func CleanReader(command string, raw io.Reader, maxBytes int) (CleanResult, erro
 			}
 		} else {
 			contentBudget := summaryBudget - len(omission) - 3
-			errorsBudget := min(contentBudget/2, len(strings.Join(result.ErrorHighlights, "\n")))
+			highlights := strings.Join(result.ErrorHighlights, "\n")
+			errorsBudget := min(contentBudget/2, len(highlights))
 			headPart := Limit(head.String(), (contentBudget-errorsBudget)/2)
-			errorsPart := Limit(strings.Join(result.ErrorHighlights, "\n"), errorsBudget)
+			errorsPart := Limit(highlights, errorsBudget)
 			tailPart := tailFor(strings.Join(tail, "\n"), contentBudget-len(headPart)-len(errorsPart))
 			var sections []string
 			if headPart != "" {
@@ -174,7 +175,7 @@ func scanLog(raw io.Reader, lineLimit int, onLine func(string)) (uint64, bool, e
 		osc
 		oscEscape
 	)
-	reader := bufio.NewReaderSize(raw, 32<<10)
+	reader := bufio.NewReaderSize(raw, 64<<10)
 	line := make([]byte, 0, min(lineLimit, 8192))
 	state := text
 	tailCursor, tailStart := 0, lineLimit/2
@@ -191,71 +192,91 @@ func scanLog(raw io.Reader, lineLimit int, onLine func(string)) (uint64, bool, e
 		tailCursor = 0
 		carriageReturn, lineClipped = false, false
 	}
-	for {
-		b, err := reader.ReadByte()
-		if err != nil {
-			if len(line) != 0 || lineClipped {
-				emit()
+	consume := func(chunk []byte) {
+		for _, b := range chunk {
+			switch state {
+			case escape:
+				switch b {
+				case '[':
+					state = csi
+				case ']':
+					state = osc
+				default:
+					state = text
+				}
+				continue
+			case csi:
+				if b >= 0x40 && b <= 0x7e {
+					state = text
+				}
+				continue
+			case osc:
+				switch b {
+				case 0x07:
+					state = text
+				case 0x1b:
+					state = oscEscape
+				}
+				continue
+			case oscEscape:
+				if b == '\\' || b == 0x07 {
+					state = text
+				} else {
+					state = osc
+				}
+				continue
 			}
-			if err == io.EOF {
-				err = nil
-			}
-			return bytesRead, clipped, err
-		}
-		bytesRead++
-		switch state {
-		case escape:
 			switch b {
-			case '[':
-				state = csi
-			case ']':
-				state = osc
-			default:
-				state = text
-			}
-			continue
-		case csi:
-			if b >= 0x40 && b <= 0x7e {
-				state = text
-			}
-			continue
-		case osc:
-			switch b {
-			case 0x07:
-				state = text
 			case 0x1b:
-				state = oscEscape
+				state = escape
+			case '\r':
+				carriageReturn = true
+			case '\n':
+				emit()
+			default:
+				if carriageReturn {
+					line = line[:0]
+					tailCursor = 0
+					carriageReturn, lineClipped = false, false
+				}
+				if len(line) < lineLimit {
+					line = append(line, b)
+				} else {
+					lineClipped = true
+					line[tailStart+tailCursor] = b
+					tailCursor = (tailCursor + 1) % (lineLimit - tailStart)
+				}
 			}
-			continue
-		case oscEscape:
-			if b == '\\' || b == 0x07 {
-				state = text
-			} else {
-				state = osc
+		}
+	}
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		bytesRead += uint64(len(chunk))
+		if state == text && !carriageReturn && len(line) == 0 && !lineClipped &&
+			len(chunk) > 0 && (err == nil || err == io.EOF) {
+			body := chunk
+			if err == nil {
+				body = chunk[:len(chunk)-1]
 			}
+			if len(body) <= lineLimit && bytes.IndexByte(body, 0x1b) < 0 && bytes.IndexByte(body, '\r') < 0 {
+				onLine(strings.ToValidUTF8(string(body), ""))
+				if err == io.EOF {
+					return bytesRead, clipped, nil
+				}
+				continue
+			}
+		}
+		consume(chunk)
+		if err == nil || err == bufio.ErrBufferFull {
 			continue
 		}
-		switch b {
-		case 0x1b:
-			state = escape
-		case '\r':
-			carriageReturn = true
-		case '\n':
+		if len(line) != 0 || lineClipped {
 			emit()
-		default:
-			if carriageReturn {
-				line = line[:0]
-				tailCursor = 0
-				carriageReturn, lineClipped = false, false
-			}
-			if len(line) < lineLimit {
-				line = append(line, b)
-			} else {
-				lineClipped = true
-				line[tailStart+tailCursor] = b
-				tailCursor = (tailCursor + 1) % (lineLimit - tailStart)
-			}
 		}
+		if err == io.EOF {
+			err = nil
+		}
+		return bytesRead, clipped, err
 	}
 }
 

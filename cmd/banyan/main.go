@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -20,6 +21,9 @@ import (
 	"banyan/internal/config"
 	"banyan/internal/hub"
 	"banyan/internal/mcp"
+	"banyan/internal/plugin"
+	"banyan/internal/tlsutil"
+	"banyan/internal/version"
 	"banyan/internal/worker"
 )
 
@@ -36,11 +40,41 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprintln(os.Stdout, "Usage: banyan <init|hub|worker|status|mcp> [flags]")
+		fmt.Fprintln(os.Stdout, "Usage: banyan <init|hub|worker|status|mcp|version|doctor|service> [flags]\n       banyan plugin ego-lite")
 		return nil
 	}
 	flags := flag.NewFlagSet("banyan "+args[0], flag.ContinueOnError)
 	switch args[0] {
+	case "version":
+		asJSON := flags.Bool("json", false, "print build metadata as JSON")
+		if err := parseFlags(flags, args[1:]); err != nil {
+			return err
+		}
+		info := version.Current()
+		if *asJSON {
+			encoder := json.NewEncoder(os.Stdout)
+			encoder.SetIndent("", "  ")
+			return encoder.Encode(info)
+		}
+		_, err := fmt.Fprintf(os.Stdout, "banyan %s (commit %s, built %s, %s, %s/%s)\n",
+			info.Version, info.Commit, info.BuildDate, info.GoVersion, info.OS, info.Arch)
+		return err
+	case "doctor":
+		return runDoctor(ctx, flags, args[1:], os.Stdout)
+	case "service":
+		return runService(ctx, args[1:], os.Stdout)
+	case "plugin":
+		if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
+			fmt.Fprintln(os.Stdout, "Usage: banyan plugin ego-lite")
+			return nil
+		}
+		if len(args) != 2 || args[1] != "ego-lite" {
+			return errors.New("usage: banyan plugin ego-lite")
+		}
+		if err := plugin.ServeEgoLite(ctx, os.Stdin, os.Stdout); !errors.Is(err, context.Canceled) {
+			return err
+		}
+		return nil
 	case "init":
 		preset := flags.String("preset", "", "workstation, win-runner or linux-server")
 		out := flags.String("out", defaultConfig, "path for the new configuration")
@@ -85,6 +119,8 @@ func run(ctx context.Context, args []string) error {
 		path := flags.String("config", defaultConfig, "configuration path")
 		listen := flags.String("listen", "", "HTTP listen address")
 		token := flags.String("token", "", "shared bearer token")
+		tlsCert := flags.String("tls-cert", "", "Hub TLS certificate PEM path")
+		tlsKey := flags.String("tls-key", "", "Hub TLS private key PEM path")
 		if err := parseFlags(flags, args[1:]); err != nil {
 			return err
 		}
@@ -98,11 +134,14 @@ func run(ctx context.Context, args []string) error {
 		if *token != "" {
 			cfg.Token = *token
 		}
+		cfg.TLSCert = cmp.Or(*tlsCert, cfg.TLSCert)
+		cfg.TLSKey = cmp.Or(*tlsKey, cfg.TLSKey)
 		return runHub(ctx, cfg)
 	case "worker", "status", "mcp":
 		path := flags.String("config", defaultConfig, "configuration path")
 		address := flags.String("hub-url", "", "hub URL")
 		token := flags.String("token", "", "shared bearer token")
+		tlsCA := flags.String("tls-ca", "", "custom TLS CA PEM path")
 		if err := parseFlags(flags, args[1:]); err != nil {
 			return err
 		}
@@ -112,11 +151,12 @@ func run(ctx context.Context, args []string) error {
 		}
 		cfg.HubURL = cmp.Or(*address, os.Getenv("BANYAN_HUB_URL"), cfg.HubURL)
 		cfg.Token = cmp.Or(*token, os.Getenv("BANYAN_TOKEN"), cfg.Token)
+		cfg.TLSCA = cmp.Or(*tlsCA, os.Getenv("BANYAN_TLS_CA"), cfg.TLSCA)
 		if args[0] == "status" {
 			return showStatus(ctx, cfg)
 		}
 		if args[0] == "mcp" {
-			server, err := mcp.New(cfg.HubURL, cfg.Token, os.Stderr)
+			server, err := mcp.NewWithTLS(cfg.HubURL, cfg.Token, cfg.TLSCA, os.Stderr)
 			if err != nil {
 				return err
 			}
@@ -157,6 +197,9 @@ func load(path string) (config.Config, error) {
 }
 
 func runHub(ctx context.Context, cfg config.Config) error {
+	if err := tlsutil.ValidateServerPair(cfg.TLSCert, cfg.TLSKey); err != nil {
+		return err
+	}
 	logger := log.New(os.Stderr, "hub: ", log.LstdFlags)
 	mesh, err := hub.New(cfg, hub.WithLogger(logger))
 	if err != nil {
@@ -168,11 +211,21 @@ func runHub(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	defer listener.Close()
+	discoveryAddr := net.JoinHostPort("0.0.0.0", strconv.Itoa(hub.DiscoverPort))
+	responder, err := hub.StartDiscoveryResponder(discoveryAddr, mesh.HubName(), listener.Addr().(*net.TCPAddr).Port, mesh.OnlineNodeCount, logger)
+	if err != nil {
+		logger.Printf("warning: could not start LAN discovery: %v", err)
+	} else {
+		defer responder.Close()
+	}
 	host, port, _ := net.SplitHostPort(listener.Addr().String())
 	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
 		host = "127.0.0.1"
 	}
 	dashboard := url.URL{Scheme: "http", Host: net.JoinHostPort(host, port), Path: "/"}
+	if cfg.TLSCert != "" {
+		dashboard.Scheme = "https"
+	}
 	logger.Printf("listening on %s (dashboard %s)", listener.Addr(), dashboard.String())
 	server := &http.Server{
 		Addr: cfg.ListenAddr, Handler: mesh,
@@ -180,7 +233,13 @@ func runHub(ctx context.Context, cfg config.Config) error {
 		WriteTimeout: 150 * time.Second, IdleTimeout: 60 * time.Second,
 	}
 	stopped := make(chan error, 1)
-	go func() { stopped <- server.Serve(listener) }()
+	go func() {
+		if cfg.TLSCert != "" {
+			stopped <- server.ServeTLS(listener, cfg.TLSCert, cfg.TLSKey)
+			return
+		}
+		stopped <- server.Serve(listener)
+	}()
 	select {
 	case err := <-stopped:
 		return err
@@ -196,28 +255,14 @@ func showStatus(ctx context.Context, cfg config.Config) error {
 	if cfg.Token == "" {
 		return errors.New("status requires a hub bearer token")
 	}
-	address, err := url.Parse(cfg.HubURL)
-	if err != nil || address.Hostname() == "" || address.User != nil || address.Fragment != "" {
-		return errors.New("invalid hub URL")
-	}
-	switch address.Scheme {
-	case "http", "https":
-	case "ws":
-		address.Scheme = "http"
-	case "wss":
-		address.Scheme = "https"
-	default:
-		return errors.New("hub URL must use http, https, ws or wss")
-	}
-	if base, ok := strings.CutSuffix(address.Path, "/ws/worker"); ok {
-		address.Path, address.RawPath = base, ""
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address.JoinPath("api", "status").String(), nil)
+	request, err := hubStatusRequest(ctx, cfg)
 	if err != nil {
 		return err
 	}
-	request.Header.Set("Authorization", "Bearer "+cfg.Token)
-	client := &http.Client{Timeout: 5 * time.Second}
+	client, err := tlsutil.HTTPClient(5*time.Second, cfg.TLSCA, false)
+	if err != nil {
+		return err
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return err
@@ -233,4 +278,29 @@ func showStatus(ctx context.Context, cfg config.Config) error {
 	encoder := json.NewEncoder(os.Stdout)
 	encoder.SetIndent("", "  ")
 	return encoder.Encode(status)
+}
+
+func hubStatusRequest(ctx context.Context, cfg config.Config) (*http.Request, error) {
+	address, err := url.Parse(cfg.HubURL)
+	if err != nil || address.Hostname() == "" || address.User != nil || address.Fragment != "" {
+		return nil, errors.New("invalid hub URL")
+	}
+	switch address.Scheme {
+	case "http", "https":
+	case "ws":
+		address.Scheme = "http"
+	case "wss":
+		address.Scheme = "https"
+	default:
+		return nil, errors.New("hub URL must use http, https, ws or wss")
+	}
+	if base, ok := strings.CutSuffix(address.Path, "/ws/worker"); ok {
+		address.Path, address.RawPath = base, ""
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address.JoinPath("api", "status").String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+cfg.Token)
+	return request, nil
 }

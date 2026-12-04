@@ -45,6 +45,7 @@ type MCPTool struct {
 type PluginDiscoverRequest struct {
 	Plugin     string `json:"plugin"`
 	TargetNode string `json:"target_node,omitempty"`
+	Refresh    bool   `json:"refresh,omitempty"`
 }
 
 type PluginDiscoverResponse struct {

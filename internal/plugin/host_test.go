@@ -80,6 +80,70 @@ func TestLazyDiscoveryAndDisabledIsolation(t *testing.T) {
 	}
 }
 
+func TestDiscoveryCacheSurvivesIdleReclamation(t *testing.T) {
+	host, dir := newFixture(t, nil, nil)
+	item := host.plugins["mock"]
+	item.idleTimeoutOverride = 250 * time.Millisecond
+	discovery, err := host.Discover(t.Context(), "mock")
+	if err != nil || len(discovery.Tools) != 1 {
+		t.Fatalf("discover: %+v (%v)", discovery, err)
+	}
+	item.mu.Lock()
+	proc := item.proc
+	item.mu.Unlock()
+	if proc == nil {
+		t.Fatal("discovery did not leave a running plugin")
+	}
+	schema := string(discovery.Tools[0].InputSchema)
+	discovery.Tools[0].Name = "caller mutation"
+	discovery.Tools[0].InputSchema[0] = '!'
+
+	select {
+	case <-proc.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle plugin process did not stop")
+	}
+	starts := func(want int) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, "started"))
+		if err != nil || bytes.Count(raw, []byte("\n")) != want {
+			t.Fatalf("expected %d process starts, got %q (%v)", want, raw, err)
+		}
+	}
+	cached, err := host.Discover(t.Context(), "mock")
+	if err != nil || len(cached.Tools) != 1 || cached.Tools[0].Name != "echo" || string(cached.Tools[0].InputSchema) != schema {
+		t.Fatalf("cached discovery: %+v (%v)", cached, err)
+	}
+	cached.Tools[0].InputSchema[0] = '!'
+	again, err := host.Discover(t.Context(), "mock")
+	if err != nil || len(again.Tools) != 1 || string(again.Tools[0].InputSchema) != schema {
+		t.Fatalf("cached response aliases a previous result: %+v (%v)", again, err)
+	}
+	starts(1)
+
+	call, err := host.Call(t.Context(), protocol.PluginCallRequest{
+		Plugin: "mock", Tool: "echo", Arguments: json.RawMessage(`{"message":"after eviction"}`),
+	}, "idle-relaunch", false)
+	if err != nil || call.Summary != "after eviction" {
+		t.Fatalf("call after eviction: %+v (%v)", call, err)
+	}
+	starts(2)
+
+	if err := os.WriteFile(filepath.Join(dir, "tool-name"), []byte("updated"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, refresh := range []bool{true, false} {
+		reply, err := host.DiscoverWithRefresh(t.Context(), "mock", refresh)
+		if err != nil || len(reply.Tools) != 1 || reply.Tools[0].Name != "updated" {
+			t.Fatalf("discovery with refresh=%t: %+v (%v)", refresh, reply, err)
+		}
+	}
+	host.Close()
+	if _, err := host.Discover(t.Context(), "mock"); err == nil {
+		t.Fatal("closed host returned cached tools")
+	}
+}
+
 func TestPluginBudgetsAndArtifactSpill(t *testing.T) {
 	host, dir := newFixture(t, nil, nil)
 	big, err := host.Call(t.Context(), protocol.PluginCallRequest{Plugin: "mock", Tool: "big"}, "verbose", false)
@@ -302,8 +366,12 @@ func TestHelperMCPPlugin(t *testing.T) {
 			if !initialized {
 				os.Exit(6)
 			}
+			name := "echo"
+			if override, err := os.ReadFile(filepath.Join(dir, "tool-name")); err == nil {
+				name = string(override)
+			}
 			result = map[string]any{"tools": []protocol.MCPTool{{
-				Name: "echo", Description: strings.Repeat("echo description ", 30),
+				Name: name, Description: strings.Repeat("echo description ", 30),
 				InputSchema: json.RawMessage(`{"type":"object","description":"verbose schema sample","properties":{"description":{"type":"string","description":"verbose schema sample"}}}`),
 			}}}
 		case "tools/call":

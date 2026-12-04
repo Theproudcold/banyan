@@ -31,7 +31,17 @@ func Command(name string, args ...string) (*exec.Cmd, error) {
 	}
 	ext := strings.ToLower(filepath.Ext(full))
 	if ext != ".cmd" && ext != ".bat" {
-		return exec.Command(full, args...), nil
+		cmd := exec.Command(full, args...)
+		if strings.EqualFold(filepath.Base(full), "cmd.exe") && len(args) == 4 &&
+			args[0] == "/d" && args[1] == "/s" && args[2] == "/c" &&
+			filepath.IsAbs(args[3]) && !strings.ContainsAny(args[3], "\"\r\n") {
+			scriptExt := strings.ToLower(filepath.Ext(args[3]))
+			if scriptExt == ".cmd" || scriptExt == ".bat" {
+				// /s strips the outer quote pair after /c. Keep the inner pair around the path.
+				cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `"` + full + `" /d /s /c ""` + args[3] + `""`}
+			}
+		}
+		return cmd, nil
 	}
 	shell := filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
 	var parts []string
@@ -82,9 +92,7 @@ func start(cmd *exec.Cmd) (func(), error) {
 		closeJob()
 		return nil, err
 	}
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{}
-	}
+	HideConsole(cmd)
 	// A launcher can spawn a child immediately. Assign the suspended process to
 	// the job before allowing its primary thread to run.
 	cmd.SysProcAttr.CreationFlags |= createSuspended
@@ -107,6 +115,14 @@ func start(cmd *exec.Cmd) (func(), error) {
 	_ = cmd.Process.Kill()
 	_ = cmd.Wait()
 	return nil, fmt.Errorf("start command inside Windows job object: %w", err)
+}
+
+// HideConsole prevents console programs from opening a new window.
+func HideConsole(cmd *exec.Cmd) {
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	cmd.SysProcAttr.CreationFlags |= 0x08000000 // CREATE_NO_WINDOW
 }
 
 type threadEntry struct {

@@ -7,6 +7,8 @@ import (
 	"syscall"
 )
 
+func HideConsole(*exec.Cmd) {}
+
 func Command(name string, args ...string) (*exec.Cmd, error) {
 	return exec.Command(name, args...), nil
 }
