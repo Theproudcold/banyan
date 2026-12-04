@@ -211,7 +211,7 @@ pre { margin: 10px 0 0; max-height: 51dvh; overflow: auto; padding: 12px; border
 #live-output { min-height: 120px; }
 #image-preview { display: block; max-width: 100%; max-height: 54dvh; margin-block: 10px; object-fit: contain; border-radius: var(--radius-code); }
 #image-download { color: var(--forest); }
-button[data-copied] { background: var(--sage-tint); color: var(--trunk); border-color: var(--sage); }
+button[data-copied], button[data-copied]:hover:not(:disabled) { background: var(--sage-tint); color: var(--trunk); border-color: var(--sage); }
 @starting-style {
   dialog[open]::backdrop { opacity: 0; }
   .drawer[open] { transform: translateX(100%); }
@@ -220,6 +220,8 @@ button[data-copied] { background: var(--sage-tint); color: var(--trunk); border-
 @media (max-width: 1060px) { .nodes { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 760px) {
   .container { width: calc(100% - 28px); }
+  .health { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .health > div:nth-child(odd) { border-left: 0; }
   .health .savings { margin-left: 0; }
   .job-fields { margin-left: 0; }
 }
@@ -241,7 +243,8 @@ button[data-copied] { background: var(--sage-tint); color: var(--trunk); border-
   tbody td { padding: 0; border: 0; }
   tbody td:first-child { grid-column: 1 / -1; width: auto; }
   tbody td:nth-child(3) { justify-self: end; }
-  tbody td:last-child { justify-self: end; }
+  tbody td:not(.empty):last-child { justify-self: end; }
+  tbody td.empty { justify-self: stretch; text-align: center; }
   tr[data-selected] { box-shadow: inset 3px 0 var(--forest); }
   tr[data-selected] td:first-child { box-shadow: none; }
   .row-actions { min-width: 0; }
