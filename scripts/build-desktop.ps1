@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('all', 'windows', 'darwin', 'linux', 'windows/amd64', 'darwin/arm64', 'darwin/amd64', 'linux/amd64')]
+    [ValidateSet('all', 'windows', 'darwin', 'linux', 'windows/amd64', 'darwin/arm64', 'darwin/amd64', 'linux/amd64', 'linux/arm64')]
     [string]$Target = 'all'
 )
 
@@ -9,6 +9,7 @@ $targets = [ordered]@{
     'darwin/arm64'  = 'banyan-desktop-darwin-arm64'
     'darwin/amd64'  = 'banyan-desktop-darwin-amd64'
     'linux/amd64'   = 'banyan-desktop-linux-amd64'
+    'linux/arm64'   = 'banyan-desktop-linux-arm64'
 }
 $root = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $root 'bin'

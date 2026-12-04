@@ -3,27 +3,92 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        type: string
+        required: false
+        default: ''
+        description: '版本号（留空时自动使用 dev-<短提交哈希>；手动触发仅生成 Workflow Artifact，不会发布 GitHub Release）'
+      skip_tests:
+        type: boolean
+        required: false
+        default: false
+        description: '仅手动演练时跳过测试门禁（Tag 发布始终执行测试）'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  verify-core:
+    if: github.event_name != 'workflow_dispatch' || !inputs.skip_tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
-      - name: Build release binaries
+          cache: true
+          cache-dependency-path: go.sum
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+
+  verify-desktop:
+    if: github.event_name != 'workflow_dispatch' || !inputs.skip_tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            desktop/go.sum
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+
+  build-core:
+    needs: [verify-core, verify-desktop]
+    if: always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Build CLI binaries
         shell: bash
         env:
           CGO_ENABLED: '0'
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            release_version="${GITHUB_REF_NAME}"
+          elif [[ -n "$INPUT_VERSION" ]]; then
+            release_version="$INPUT_VERSION"
+          else
+            release_version="dev-${GITHUB_SHA::7}"
+          fi
+          if [[ ! "$release_version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]; then
+            echo 'Invalid release version' >&2
+            exit 1
+          fi
+
           mkdir -p dist
           build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          ldflags="-s -w -X banyan/internal/version.Version=${GITHUB_REF_NAME} -X banyan/internal/version.Commit=${GITHUB_SHA} -X banyan/internal/version.BuildDate=${build_date}"
+          ldflags="-s -w -X banyan/internal/version.Version=${release_version} -X banyan/internal/version.Commit=${GITHUB_SHA} -X banyan/internal/version.BuildDate=${build_date}"
           for target in windows/amd64 linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
             os=${target%/*}
             arch=${target#*/}
@@ -33,12 +98,129 @@ jobs:
             fi
             GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "$output" ./cmd/banyan
           done
-      - name: Generate checksums
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-binaries
+          path: dist/banyan-*
+          retention-days: 7
+          if-no-files-found: error
+
+  build-desktop:
+    needs: [verify-core, verify-desktop]
+    if: always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            desktop/go.sum
+      - name: Build desktop binaries
+        working-directory: desktop
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            release_version="${GITHUB_REF_NAME}"
+          elif [[ -n "$INPUT_VERSION" ]]; then
+            release_version="$INPUT_VERSION"
+          else
+            release_version="dev-${GITHUB_SHA::7}"
+          fi
+          if [[ ! "$release_version" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]; then
+            echo 'Invalid release version' >&2
+            exit 1
+          fi
+
+          mkdir -p ../dist
+          build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          version_ldflags="-s -w -X banyan/internal/version.Version=${release_version} -X banyan/internal/version.Commit=${GITHUB_SHA} -X banyan/internal/version.BuildDate=${build_date}"
+          for target in windows/amd64 linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${target%/*}
+            arch=${target#*/}
+            output="../dist/banyan-desktop-${os}-${arch}"
+            ldflags="$version_ldflags"
+            if [[ "$os" == windows ]]; then
+              output+=.exe
+              ldflags+=' -H=windowsgui'
+            fi
+            GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "$output" .
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-binaries
+          path: dist/banyan-desktop-*
+          retention-days: 7
+          if-no-files-found: error
+
+  package-and-release:
+    needs: [build-core, build-desktop]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-binaries
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-binaries
+          path: dist
+      - name: Verify binaries and generate checksums
         working-directory: dist
-        run: sha256sum banyan-* > SHA256SUMS.txt
+        shell: bash
+        run: |
+          expected=(
+            banyan-windows-amd64.exe
+            banyan-linux-amd64
+            banyan-linux-arm64
+            banyan-darwin-amd64
+            banyan-darwin-arm64
+            banyan-desktop-windows-amd64.exe
+            banyan-desktop-linux-amd64
+            banyan-desktop-linux-arm64
+            banyan-desktop-darwin-amd64
+            banyan-desktop-darwin-arm64
+          )
+          for binary in "${expected[@]}"; do
+            if [[ ! -f "$binary" || ! -s "$binary" ]]; then
+              printf 'Missing or empty binary: %s\n' "$binary" >&2
+              exit 1
+            fi
+          done
+          export LC_ALL=C
+          LC_ALL=C sha256sum banyan-* | sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: banyan-release-bundle
+          path: |
+            dist/banyan-*
+            dist/SHA256SUMS.txt
+          retention-days: 14
+          if-no-files-found: error
+      - name: Determine prerelease status
+        id: meta
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            echo 'prerelease=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'prerelease=false' >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v2
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         with:
           files: |
             dist/banyan-*
             dist/SHA256SUMS.txt
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           fail_on_unmatched_files: true

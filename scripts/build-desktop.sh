@@ -3,7 +3,7 @@ set -euo pipefail
 
 target=${1:-all}
 case "$target" in
-    all|windows|darwin|linux|windows/amd64|darwin/arm64|darwin/amd64|linux/amd64) ;;
+    all|windows|darwin|linux|windows/amd64|darwin/arm64|darwin/amd64|linux/amd64|linux/arm64) ;;
     *) printf '未知构建目标：%s\n' "$target" >&2; exit 2 ;;
 esac
 if (( $# > 1 )); then
@@ -30,3 +30,4 @@ build windows/amd64 banyan-desktop.exe '-s -w -H=windowsgui'
 build darwin/arm64 banyan-desktop-darwin-arm64 '-s -w'
 build darwin/amd64 banyan-desktop-darwin-amd64 '-s -w'
 build linux/amd64 banyan-desktop-linux-amd64 '-s -w'
+build linux/arm64 banyan-desktop-linux-arm64 '-s -w'

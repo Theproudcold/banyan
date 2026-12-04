@@ -4,12 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  core-test:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -20,12 +25,91 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache: false
+          cache: true
+          cache-dependency-path: go.sum
       - run: go vet ./...
       - if: runner.os != 'Windows'
-        run: go test -race ./...
+        run: go test -race -count=1 ./...
       - if: runner.os == 'Windows'
-        run: go test ./...
+        run: go test -count=1 ./...
       - run: go build ./cmd/banyan
         env:
           CGO_ENABLED: '0'
+
+  desktop-test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        working-directory: desktop
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            desktop/go.sum
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+
+  cross-compile-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - name: Cross-compile CLI
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          for target in windows/amd64 linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${target%/*}
+            arch=${target#*/}
+            output="$RUNNER_TEMP/banyan-${os}-${arch}"
+            if [[ "$os" == windows ]]; then
+              output+=.exe
+            fi
+            GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags '-s -w' -o "$output" ./cmd/banyan
+            test -s "$output"
+          done
+
+  cross-compile-desktop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/go.mod
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            desktop/go.sum
+      - name: Cross-compile desktop
+        working-directory: desktop
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          for target in windows/amd64 linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${target%/*}
+            arch=${target#*/}
+            output="$RUNNER_TEMP/banyan-desktop-${os}-${arch}"
+            ldflags='-s -w'
+            if [[ "$os" == windows ]]; then
+              output+=.exe
+              ldflags+=' -H=windowsgui'
+            fi
+            GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "$output" .
+            test -s "$output"
+          done
