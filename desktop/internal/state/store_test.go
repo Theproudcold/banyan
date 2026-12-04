@@ -186,11 +186,18 @@ func TestSnapshotIsolationAndStalePoll(t *testing.T) {
 	latest := hub.Status{GlobalPaused: true, Nodes: []protocol.NodeInfo{
 		{NodeID: "one", Online: true, Metrics: protocol.NodeMetrics{ActiveJobs: 2}, Plugins: []protocol.PluginSummary{{Name: "plugin"}}},
 	}}
-	s.applyPoll(4, latest, nil, client.JobPage{Items: []protocol.JobRecord{{JobResult: protocol.JobResult{JobID: "job-1"}}}, Total: 1},
+	job := protocol.JobRecord{
+		JobResult: protocol.JobResult{JobID: "job-1"},
+		Request:   protocol.JobRequest{Kind: protocol.Command, Command: "cmd", Args: []string{"/c", "echo task"}},
+	}
+	s.applyPoll(4, latest, nil, client.JobPage{Items: []protocol.JobRecord{job}, Total: 1},
 		nil, host.LocalRuntimeStatus{Addresses: []string{"http://127.0.0.1:7788"}})
 	snap := s.Snapshot()
 	if online, jobs := snap.OnlineAndRunning(); online != 1 || jobs != 2 {
 		t.Fatalf("incorrect summary: %d, %d", online, jobs)
+	}
+	if got := snap.Jobs[0].CommandSummary; got != "cmd /c echo task" {
+		t.Fatalf("polled command summary = %q", got)
 	}
 	snap.Nodes[0].Plugins[0] = "changed"
 	snap.Nodes[0].ID = "changed"

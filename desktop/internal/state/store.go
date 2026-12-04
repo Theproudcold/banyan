@@ -51,8 +51,29 @@ type Notice struct {
 
 type Job struct {
 	ID, NodeID, Kind, Status, Command string
+	CommandSummary                    string
 	CreatedAt                         time.Time
 	Terminal                          bool
+}
+
+// JobCommandSummary formats a compact, single-line title for a command or plugin call.
+func JobCommandSummary(job protocol.JobRecord) string {
+	const limit = 80
+	var summary string
+	switch {
+	case job.Request.Kind == protocol.Command && strings.TrimSpace(job.Request.Command) != "":
+		summary = job.Request.Command + " " + strings.Join(job.Request.Args, " ")
+	case job.Plugin != nil && job.Plugin.Tool != "":
+		summary = job.Plugin.Tool
+		if job.Plugin.Plugin != "" {
+			summary = job.Plugin.Plugin + " · " + summary
+		}
+	}
+	runes := []rune(protocol.CleanSessionText(strings.Join(strings.Fields(summary), " "), limit+1))
+	if len(runes) > limit {
+		return strings.TrimSpace(string(runes[:limit-1])) + "…"
+	}
+	return string(runes)
 }
 
 type Node struct {
@@ -983,8 +1004,11 @@ func (s *AppStore) applyPollResult(revision uint64, status hub.Status, err error
 			s.snap.JobsTotal = page.Total
 			s.snap.Jobs = make([]Job, 0, len(page.Items))
 			for _, job := range page.Items {
-				s.snap.Jobs = append(s.snap.Jobs, Job{ID: job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Command: job.Request.Command,
-					Status: job.Status, CreatedAt: job.CreatedAt, Terminal: job.Terminal()})
+				s.snap.Jobs = append(s.snap.Jobs, Job{
+					ID: job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Status: job.Status,
+					Command: job.Request.Command, CommandSummary: JobCommandSummary(job),
+					CreatedAt: job.CreatedAt, Terminal: job.Terminal(),
+				})
 			}
 		}
 	}

@@ -211,10 +211,7 @@ func countedTab(label string, count int) string {
 }
 
 func sessionCallTitle(job protocol.JobRecord) string {
-	if job.Plugin != nil && job.Plugin.Tool != "" {
-		return job.Plugin.Plugin + " · " + job.Plugin.Tool
-	}
-	return jobTitle(job.Request.Kind, job.Request.Command)
+	return cmp.Or(state.JobCommandSummary(job), jobTitle(job.Request.Kind, job.Request.Command))
 }
 
 func (a *App) sessionOverview(c *native.Context, snap state.AppSnapshot, session *protocol.SessionDetail) {
