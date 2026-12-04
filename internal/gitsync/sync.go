@@ -22,7 +22,7 @@ import (
 	"strings"
 	"sync"
 
-	"lanmesh/internal/protocol"
+	"banyan/internal/protocol"
 )
 
 const (
@@ -250,7 +250,7 @@ func (manager *Manager) lockWorkspace(id string) (*os.File, error) {
 		return nil, err
 	}
 	defer root.Close()
-	dir := filepath.Join(".lanmesh", "workspace-locks")
+	dir := filepath.Join(".banyan", "workspace-locks")
 	if err := root.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
@@ -315,7 +315,7 @@ func (workspace *Workspace) prepare(ctx context.Context, payload *SyncPayload, m
 				return fmt.Errorf("clean write branch requires moving unmanaged file %q out of the workspace", name)
 			}
 		}
-		workspace.Branch = "lanmesh/" + jobID
+		workspace.Branch = "banyan/" + jobID
 		_, err = git(ctx, dir, nil, "", "switch", "-C", workspace.Branch, payload.HEAD)
 		return err
 	}
@@ -393,7 +393,7 @@ func ensureCommit(ctx context.Context, dir string, payload *SyncPayload) error {
 			return err
 		}
 	}
-	file, err := os.CreateTemp(filepath.Join(dir, ".git"), "lanmesh-*.bundle")
+	file, err := os.CreateTemp(filepath.Join(dir, ".git"), "banyan-*.bundle")
 	if err != nil {
 		return err
 	}
@@ -650,7 +650,7 @@ func fingerprint(ctx context.Context, dir, head string, files []string) (string,
 
 func loadState(dir string) (workspaceState, error) {
 	var state workspaceState
-	raw, err := os.ReadFile(filepath.Join(dir, ".git", "lanmesh-state.json"))
+	raw, err := os.ReadFile(filepath.Join(dir, ".git", "banyan-state.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return state, nil
 	}
@@ -667,7 +667,7 @@ func saveState(dir string, state workspaceState) error {
 		return err
 	}
 	gitDir := filepath.Join(dir, ".git")
-	file, err := os.CreateTemp(gitDir, "lanmesh-state-*.tmp")
+	file, err := os.CreateTemp(gitDir, "banyan-state-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -676,7 +676,7 @@ func saveState(dir string, state workspaceState) error {
 	if err := errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), filepath.Join(gitDir, "lanmesh-state.json"))
+	return os.Rename(file.Name(), filepath.Join(gitDir, "banyan-state.json"))
 }
 
 func CollectBranchDiff(repoDir, baseHEAD string) (string, []string, error) {
@@ -699,7 +699,7 @@ func collectBranchDiff(ctx context.Context, dir, base string) (string, []string,
 	if !commitFormat.MatchString(base) {
 		return "", nil, errors.New("invalid base commit")
 	}
-	temp, err := os.MkdirTemp(filepath.Join(dir, ".git"), "lanmesh-index-")
+	temp, err := os.MkdirTemp(filepath.Join(dir, ".git"), "banyan-index-")
 	if err != nil {
 		return "", nil, err
 	}

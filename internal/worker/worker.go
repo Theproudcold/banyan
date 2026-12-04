@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -14,18 +16,20 @@ import (
 	"sync"
 	"time"
 
-	"lanmesh/internal/config"
-	"lanmesh/internal/gitsync"
-	"lanmesh/internal/logclean"
-	"lanmesh/internal/metrics"
-	"lanmesh/internal/protocol"
-	"lanmesh/internal/ws"
+	"banyan/internal/config"
+	"banyan/internal/gitsync"
+	"banyan/internal/logclean"
+	"banyan/internal/metrics"
+	"banyan/internal/plugin"
+	"banyan/internal/protocol"
+	"banyan/internal/ws"
 )
 
 const (
-	initialBackoff = time.Second
-	maxBackoff     = 15 * time.Second
-	ioTimeout      = 5 * time.Second
+	initialBackoff   = time.Second
+	maxBackoff       = 15 * time.Second
+	handshakeTimeout = 10 * time.Second
+	wsWriteTimeout   = 60 * time.Second
 )
 
 type Worker struct {
@@ -36,6 +40,8 @@ type Worker struct {
 	interval   time.Duration
 	artifacts  *logclean.ArtifactStore
 	workspaces *gitsync.Manager
+	plugins    *plugin.Host
+	logger     *log.Logger
 
 	GUIExclusive sync.Mutex
 	mu           sync.Mutex
@@ -50,9 +56,20 @@ type Worker struct {
 type activeJob struct {
 	cancel context.CancelFunc
 	gui    bool
+	plugin bool
 }
 
-func New(cfg config.Config) (*Worker, error) {
+type Option func(*Worker)
+
+func WithLogger(logger *log.Logger) Option {
+	return func(worker *Worker) {
+		if logger != nil {
+			worker.logger = logger
+		}
+	}
+}
+
+func New(cfg config.Config, options ...Option) (*Worker, error) {
 	if strings.TrimSpace(cfg.NodeID) == "" || cfg.Token == "" {
 		return nil, errors.New("worker node ID and bearer token are required")
 	}
@@ -107,13 +124,19 @@ func New(cfg config.Config) (*Worker, error) {
 		addCaps(plugin.Capabilities)
 	}
 	collector := new(metrics.Collector)
-	return &Worker{
+	worker := &Worker{
 		cfg: cfg, url: address, info: info, collect: collector.Collect,
 		artifacts: artifacts, workspaces: workspaces,
 		interval: time.Duration(cfg.HeartbeatIntervalMS) * time.Millisecond,
 		active:   make(map[string]activeJob), pending: make(map[string]protocol.JobResult),
-		wake: make(chan struct{}, 1),
-	}, nil
+		wake:   make(chan struct{}, 1),
+		logger: log.New(io.Discard, "", 0),
+	}
+	for _, option := range options {
+		option(worker)
+	}
+	worker.plugins = plugin.New(cfg, artifacts, worker.lockGUI)
+	return worker, nil
 }
 
 func workerURL(base string) (string, error) {
@@ -138,11 +161,19 @@ func workerURL(base string) (string, error) {
 // Run reconnects until ctx is cancelled. Commands inherit this lifetime.
 func (worker *Worker) Run(ctx context.Context) error {
 	defer worker.jobs.Wait()
+	defer worker.plugins.Close()
 	backoff := initialBackoff
 	for ctx.Err() == nil {
-		if worker.session(ctx) {
+		target, _, _ := strings.Cut(worker.url, "?")
+		worker.logf("dialing %q", target)
+		registered, err := worker.session(ctx)
+		if ctx.Err() != nil {
+			break
+		}
+		if registered {
 			backoff = initialBackoff
 		}
+		worker.logf("%v, retrying in %s", err, backoff)
 		timer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():
@@ -154,14 +185,18 @@ func (worker *Worker) Run(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (worker *Worker) session(ctx context.Context) bool {
-	dialCtx, cancel := context.WithTimeout(ctx, ioTimeout)
+func (worker *Worker) logf(format string, args ...any) {
+	worker.logger.Print(strings.ReplaceAll(fmt.Sprintf(format, args...), worker.cfg.Token, "[redacted]"))
+}
+
+func (worker *Worker) session(ctx context.Context) (bool, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	headers := make(http.Header)
 	headers.Set("Authorization", "Bearer "+worker.cfg.Token)
 	conn, err := ws.Dial(dialCtx, worker.url, headers)
 	cancel()
 	if err != nil {
-		return false
+		return false, fmt.Errorf("dial hub: %w", err)
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -169,29 +204,35 @@ func (worker *Worker) session(ctx context.Context) bool {
 
 	info := worker.info
 	info.Metrics = worker.sample()
-	if worker.send(conn, protocol.Register, "", info) != nil {
-		return false
+	if err := worker.send(conn, protocol.Register, "", info); err != nil {
+		return false, fmt.Errorf("send registration: %w", err)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(ioTimeout))
+	_ = conn.SetReadDeadline(time.Now().Add(handshakeTimeout))
 	ack, err := worker.read(conn)
 	var state protocol.PauseState
-	if err != nil || ack.Type != protocol.RegisterAck || json.Unmarshal(ack.Payload, &state) != nil {
-		return false
+	if err != nil {
+		return false, fmt.Errorf("read registration acknowledgement: %w", err)
+	}
+	if ack.Type != protocol.RegisterAck || json.Unmarshal(ack.Payload, &state) != nil {
+		return false, fmt.Errorf("invalid registration acknowledgement (type %q)", ack.Type)
 	}
 	worker.applyPause(state)
+	worker.logf("registered node %q (role=%s desktop=%t)", info.NodeID, info.Role, info.Metrics.InteractiveDesktopOK)
 
 	rpcCtx, stopRPC := context.WithCancel(ctx)
 	defer stopRPC()
 	replies := make(chan rpcReply)
 	incoming := make(chan protocol.Envelope)
+	readFailure := make(chan error, 1)
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
 		defer close(incoming)
 		for {
-			_ = conn.SetReadDeadline(time.Now().Add(max(25*time.Second, worker.interval*3)))
+			_ = conn.SetReadDeadline(time.Now().Add(max(45*time.Second, worker.interval*3)))
 			envelope, err := worker.read(conn)
 			if err != nil {
+				readFailure <- err
 				return
 			}
 			select {
@@ -204,28 +245,34 @@ func (worker *Worker) session(ctx context.Context) bool {
 
 	heartbeats := time.NewTicker(worker.interval)
 	defer heartbeats.Stop()
-	if worker.flush(conn) != nil {
-		return true
+	if err := worker.flush(conn); err != nil {
+		return true, fmt.Errorf("send pending results: %w", err)
 	}
 	for {
 		select {
 		case <-ctx.Done():
-			return true
+			return true, ctx.Err()
 		case <-heartbeats.C:
-			if worker.send(conn, protocol.Heartbeat, "", worker.sample()) != nil || worker.flush(conn) != nil {
-				return true
+			if err := worker.send(conn, protocol.Heartbeat, "", worker.sample()); err != nil {
+				return true, fmt.Errorf("send heartbeat: %w", err)
+			}
+			if err := worker.flush(conn); err != nil {
+				return true, fmt.Errorf("send job results: %w", err)
 			}
 		case <-worker.wake:
-			if worker.flush(conn) != nil {
-				return true
+			if err := worker.flush(conn); err != nil {
+				return true, fmt.Errorf("send job results: %w", err)
 			}
 		case reply := <-replies:
-			if worker.send(conn, reply.kind, reply.id, reply.payload) != nil {
-				return true
+			if err := worker.send(conn, reply.kind, reply.id, reply.payload); err != nil {
+				return true, fmt.Errorf("send %s result: %w", reply.kind, err)
 			}
 		case envelope, ok := <-incoming:
-			if !ok || worker.receive(ctx, rpcCtx, conn, envelope, replies) != nil {
-				return true
+			if !ok {
+				return true, fmt.Errorf("read hub frame: %w", <-readFailure)
+			}
+			if err := worker.receive(ctx, rpcCtx, conn, envelope, replies); err != nil {
+				return true, fmt.Errorf("handle hub frame: %w", err)
 			}
 		}
 	}
@@ -249,7 +296,11 @@ func (worker *Worker) send(conn *ws.Conn, kind protocol.MessageType, id string, 
 	if err != nil {
 		return err
 	}
-	_ = conn.SetWriteDeadline(time.Now().Add(ioTimeout))
+	timeout := wsWriteTimeout
+	if kind == protocol.Register {
+		timeout = handshakeTimeout
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(timeout))
 	defer conn.SetWriteDeadline(time.Time{})
 	return conn.WriteText(raw)
 }
@@ -268,7 +319,7 @@ func (worker *Worker) read(conn *ws.Conn) (protocol.Envelope, error) {
 
 func (worker *Worker) receive(ctx, rpcCtx context.Context, conn *ws.Conn, envelope protocol.Envelope, replies chan<- rpcReply) error {
 	switch envelope.Type {
-	case protocol.DispatchJob:
+	case protocol.DispatchJob, protocol.PluginCall:
 		var request protocol.JobRequest
 		if err := json.Unmarshal(envelope.Payload, &request); err != nil ||
 			request.JobID != envelope.RequestID || !protocol.ValidJobID(request.JobID) {
@@ -295,7 +346,7 @@ func (worker *Worker) receive(ctx, rpcCtx context.Context, conn *ws.Conn, envelo
 			return err
 		}
 		worker.applyPause(state)
-	case protocol.ReadArtifact, protocol.SyncRepo:
+	case protocol.ReadArtifact, protocol.SyncRepo, protocol.PluginDiscover:
 		go worker.reply(rpcCtx, envelope, replies)
 	}
 	return nil
@@ -318,8 +369,8 @@ func (worker *Worker) flush(conn *ws.Conn) error {
 
 func (worker *Worker) applyPause(state protocol.PauseState) {
 	worker.mu.Lock()
-	defer worker.mu.Unlock()
 	worker.paused = state.GlobalPaused || state.NodePaused
+	paused := worker.paused
 	for _, id := range state.CancelJobs {
 		if protocol.ValidJobID(id) {
 			worker.cancelLocked(id)
@@ -327,11 +378,13 @@ func (worker *Worker) applyPause(state protocol.PauseState) {
 	}
 	if worker.paused {
 		for _, active := range worker.active {
-			if active.gui {
+			if active.gui || active.plugin {
 				active.cancel()
 			}
 		}
 	}
+	worker.mu.Unlock()
+	worker.plugins.SetPaused(paused)
 }
 
 func (worker *Worker) cancelLocked(id string) {
@@ -372,7 +425,7 @@ func (worker *Worker) start(ctx context.Context, request protocol.JobRequest) {
 		return
 	}
 	jobCtx, cancel := context.WithCancel(ctx)
-	worker.active[request.JobID] = activeJob{cancel, request.GUIExclusive}
+	worker.active[request.JobID] = activeJob{cancel: cancel, gui: request.GUIExclusive, plugin: request.Kind == protocol.PluginJob}
 	worker.jobs.Go(func() {
 		defer cancel()
 		result := worker.execute(jobCtx, request)

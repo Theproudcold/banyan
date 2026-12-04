@@ -1,0 +1,48 @@
+{
+  "color": {
+    "brand": {
+      "mint": "#A8EDCA",
+      "jade": "#34D399",
+      "mint-ink": "#142820"
+    },
+    "surface": {
+      "page": "#111518",
+      "surface": "#1A2024",
+      "inset": "#12171A",
+      "raised": "#232B30",
+      "line": "#323E45"
+    },
+    "semantic": {
+      "ink": "#F0F4F2",
+      "muted": "#A6B6BA",
+      "mint-surface": "#213A33",
+      "amber": "#FFD497",
+      "amber-surface": "#3B3022",
+      "red": "#FFB5AA",
+      "red-surface": "#402B2A"
+    }
+  },
+  "typography": {
+    "sans": "system-ui, \"Segoe UI\", sans-serif",
+    "mono": "ui-monospace, \"Cascadia Mono\", monospace",
+    "body-size": "15px",
+    "body-leading": "1.5"
+  },
+  "radius": {
+    "radius": "12px",
+    "radius-control": "7px",
+    "radius-code": "8px",
+    "radius-badge": "20px",
+    "radius-meter": "6px"
+  },
+  "spacing": {
+    "space-1": "4px",
+    "space-2": "8px",
+    "space-3": "12px",
+    "space-4": "16px",
+    "gap": "20px"
+  },
+  "layout": {
+    "content": "1460px"
+  }
+}

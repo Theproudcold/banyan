@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"lanmesh/internal/config"
-	"lanmesh/internal/hub"
-	"lanmesh/internal/protocol"
+	"banyan/internal/config"
+	"banyan/internal/hub"
+	"banyan/internal/protocol"
 )
 
 func TestKillSwitchCancelsOnlyGUIJobs(t *testing.T) {
@@ -57,7 +57,7 @@ func TestKillSwitchCancelsOnlyGUIJobs(t *testing.T) {
 	}
 	jobRequest := protocol.JobRequest{
 		Command: executable, Args: []string{"-test.run=^TestCancellableJobProcess$"},
-		Env:      map[string]string{"LANMESH_TEST_SLEEP": "1"},
+		Env:      map[string]string{"BANYAN_TEST_SLEEP": "1"},
 		Selector: protocol.ScheduleSelector{TargetNode: node.Name, RequirePlugin: "gui-tool"},
 	}
 	pathFor := func(id string) string {
@@ -148,7 +148,7 @@ func TestHubOffloadsBusyWorkstationToRunner(t *testing.T) {
 	var job protocol.JobRecord
 	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/run", protocol.JobRequest{
 		Command: executable, Args: []string{"-test.run=^TestCancellableJobProcess$"},
-		Env:      map[string]string{"LANMESH_TEST_SLEEP": "0"},
+		Env:      map[string]string{"BANYAN_TEST_SLEEP": "0"},
 		Selector: protocol.ScheduleSelector{Strategy: protocol.LeastLoaded, RequireCaps: []string{"shell"}},
 	}, http.StatusAccepted, &job)
 	if job.NodeID != "runner" {
@@ -190,7 +190,7 @@ func TestWorkerChecksDesktopAgainBeforeLaunch(t *testing.T) {
 }
 
 func TestCancellableJobProcess(t *testing.T) {
-	if os.Getenv("LANMESH_TEST_SLEEP") != "1" {
+	if os.Getenv("BANYAN_TEST_SLEEP") != "1" {
 		return
 	}
 	fmt.Println("job started")

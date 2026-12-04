@@ -9,16 +9,17 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
-	"lanmesh/internal/gitsync"
-	"lanmesh/internal/logclean"
-	"lanmesh/internal/protocol"
+	"banyan/internal/gitsync"
+	"banyan/internal/logclean"
+	"banyan/internal/procutil"
+	"banyan/internal/protocol"
 )
 
 const maxInlineDiffBytes = 2 << 20
@@ -29,51 +30,37 @@ func (worker *Worker) execute(ctx context.Context, request protocol.JobRequest) 
 	defer func() {
 		result.DurationMS = time.Since(start).Milliseconds()
 		result.Summary = logclean.Limit(strings.ToValidUTF8(result.Summary, ""), worker.cfg.MaxOutputBytes)
+		if result.Plugin != nil {
+			return
+		}
 		result.ReturnedBytes = uint64(len(result.Summary))
 		for _, line := range result.ErrorHighlights {
 			result.ReturnedBytes += uint64(len(line))
 		}
 		result.SavedBytes = result.RawBytes - min(result.RawBytes, result.ReturnedBytes)
 	}()
-	if request.GUIExclusive {
-		worker.GUIExclusive.Lock()
-		defer worker.GUIExclusive.Unlock()
-	}
 	if ctx.Err() != nil {
 		result.Status, result.Summary = protocol.Cancelled, "job cancelled before execution"
 		return result
 	}
-	if request.GUIExclusive {
-		if worker.info.Role == protocol.Workstation || worker.info.Labels["gui"] == "protected" {
-			result.Summary = "GUI jobs are blocked by workstation desktop protection"
-			return result
-		}
-		desktop := worker.collect()
-		if !desktop.InteractiveDesktopOK {
-			result.Summary = "no interactive desktop"
-			if desktop.DesktopWarning != "" {
-				result.Summary += ": " + desktop.DesktopWarning
+	if request.GUIExclusive && request.Kind != protocol.PluginJob {
+		release, err := worker.lockGUI(ctx)
+		if err != nil {
+			result.Summary = err.Error()
+			if ctx.Err() != nil {
+				result.Status = protocol.Cancelled
 			}
 			return result
 		}
-		worker.mu.Lock()
-		if worker.paused || ctx.Err() != nil {
-			worker.mu.Unlock()
-			result.Status, result.Summary = protocol.Cancelled, "job cancelled before execution"
-			return result
-		}
-		worker.guiRunning = true
-		worker.mu.Unlock()
-		defer func() {
-			worker.mu.Lock()
-			worker.guiRunning = false
-			worker.mu.Unlock()
-		}()
+		defer release()
 	}
 	var err error
-	if request.Kind == protocol.SyncRepoJob {
+	switch request.Kind {
+	case protocol.SyncRepoJob:
 		err = worker.syncRepo(ctx, request, &result)
-	} else {
+	case protocol.PluginJob:
+		err = worker.callPlugin(ctx, request, &result)
+	default:
 		err = worker.runLogged(ctx, request, &result)
 	}
 	switch {
@@ -86,6 +73,96 @@ func (worker *Worker) execute(ctx context.Context, request protocol.JobRequest) 
 		result.Summary = err.Error()
 	}
 	return result
+}
+
+func (worker *Worker) checkGUI(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	worker.mu.Lock()
+	paused := worker.paused
+	worker.mu.Unlock()
+	if paused {
+		return errors.New("worker is paused")
+	}
+	if worker.info.Role == protocol.Workstation || worker.info.Labels["gui"] == "protected" {
+		return errors.New("GUI jobs are blocked by workstation desktop protection")
+	}
+	desktop := worker.collect()
+	if desktop.InteractiveDesktopOK {
+		return nil
+	}
+	if desktop.DesktopWarning != "" {
+		return fmt.Errorf("no interactive desktop: %s", desktop.DesktopWarning)
+	}
+	return errors.New("no interactive desktop")
+}
+
+func (worker *Worker) lockGUI(ctx context.Context) (func(), error) {
+	if err := worker.checkGUI(ctx); err != nil {
+		return nil, err
+	}
+	if !worker.GUIExclusive.TryLock() {
+		ticker := time.NewTicker(25 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-ticker.C:
+			}
+			if worker.GUIExclusive.TryLock() {
+				break
+			}
+		}
+		if err := worker.checkGUI(ctx); err != nil {
+			worker.GUIExclusive.Unlock()
+			return nil, err
+		}
+	}
+	worker.mu.Lock()
+	paused := worker.paused
+	if !paused && ctx.Err() == nil {
+		worker.guiRunning = true
+		worker.mu.Unlock()
+		return func() {
+			worker.mu.Lock()
+			worker.guiRunning = false
+			worker.mu.Unlock()
+			worker.GUIExclusive.Unlock()
+		}, nil
+	}
+	worker.mu.Unlock()
+	worker.GUIExclusive.Unlock()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return nil, errors.New("worker is paused")
+}
+
+func (worker *Worker) callPlugin(ctx context.Context, request protocol.JobRequest, result *protocol.JobResult) error {
+	if request.GUIExclusive {
+		if err := worker.checkGUI(ctx); err != nil {
+			return err
+		}
+	}
+	var input protocol.PluginCallRequest
+	if err := json.Unmarshal(request.Payload, &input); err != nil {
+		return err
+	}
+	output, err := worker.plugins.Call(ctx, input, request.JobID, request.GUIExclusive)
+	if err != nil {
+		return err
+	}
+	result.Plugin = &output.Output
+	result.Summary, result.ErrorHighlights, result.ArtifactID = output.Summary, output.ErrorHighlights, output.ArtifactID
+	result.RawBytes, result.ReturnedBytes, result.SavedBytes = output.RawBytes, output.ReturnedBytes, output.SavedBytes
+	if output.Output.IsError {
+		result.ExitCode = 1
+		return errors.New("plugin reported a tool error")
+	}
+	result.ExitCode = 0
+	return nil
 }
 
 func (worker *Worker) syncRepo(ctx context.Context, request protocol.JobRequest, result *protocol.JobResult) error {
@@ -200,7 +277,7 @@ func (worker *Worker) runPipeline(ctx context.Context, request protocol.JobReque
 		if name == "" {
 			name = fmt.Sprintf("step %d", i+1)
 		}
-		_, _ = fmt.Fprintf(output, "[lanmesh] %s started\n", name)
+		_, _ = fmt.Fprintf(output, "[banyan] %s started\n", name)
 		code, err := worker.runCommand(ctx, step, root, input.Snapshot != nil, output)
 		status := protocol.Succeeded
 		if err != nil {
@@ -211,7 +288,7 @@ func (worker *Worker) runPipeline(ctx context.Context, request protocol.JobReque
 		}
 		result.Steps = append(result.Steps, protocol.PipelineStepResult{Name: name, Status: status, ExitCode: code})
 		result.ExitCode = code
-		_, _ = fmt.Fprintf(output, "\n[lanmesh] %s %s (exit %d)\n", name, status, code)
+		_, _ = fmt.Fprintf(output, "\n[banyan] %s %s (exit %d)\n", name, status, code)
 		if err != nil {
 			return fmt.Errorf("%s failed (%w)", name, err)
 		}
@@ -227,17 +304,16 @@ func (worker *Worker) runCodex(ctx context.Context, request protocol.JobRequest,
 	if strings.TrimSpace(input.Prompt) == "" || input.TimeoutSec < 0 || input.TimeoutSec > 86400 {
 		return errors.New("Codex requires a prompt and a timeout between 0 and 86400 seconds")
 	}
+	args, err := codexExecArgs(worker.cfg.CodexArgs, input)
+	if err != nil {
+		return err
+	}
 	workspace, err := worker.workspaces.Acquire(ctx, input.Snapshot, gitsync.WriteBranch, request.JobID)
 	if err != nil {
 		return err
 	}
 	defer workspace.Release()
 	result.Sync = syncResult(workspace, input.Snapshot)
-	args := append([]string{"exec"}, input.ExtraArgs...)
-	if strings.HasPrefix(input.Prompt, "-") {
-		args = append(args, "--")
-	}
-	args = append(args, input.Prompt)
 	timeout := 15 * time.Minute
 	if input.TimeoutSec > 0 {
 		timeout = time.Duration(input.TimeoutSec) * time.Second
@@ -263,13 +339,43 @@ func (worker *Worker) runCodex(ctx context.Context, request protocol.JobRequest,
 			return err
 		}
 		result.DiffArtifactID = id
-		_, _ = fmt.Fprintf(output, "\n[lanmesh] Full Git diff saved as artifact %s\n", id)
+		_, _ = fmt.Fprintf(output, "\n[banyan] Full Git diff saved as artifact %s\n", id)
 	case utf8.ValidString(diff):
 		result.DiffPatch = diff
 	default:
 		result.DiffPatch, result.DiffPatchEncoding = base64.StdEncoding.EncodeToString([]byte(diff)), "base64"
 	}
 	return err
+}
+
+func codexExecArgs(defaults []string, input protocol.RemoteCodexRequest) ([]string, error) {
+	sandbox, err := input.SandboxMode()
+	if err != nil {
+		return nil, err
+	}
+	flags := slices.Concat(defaults, input.ExtraArgs)
+	explicit, terminated := false, false
+	for _, arg := range flags {
+		if arg == "--" {
+			terminated = true
+			break
+		}
+		switch arg {
+		case "-s", "--sandbox", "--approve-for-me", "--dangerously-bypass-approvals-and-sandbox":
+			explicit = true
+		default:
+			explicit = explicit || strings.HasPrefix(arg, "--sandbox=") || strings.HasPrefix(arg, "-s=")
+		}
+	}
+	args := []string{"exec"}
+	if !explicit {
+		args = append(args, "-s", sandbox)
+	}
+	args = append(args, flags...)
+	if !terminated && strings.HasPrefix(input.Prompt, "-") {
+		args = append(args, "--")
+	}
+	return append(args, input.Prompt), nil
 }
 
 func (worker *Worker) runCommand(ctx context.Context, step protocol.PipelineStep, root string, isolated bool, output *jobOutput) (int, error) {
@@ -301,7 +407,17 @@ func (worker *Worker) runCommand(ctx context.Context, step protocol.PipelineStep
 		dir = filepath.Join(root, dir)
 	}
 	command, args := logclean.MaybeWrapRTK(worker.cfg.UseRTK, step.Command, step.Args)
-	cmd := exec.CommandContext(ctx, command, args...)
+	if !filepath.IsAbs(command) && filepath.VolumeName(command) == "" && filepath.Base(command) != command {
+		var err error
+		command, err = filepath.Abs(filepath.Join(dir, command))
+		if err != nil {
+			return -1, err
+		}
+	}
+	cmd, err := procutil.Command(command, args...)
+	if err != nil {
+		return -1, err
+	}
 	cmd.Dir = dir
 	if len(step.Env) > 0 {
 		cmd.Env = cmd.Environ()
@@ -312,7 +428,7 @@ func (worker *Worker) runCommand(ctx context.Context, step protocol.PipelineStep
 	cmd.Stdout = output
 	cmd.Stderr = stderrWriter{output: output}
 	cmd.WaitDelay = 2 * time.Second
-	err := cmd.Run()
+	err = procutil.Run(ctx, cmd)
 	if cmd.ProcessState == nil {
 		return -1, err
 	}
@@ -358,17 +474,33 @@ type rpcReply struct {
 }
 
 func (worker *Worker) reply(ctx context.Context, envelope protocol.Envelope, replies chan<- rpcReply) {
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	timeout := 12 * time.Second
+	if envelope.Type == protocol.PluginDiscover {
+		timeout = 120 * time.Second
+	}
+	operation, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	reply := rpcReply{id: envelope.RequestID}
 	switch envelope.Type {
+	case protocol.PluginDiscover:
+		var request protocol.PluginDiscoverRequest
+		result := protocol.PluginDiscoverResponse{}
+		err := json.Unmarshal(envelope.Payload, &request)
+		if err == nil {
+			result, err = worker.plugins.Discover(operation, request.Plugin)
+		}
+		result.NodeID = worker.info.NodeID
+		if err != nil {
+			result.Error = err.Error()
+		}
+		reply.kind, reply.payload = protocol.PluginResult, result
 	case protocol.SyncRepo:
 		var request protocol.SyncProbe
 		result := protocol.SyncResponse{}
 		err := json.Unmarshal(envelope.Payload, &request)
 		if err == nil {
 			result.RepoID, result.HEAD = request.RepoID, request.HEAD
-			result.HasHEAD, err = worker.workspaces.HasHEAD(ctx, request.RepoID, request.HEAD)
+			result.HasHEAD, err = worker.workspaces.HasHEAD(operation, request.RepoID, request.HEAD)
 		}
 		if err != nil {
 			result.Error = err.Error()
@@ -379,7 +511,7 @@ func (worker *Worker) reply(ctx context.Context, envelope protocol.Envelope, rep
 		result := protocol.ReadArtifactResponse{}
 		err := json.Unmarshal(envelope.Payload, &request)
 		if err == nil {
-			result, err = worker.artifacts.ReadSliceContext(ctx, request.ArtifactID, request.OffsetLine, request.LimitLines, request.Grep)
+			result, err = worker.artifacts.ReadSliceContext(operation, request.ArtifactID, request.OffsetLine, request.LimitLines, request.Grep)
 		}
 		if err != nil {
 			result.Error, result.NotFound = err.Error(), errors.Is(err, fs.ErrNotExist)

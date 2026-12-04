@@ -1,4 +1,4 @@
-// Package config loads LanMesh settings and builds opt-in plugin presets.
+// Package config loads Banyan settings and builds opt-in plugin presets.
 package config
 
 import (
@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 
-	"lanmesh/internal/protocol"
+	"banyan/internal/protocol"
 )
 
 type Config struct {
@@ -34,6 +34,7 @@ type Config struct {
 	MaxImageBytes           int               `json:"max_image_bytes"`
 	UseRTK                  bool              `json:"use_rtk"`
 	CodexBin                string            `json:"codex_bin"`
+	CodexArgs               []string          `json:"codex_args,omitempty"`
 }
 
 type PluginConfig struct {
@@ -51,10 +52,10 @@ type PluginConfig struct {
 func Defaults() Config {
 	hostname, _ := os.Hostname()
 	if hostname == "" {
-		hostname = "lanmesh-worker"
+		hostname = "banyan-worker"
 	}
 	return Config{
-		ListenAddr: "0.0.0.0:7788", DataDir: ".lanmesh",
+		ListenAddr: "0.0.0.0:7788", DataDir: ".banyan",
 		HubURL: "http://127.0.0.1:7788", NodeID: hostname, NodeName: hostname,
 		Role: protocol.Workstation, Labels: map[string]string{"gui": "protected"},
 		Capabilities: []string{"shell", "codex"}, WorkstationMaxCPU: 55,

@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"lanmesh/internal/protocol"
+	"banyan/internal/protocol"
 )
 
 // SelectNode applies placement constraints before comparing load.

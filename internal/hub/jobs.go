@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"lanmesh/internal/gitsync"
-	"lanmesh/internal/logclean"
-	"lanmesh/internal/protocol"
-	"lanmesh/internal/ws"
+	"banyan/internal/gitsync"
+	"banyan/internal/logclean"
+	"banyan/internal/protocol"
+	"banyan/internal/ws"
 )
 
 var errWorkerUnavailable = errors.New("worker is offline or disconnected")
@@ -103,6 +103,10 @@ func (hub *Hub) serveCodex(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(input.Prompt) == "" || input.TimeoutSec < 0 || input.TimeoutSec > 86400 {
 		writeError(w, http.StatusBadRequest, "Codex requires a prompt and a timeout between 0 and 86400 seconds")
+		return
+	}
+	if _, err := input.SandboxMode(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	snapshot, nodeID, ok := hub.snapshotFor(w, r, input.RepoPath, false, input.Selector, false)

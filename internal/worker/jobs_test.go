@@ -8,16 +8,63 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"lanmesh/internal/config"
-	"lanmesh/internal/gitsync"
-	"lanmesh/internal/hub"
-	"lanmesh/internal/protocol"
+	"banyan/internal/config"
+	"banyan/internal/gitsync"
+	"banyan/internal/hub"
+	"banyan/internal/protocol"
 )
+
+func TestCodexSandboxArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name, sandbox string
+		extra, want   []string
+	}{
+		{"default", "", nil, []string{"-s", "workspace-write"}},
+		{"read-only", "read-only", nil, []string{"-s", "read-only"}},
+		{"full-access", "danger-full-access", nil, []string{"-s", "danger-full-access"}},
+		{"short flag", "", []string{"-s", "read-only"}, []string{"-s", "read-only"}},
+		{"equal flag", "", []string{"--sandbox=read-only"}, []string{"--sandbox=read-only"}},
+		{"approval shortcut", "", []string{"--approve-for-me"}, []string{"--approve-for-me"}},
+		{"bypass shortcut", "", []string{"--dangerously-bypass-approvals-and-sandbox"}, []string{"--dangerously-bypass-approvals-and-sandbox"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := codexExecArgs(nil, protocol.RemoteCodexRequest{Sandbox: tc.sandbox, ExtraArgs: tc.extra, Prompt: "fixture"})
+			want := append(append([]string{"exec"}, tc.want...), "fixture")
+			if err != nil || !slices.Equal(got, want) {
+				t.Fatalf("argv = %v, want %v (%v)", got, want, err)
+			}
+		})
+	}
+	if _, err := codexExecArgs(nil, protocol.RemoteCodexRequest{Sandbox: "unknown"}); err == nil {
+		t.Fatal("unknown sandbox accepted")
+	}
+}
+
+func TestWorkerRunsRelativeWindowsBatchScript(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows batch script")
+	}
+	cfg := integrationConfig(t)
+	writeFixture(t, cfg.WorkspaceRoot, "scripts/worker command.cmd", "@echo off\r\necho %1\r\n")
+	node, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer node.plugins.Close()
+	result := node.execute(t.Context(), protocol.JobRequest{
+		JobID: strings.Repeat("a", 32), Kind: protocol.Command, Dir: "scripts",
+		Command: `.\worker command.cmd`, Args: []string{"hello worker"},
+	})
+	if result.Status != protocol.Succeeded || !strings.Contains(result.Summary, "hello worker") {
+		t.Fatalf("batch command did not run: %+v", result)
+	}
+}
 
 func TestSyncPipelineStopsOnFailureAndReadsArtifactOverWS(t *testing.T) {
 	source := integrationRepo(t)
@@ -63,7 +110,7 @@ func TestSyncPipelineStopsOnFailureAndReadsArtifactOverWS(t *testing.T) {
 	step := func(name, action string) protocol.PipelineStep {
 		return protocol.PipelineStep{
 			Name: name, Command: bin, Args: []string{"-test.run=^TestMilestoneTwoStepProcess$"},
-			Env: map[string]string{"LANMESH_M2_STEP": action},
+			Env: map[string]string{"BANYAN_M2_STEP": action},
 		}
 	}
 	var dispatched protocol.JobRecord
@@ -126,10 +173,11 @@ func TestRemoteCodexRunsMockOnIsolatedBranchWithWriteLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.CodexBin = exe
+	cfg.CodexArgs = []string{"--mock-default"}
 	control := t.TempDir()
 	ready, gate := filepath.Join(control, "ready"), filepath.Join(control, "gate")
-	t.Setenv("LANMESH_M2_CODEX_READY", ready)
-	t.Setenv("LANMESH_M2_CODEX_GATE", gate)
+	t.Setenv("BANYAN_M2_CODEX_READY", ready)
+	t.Setenv("BANYAN_M2_CODEX_GATE", gate)
 	server := startMesh(t, cfg)
 	input := protocol.RemoteCodexRequest{
 		RepoPath: source, Prompt: "make a mock change", TimeoutSec: 45, ExtraArgs: []string{"--mock-argument"},
@@ -138,7 +186,7 @@ func TestRemoteCodexRunsMockOnIsolatedBranchWithWriteLease(t *testing.T) {
 	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/codex", input, http.StatusAccepted, &first)
 	await(t, "mock Codex holds the workspace lease", func() bool {
 		branch, err := os.ReadFile(ready)
-		return err == nil && string(branch) == "lanmesh/"+first.JobID
+		return err == nil && string(branch) == "banyan/"+first.JobID
 	})
 	var blocked protocol.JobRecord
 	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/codex", input, http.StatusAccepted, &blocked)
@@ -148,7 +196,7 @@ func TestRemoteCodexRunsMockOnIsolatedBranchWithWriteLease(t *testing.T) {
 	}
 	writeFixture(t, control, "gate", "go")
 	first = waitResult(t, server, cfg.Token, first.JobID)
-	if first.Status != protocol.Succeeded || first.Sync == nil || first.Sync.Branch != "lanmesh/"+first.JobID ||
+	if first.Status != protocol.Succeeded || first.Sync == nil || first.Sync.Branch != "banyan/"+first.JobID ||
 		first.ArtifactID != first.JobID || !strings.Contains(first.Summary, "mock Codex finished") ||
 		!slices.Equal(first.ChangedFiles, []string{"base.txt", "worker.txt"}) ||
 		!strings.Contains(first.DiffPatch, "+committed by mock") || !strings.Contains(first.DiffPatch, "+untracked by mock") ||
@@ -158,7 +206,7 @@ func TestRemoteCodexRunsMockOnIsolatedBranchWithWriteLease(t *testing.T) {
 	var second protocol.JobRecord
 	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/codex", input, http.StatusAccepted, &second)
 	second = waitResult(t, server, cfg.Token, second.JobID)
-	if second.Status != protocol.Succeeded || second.Sync == nil || second.Sync.Branch != "lanmesh/"+second.JobID {
+	if second.Status != protocol.Succeeded || second.Sync == nil || second.Sync.Branch != "banyan/"+second.JobID {
 		t.Fatalf("lease was not released for next job: %+v", second)
 	}
 	if got, err := os.ReadFile(filepath.Join(source, "base.txt")); err != nil || string(got) != "dirty source should not transfer\n" {
@@ -167,7 +215,7 @@ func TestRemoteCodexRunsMockOnIsolatedBranchWithWriteLease(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == "exec" && os.Getenv("LANMESH_M2_CODEX_READY") != "" {
+	if len(os.Args) > 1 && os.Args[1] == "exec" && os.Getenv("BANYAN_M2_CODEX_READY") != "" {
 		if err := runMockCodex(); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
 			os.Exit(1)
@@ -178,11 +226,11 @@ func TestMain(m *testing.M) {
 }
 
 func runMockCodex() error {
-	if !slices.Equal(os.Args[1:], []string{"exec", "--mock-argument", "make a mock change"}) {
+	if !slices.Equal(os.Args[1:], []string{"exec", "-s", "workspace-write", "--mock-default", "--mock-argument", "make a mock change"}) {
 		return fmt.Errorf("wrong mock Codex args %v", os.Args[1:])
 	}
 	branch, err := fixtureGit(".", "branch", "--show-current")
-	if err != nil || !strings.HasPrefix(branch, "lanmesh/") {
+	if err != nil || !strings.HasPrefix(branch, "banyan/") {
 		return fmt.Errorf("wrong branch %q (%v)", branch, err)
 	}
 	data, err := os.ReadFile("base.txt")
@@ -195,11 +243,11 @@ func runMockCodex() error {
 	if _, err := os.Stat("worker.txt"); !os.IsNotExist(err) {
 		return fmt.Errorf("previous job's untracked file leaked into write job (%v)", err)
 	}
-	if err := os.WriteFile(os.Getenv("LANMESH_M2_CODEX_READY"), []byte(branch), 0o600); err != nil {
+	if err := os.WriteFile(os.Getenv("BANYAN_M2_CODEX_READY"), []byte(branch), 0o600); err != nil {
 		return err
 	}
 	fmt.Println("mock Codex started")
-	gate := os.Getenv("LANMESH_M2_CODEX_GATE")
+	gate := os.Getenv("BANYAN_M2_CODEX_GATE")
 	for deadline := time.Now().Add(30 * time.Second); ; {
 		if _, err := os.Stat(gate); err == nil {
 			break
@@ -223,7 +271,7 @@ func runMockCodex() error {
 }
 
 func TestMilestoneTwoStepProcess(t *testing.T) {
-	switch os.Getenv("LANMESH_M2_STEP") {
+	switch os.Getenv("BANYAN_M2_STEP") {
 	case "verify":
 		for name, want := range map[string]string{
 			"base.txt": "dirty source\n", "overlay.txt": "untracked input\n",
@@ -314,7 +362,7 @@ func integrationRepo(t *testing.T) string {
 }
 
 func fixtureGit(dir string, args ...string) (string, error) {
-	args = append([]string{"-c", "user.name=LanMesh Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)
+	args = append([]string{"-c", "user.name=Banyan Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
 	raw, err := cmd.CombinedOutput()

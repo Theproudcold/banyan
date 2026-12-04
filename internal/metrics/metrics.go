@@ -4,7 +4,7 @@ package metrics
 import (
 	"sync"
 
-	"lanmesh/internal/protocol"
+	"banyan/internal/protocol"
 )
 
 type Collector struct {

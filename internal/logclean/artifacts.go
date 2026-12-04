@@ -11,7 +11,7 @@ import (
 	"regexp"
 	"strings"
 
-	"lanmesh/internal/protocol"
+	"banyan/internal/protocol"
 )
 
 const (
@@ -164,11 +164,19 @@ func (store *ArtifactStore) GuardImage(data []byte, mimeType, id string, maxByte
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxImageBytes
 	}
-	result := ImageResult{MIMEType: mimeType}
 	if len(data) <= maxBytes {
-		result.Data = data
-		return result, nil
+		return ImageResult{MIMEType: mimeType, Data: data}, nil
 	}
+	return store.saveImage(data, mimeType, id, fmt.Sprintf("Image exceeded the %d-byte inline budget", maxBytes))
+}
+
+// SpillImage saves an image when a response has used its aggregate inline quota.
+func (store *ArtifactStore) SpillImage(data []byte, mimeType, id string) (ImageResult, error) {
+	return store.saveImage(data, mimeType, id, "Inline image quota reached")
+}
+
+func (store *ArtifactStore) saveImage(data []byte, mimeType, id, reason string) (ImageResult, error) {
+	result := ImageResult{MIMEType: mimeType}
 	mediaType, _, _ := strings.Cut(mimeType, ";")
 	ext := map[string]string{
 		"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp",
@@ -181,6 +189,6 @@ func (store *ArtifactStore) GuardImage(data []byte, mimeType, id string, maxByte
 		return result, err
 	}
 	result.ArtifactID = id
-	result.Notice = fmt.Sprintf("Image exceeded the %d-byte inline budget and was saved as artifact %s%s (%d bytes)", maxBytes, id, ext, len(data))
+	result.Notice = fmt.Sprintf("%s. Image saved as artifact %s%s (%d bytes)", reason, id, ext, len(data))
 	return result, nil
 }

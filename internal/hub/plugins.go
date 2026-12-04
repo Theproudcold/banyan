@@ -1,0 +1,116 @@
+package hub
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"time"
+
+	"banyan/internal/protocol"
+)
+
+func (hub *Hub) servePluginDiscover(w http.ResponseWriter, r *http.Request) {
+	var input protocol.PluginDiscoverRequest
+	if err := readJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(input.Plugin) == "" {
+		writeError(w, http.StatusBadRequest, "plugin is required")
+		return
+	}
+	node, err := hub.discoveryNode(input)
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 130*time.Second)
+	defer cancel()
+	envelope, err := hub.callWorker(ctx, node.NodeID, protocol.PluginDiscover, protocol.PluginResult, input)
+	if err != nil {
+		writeRPCError(w, err)
+		return
+	}
+	var result protocol.PluginDiscoverResponse
+	if json.Unmarshal(envelope.Payload, &result) != nil || result.Plugin != input.Plugin || result.NodeID != node.NodeID {
+		writeError(w, http.StatusBadGateway, "worker returned an invalid discovery response")
+		return
+	}
+	if result.Error != "" {
+		writeError(w, http.StatusBadGateway, result.Error)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+func (hub *Hub) discoveryNode(input protocol.PluginDiscoverRequest) (protocol.NodeInfo, error) {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.closed {
+		return protocol.NodeInfo{}, errWorkerUnavailable
+	}
+	nodes := hub.nodeList()
+	for i := range nodes {
+		// Tool descriptions are available for inspection on any online worker.
+		nodes[i].Paused = false
+	}
+	return selectNode(nodes, protocol.ScheduleSelector{TargetNode: input.TargetNode, RequirePlugin: input.Plugin}, false)
+}
+
+func (hub *Hub) servePluginCall(w http.ResponseWriter, r *http.Request) {
+	var input protocol.PluginCallRequest
+	if err := readJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(input.Plugin) == "" || strings.TrimSpace(input.Tool) == "" {
+		writeError(w, http.StatusBadRequest, "plugin and tool are required")
+		return
+	}
+	args := bytes.TrimSpace(input.Arguments)
+	if len(args) != 0 && args[0] != '{' {
+		writeError(w, http.StatusBadRequest, "tool arguments must be a JSON object")
+		return
+	}
+	input.Selector.RequirePlugin = input.Plugin
+	payload, err := json.Marshal(input)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	job, status, err := hub.dispatch(protocol.JobRequest{
+		Kind: protocol.PluginJob, Selector: input.Selector, Payload: payload,
+	}, "")
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	// Short calls return their result directly. Long calls expose a durable job ID.
+	w.Header().Set("Location", "/api/jobs/"+job.JobID)
+	if r.Header.Get("Prefer") == "respond-async" {
+		w.Header().Set("Preference-Applied", "respond-async")
+		writeJSON(w, http.StatusAccepted, publicJob(job))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(40 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if current, ok := hub.store.Get(job.JobID); ok {
+			job = current
+		}
+		if job.Terminal() {
+			writeJSON(w, http.StatusOK, publicJob(job))
+			return
+		}
+		select {
+		case <-ctx.Done():
+			writeJSON(w, http.StatusAccepted, publicJob(job))
+			return
+		case <-ticker.C:
+		}
+	}
+}

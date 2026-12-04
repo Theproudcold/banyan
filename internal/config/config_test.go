@@ -9,7 +9,7 @@ import (
 	"slices"
 	"testing"
 
-	"lanmesh/internal/protocol"
+	"banyan/internal/protocol"
 )
 
 func TestPresets(t *testing.T) {
@@ -84,7 +84,7 @@ func TestPresetValidationAndRandomToken(t *testing.T) {
 }
 
 func TestConfigDefaultsAndRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "lanmesh.json")
+	path := filepath.Join(t.TempDir(), "banyan.json")
 	if err := os.WriteFile(path, []byte(`{"role":"runner","labels":{"group":"lab"},"token":"secret"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestConfigDefaultsAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.ListenAddr != "0.0.0.0:7788" || cfg.DataDir != ".lanmesh" ||
+	if cfg.ListenAddr != "0.0.0.0:7788" || cfg.DataDir != ".banyan" ||
 		cfg.WorkstationMaxCPU != 55 || cfg.WorkstationMinFreeMemMB != 4096 ||
 		cfg.HeartbeatIntervalMS != 2000 || cfg.Labels["gui"] != "" ||
 		cfg.MaxOutputBytes != 4096 || cfg.MaxImageBytes != 153600 || cfg.UseRTK || cfg.CodexBin != "codex" {

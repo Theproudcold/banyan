@@ -144,7 +144,7 @@ func TestWriteLeaseIsolatesBranchesAndCollectsAllChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer first.Release()
-	if first.Branch != "lanmesh/job-1" || testGit(t, first.Dir, "branch", "--show-current") != first.Branch ||
+	if first.Branch != "banyan/job-1" || testGit(t, first.Dir, "branch", "--show-current") != first.Branch ||
 		testGit(t, first.Dir, "status", "--porcelain") != "" {
 		t.Fatal("expected a clean isolated branch")
 	}
@@ -184,7 +184,7 @@ func TestWriteLeaseIsolatesBranchesAndCollectsAllChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.Release()
-	if second.Branch != "lanmesh/job-2" || testGit(t, second.Dir, "rev-parse", first.Branch) != committed ||
+	if second.Branch != "banyan/job-2" || testGit(t, second.Dir, "rev-parse", first.Branch) != committed ||
 		testGit(t, second.Dir, "rev-parse", "HEAD") != clean.HEAD ||
 		testGit(t, second.Dir, "status", "--porcelain") != "" {
 		t.Fatal("reset did not preserve the first branch or start the second cleanly")
@@ -249,7 +249,7 @@ func initRepository(t *testing.T) string {
 
 func testGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	full := append([]string{"-c", "user.name=LanMesh Test", "-c", "user.email=lanmesh@example.invalid", "-c", "commit.gpgsign=false"}, args...)
+	full := append([]string{"-c", "user.name=Banyan Test", "-c", "user.email=banyan@example.invalid", "-c", "commit.gpgsign=false"}, args...)
 	data, err := git(t.Context(), dir, nil, "", full...)
 	if err != nil {
 		t.Fatalf("git %v: %v", args, err)

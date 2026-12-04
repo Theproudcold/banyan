@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"lanmesh/internal/protocol"
+	"banyan/internal/protocol"
 )
 
 type JobStats struct {

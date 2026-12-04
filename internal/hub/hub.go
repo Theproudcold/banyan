@@ -1,4 +1,4 @@
-// Package hub coordinates workers, schedules jobs, and serves the LanMesh API.
+// Package hub coordinates workers, schedules jobs, and serves the Banyan API.
 package hub
 
 import (
@@ -10,26 +10,30 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"lanmesh/internal/config"
-	"lanmesh/internal/protocol"
-	"lanmesh/internal/ws"
+	"banyan/internal/config"
+	"banyan/internal/protocol"
+	"banyan/internal/web"
+	"banyan/internal/ws"
 )
 
 const (
-	workerTimeout = 10 * time.Second
-	writeTimeout  = 20 * time.Second
+	workerTimeout = 30 * time.Second
+	writeTimeout  = 60 * time.Second
 )
 
 type Hub struct {
-	token   [sha256.Size]byte
-	handler http.Handler
-	store   *JobStore
+	token         [sha256.Size]byte
+	handler       http.Handler
+	store         *JobStore
+	logger        *log.Logger
+	workerTimeout time.Duration
 
 	mu           sync.Mutex
 	nodes        map[string]protocol.NodeInfo
@@ -52,7 +56,17 @@ type Status struct {
 	Stats        JobStats            `json:"stats"`
 }
 
-func New(cfg config.Config) (*Hub, error) {
+type Option func(*Hub)
+
+func WithLogger(logger *log.Logger) Option {
+	return func(hub *Hub) {
+		if logger != nil {
+			hub.logger = logger
+		}
+	}
+}
+
+func New(cfg config.Config, options ...Option) (*Hub, error) {
 	if cfg.Token == "" {
 		return nil, errors.New("hub bearer token is required")
 	}
@@ -64,12 +78,13 @@ func New(cfg config.Config) (*Hub, error) {
 		token: sha256.Sum256([]byte(cfg.Token)), store: store,
 		nodes: make(map[string]protocol.NodeInfo), workers: make(map[string]*peer),
 		connections: make(map[*ws.Conn]struct{}), globalPaused: cfg.GlobalPaused,
+		logger: log.New(io.Discard, "", 0), workerTimeout: workerTimeout,
+	}
+	for _, option := range options {
+		option(hub)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = io.WriteString(w, "LanMesh Hub\n")
-	})
+	mux.Handle("GET /{$}", web.Handler())
 	mux.HandleFunc("/ws/worker", hub.auth(hub.serveWorker))
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/status", hub.serveStatus)
@@ -79,6 +94,8 @@ func New(cfg config.Config) (*Hub, error) {
 	api.HandleFunc("POST /api/sync", hub.serveSync)
 	api.HandleFunc("POST /api/jobs/pipeline", hub.servePipeline)
 	api.HandleFunc("POST /api/jobs/codex", hub.serveCodex)
+	api.HandleFunc("POST /api/plugins/discover", hub.servePluginDiscover)
+	api.HandleFunc("POST /api/plugins/call", hub.servePluginCall)
 	api.HandleFunc("GET /api/artifacts/{nodeID}/{artifactID}", hub.serveArtifact)
 	api.HandleFunc("POST /api/jobs/{id}/cancel", hub.serveCancel)
 	api.HandleFunc("POST /api/kill-switch", hub.serveKillSwitch)
@@ -103,16 +120,14 @@ func (hub *Hub) Close() {
 
 func (hub *Hub) auth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		token := r.URL.Query().Get("token")
-		if header := r.Header.Get("Authorization"); header != "" {
-			scheme, value, ok := strings.Cut(header, " ")
-			token = ""
-			if ok && strings.EqualFold(scheme, "Bearer") {
-				token = strings.TrimSpace(value)
-			}
+		scheme, value, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+		token := ""
+		if ok && strings.EqualFold(scheme, "Bearer") {
+			token = strings.TrimSpace(value)
 		}
 		digest := sha256.Sum256([]byte(token))
 		if subtle.ConstantTimeCompare(hub.token[:], digest[:]) != 1 {
+			hub.logger.Printf("warning: rejected authentication from %q", r.RemoteAddr)
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeError(w, http.StatusUnauthorized, "valid bearer token required")
 			return
@@ -127,6 +142,7 @@ func (hub *Hub) serveWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	hub.logger.Printf("worker connection from %q", r.RemoteAddr)
 	hub.mu.Lock()
 	if hub.closed {
 		hub.mu.Unlock()
@@ -140,7 +156,7 @@ func (hub *Hub) serveWorker(w http.ResponseWriter, r *http.Request) {
 		hub.mu.Unlock()
 	}()
 
-	_ = conn.SetReadDeadline(time.Now().Add(workerTimeout))
+	_ = conn.SetReadDeadline(time.Now().Add(hub.workerTimeout))
 	envelope, err := readEnvelope(conn)
 	var node protocol.NodeInfo
 	if err != nil || envelope.Type != protocol.Register ||
@@ -157,6 +173,12 @@ func (hub *Hub) serveWorker(w http.ResponseWriter, r *http.Request) {
 	if worker == nil {
 		return
 	}
+	names := make([]string, 0, len(node.Plugins))
+	for _, plugin := range node.Plugins {
+		names = append(names, plugin.Name)
+	}
+	hub.logger.Printf("worker registered node=%q role=%s desktop=%t warning=%q plugins=%q", node.NodeID, node.Role, node.Metrics.InteractiveDesktopOK, node.Metrics.DesktopWarning, names)
+	defer hub.logger.Printf("worker disconnected node=%q", node.NodeID)
 	defer hub.disconnect(node.NodeID, worker)
 	for {
 		envelope, err := readEnvelope(conn)
@@ -181,7 +203,7 @@ func (hub *Hub) register(conn *ws.Conn, node protocol.NodeInfo) *peer {
 		_ = old.conn.Close()
 	}
 	node.Online, node.LastSeen = true, time.Now().UTC()
-	_ = conn.SetReadDeadline(node.LastSeen.Add(workerTimeout))
+	_ = conn.SetReadDeadline(node.LastSeen.Add(hub.workerTimeout))
 	node.Paused = hub.nodes[node.NodeID].Paused
 	hub.nodes[node.NodeID], hub.workers[node.NodeID] = node, worker
 	state := protocol.PauseState{GlobalPaused: hub.globalPaused, NodePaused: node.Paused}
@@ -194,7 +216,7 @@ func (hub *Hub) register(conn *ws.Conn, node protocol.NodeInfo) *peer {
 	// Replay only commands whose execution had not been acknowledged.
 	for _, job := range slices.Backward(resume) {
 		if job.NodeID == node.NodeID && job.Status == protocol.Dispatched {
-			worker.send(protocol.DispatchJob, job.JobID, node.NodeID, job.Request)
+			worker.sendJob(node.NodeID, job.Request)
 		}
 	}
 	go worker.writeLoop()
@@ -237,6 +259,14 @@ func (worker *peer) send(kind protocol.MessageType, requestID, nodeID string, pa
 	}
 }
 
+func (worker *peer) sendJob(nodeID string, request protocol.JobRequest) {
+	kind := protocol.DispatchJob
+	if request.Kind == protocol.PluginJob {
+		kind = protocol.PluginCall
+	}
+	worker.send(kind, request.JobID, nodeID, request)
+}
+
 func (worker *peer) writeLoop() {
 	for {
 		select {
@@ -260,19 +290,17 @@ func (worker *peer) writeLoop() {
 func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) bool {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
-	if hub.workers[id] != worker {
+	if hub.workers[id] != worker || envelope.Type == "" {
 		return false
 	}
+	node := hub.nodes[id]
 	switch envelope.Type {
 	case protocol.Heartbeat:
 		var metrics protocol.NodeMetrics
 		if json.Unmarshal(envelope.Payload, &metrics) != nil {
 			return false
 		}
-		node := hub.nodes[id]
-		node.Metrics, node.LastSeen = metrics, time.Now().UTC()
-		hub.nodes[id] = node
-		_ = worker.conn.SetReadDeadline(node.LastSeen.Add(workerTimeout))
+		node.Metrics = metrics
 		worker.send(protocol.Heartbeat, "", id, nil)
 	case protocol.JobAckMessage:
 		var ack protocol.JobAck
@@ -282,7 +310,9 @@ func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) boo
 		job, ok := hub.store.Get(ack.JobID)
 		if ok && job.NodeID == id && job.Status == protocol.Dispatched {
 			job.Status, job.UpdatedAt = protocol.Running, time.Now().UTC()
-			return hub.store.Save(job) == nil
+			if hub.store.Save(job) != nil {
+				return false
+			}
 		}
 	case protocol.JobResultMessage:
 		var result protocol.JobResult
@@ -302,12 +332,15 @@ func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) boo
 			}
 			worker.send(protocol.JobAckMessage, result.JobID, id, protocol.JobAck{JobID: result.JobID})
 		}
-	case protocol.SyncResult, protocol.ArtifactResult:
+	case protocol.SyncResult, protocol.ArtifactResult, protocol.PluginResult:
 		if response := worker.calls[envelope.RequestID]; response != nil {
 			delete(worker.calls, envelope.RequestID)
 			response <- envelope
 		}
 	}
+	node.LastSeen = time.Now().UTC()
+	hub.nodes[id] = node
+	_ = worker.conn.SetReadDeadline(node.LastSeen.Add(hub.workerTimeout))
 	return true
 }
 
@@ -346,7 +379,7 @@ func (hub *Hub) dispatch(request protocol.JobRequest, fixedNode string) (protoco
 		if strings.TrimSpace(request.Command) == "" {
 			return protocol.JobRecord{}, http.StatusBadRequest, errors.New("a command job with an executable is required")
 		}
-	case protocol.SyncRepoJob, protocol.Pipeline, protocol.RemoteCodex:
+	case protocol.SyncRepoJob, protocol.Pipeline, protocol.RemoteCodex, protocol.PluginJob:
 	default:
 		return protocol.JobRecord{}, http.StatusBadRequest, fmt.Errorf("unsupported job kind %q", request.Kind)
 	}
@@ -383,7 +416,7 @@ func (hub *Hub) dispatch(request protocol.JobRequest, fixedNode string) (protoco
 	if err := hub.store.Save(job); err != nil {
 		return protocol.JobRecord{}, http.StatusInternalServerError, err
 	}
-	hub.workers[node.NodeID].send(protocol.DispatchJob, id, node.NodeID, request)
+	hub.workers[node.NodeID].sendJob(node.NodeID, request)
 	return job, http.StatusAccepted, nil
 }
 
@@ -432,7 +465,7 @@ func (hub *Hub) SetNodePaused(nodeID string, paused bool) error {
 func (hub *Hub) broadcastPause(onlyNode string) error {
 	var saveErrors []error
 	for _, job := range hub.store.List() {
-		if !job.Request.GUIExclusive || job.Terminal() || job.Status == protocol.Cancelling ||
+		if (!job.Request.GUIExclusive && job.Request.Kind != protocol.PluginJob) || job.Terminal() || job.Status == protocol.Cancelling ||
 			(onlyNode != "" && job.NodeID != onlyNode) || !(hub.globalPaused || hub.nodes[job.NodeID].Paused) {
 			continue
 		}

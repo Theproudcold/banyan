@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="Monitor Banyan workers, pause dispatch, and read job artifacts.">
+<title>Banyan · Cluster dashboard</title>
+<style>
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: graphite and mint · v2.0.0 */
+/* Critique: the operations table shares the page with setup, with the pause control outside either region. */
+:root {
+  color-scheme: dark;
+  --page: #111518; --surface: #1A2024; --inset: #12171A; --raised: #232B30;
+  --line: #323E45; --ink: #F0F4F2; --muted: #A6B6BA;
+  --mint: #A8EDCA; --jade: #34D399; --mint-ink: #142820; --mint-surface: #213A33;
+  --amber: #FFD497; --amber-surface: #3B3022; --red: #FFB5AA; --red-surface: #402B2A;
+  --sans: system-ui, "Segoe UI", sans-serif; --mono: ui-monospace, "Cascadia Mono", monospace;
+  --body-size: 15px; --body-leading: 1.5;
+  --radius: 12px; --radius-control: 7px; --radius-code: 8px; --radius-badge: 20px; --radius-meter: 6px;
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --gap: 20px;
+  --content: 1460px;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { overflow-x: clip; }
+body { margin: 0; background: var(--page); color: var(--ink); font: var(--body-size)/var(--body-leading) var(--sans); }
+h1, h2, h3, p, dl, dd { margin: 0; }
+h1, h2, h3 { min-width: 0; overflow-wrap: break-word; line-height: 1.18; }
+h1, h2 { text-wrap: balance; }
+h1 { font-size: 1.85rem; letter-spacing: -.055em; font-weight: 690; }
+h2 { font-size: 1.15rem; font-weight: 650; }
+h3 { font-size: 1rem; font-weight: 650; }
+button, input { font: inherit; }
+button, input { border: 1px solid var(--line); border-radius: var(--radius-control); min-height: 37px; }
+button { cursor: pointer; padding: 8px 12px; background: var(--raised); color: var(--ink); font-weight: 600; }
+button:hover:not(:disabled) { border-color: var(--muted); background: var(--line); }
+button:active:not(:disabled) { transform: translateY(1px); }
+input { width: 100%; min-width: 0; background: var(--inset); color: var(--ink); padding: 8px 12px; }
+:focus-visible { outline: 2px solid var(--mint); outline-offset: 3px; }
+button.primary { background: var(--mint); border-color: var(--mint); color: var(--mint-ink); }
+button.primary:hover:not(:disabled) { background: var(--ink); }
+button.danger { color: var(--red); background: var(--red-surface); border-color: var(--red); }
+button.danger:hover:not(:disabled) { background: var(--red); color: var(--page); }
+button.quiet { background: transparent; }
+button:disabled { background: var(--inset); border-color: var(--line); color: var(--muted); cursor: not-allowed; }
+.container { width: min(calc(100% - 56px), var(--content)); margin-inline: auto; }
+.top { border-bottom: 1px solid var(--line); background: var(--inset); }
+.top-inner { display: flex; align-items: center; justify-content: space-between; gap: var(--gap); min-height: 78px; }
+.identity { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-4); }
+.identity-name { display: flex; align-items: center; gap: var(--space-2); }
+.identity-mark { display: block; flex: none; }
+.identity-mark .mint-stop { stop-color: var(--mint); }
+.identity-mark .jade-stop { stop-color: var(--jade); }
+.muted, small { color: var(--muted); }
+.top small, label { font-size: .85rem; }
+.access { display: flex; align-items: center; gap: 8px; }
+.access input { width: min(16rem, 32vw); }
+.control-state { font-variant-numeric: tabular-nums; }
+main { padding-block: 28px 36px; }
+.notice { border-radius: var(--radius-control); padding: var(--space-3) var(--space-4); margin-bottom: var(--gap); color: var(--red); background: var(--red-surface); }
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(10rem, .85fr); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: var(--gap); }
+.stat { padding: 16px 20px; min-width: 0; }
+.stat + .stat { border-left: 1px solid var(--line); }
+.stat dt { color: var(--muted); font-size: .86rem; font-variant-numeric: tabular-nums; }
+.stat dd { font-size: 1.8rem; line-height: 1.3; font-variant-numeric: tabular-nums; font-weight: 670; overflow-wrap: anywhere; }
+.stat .metric-saved { color: var(--mint); }
+.stat .muted { display: block; font-size: .78rem; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.stat.control { display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 8px; }
+.stat.control dd { font-size: 1rem; }
+.layout { display: grid; grid-template-columns: minmax(0, 2.35fr) minmax(17rem, 1fr); gap: var(--gap); align-items: start; }
+.stack { display: grid; min-width: 0; gap: var(--gap); }
+.section { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--ink); min-width: 0; }
+.section-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; padding: 16px; }
+.nodes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-top: 1px solid var(--line); }
+.node { min-width: 0; padding: 16px; border-bottom: 1px solid var(--line); }
+.node:nth-child(odd) { border-right: 1px solid var(--line); }
+.node:nth-last-child(-n+2) { border-bottom: 0; }
+.node-head, .node-foot, .usage { display: flex; justify-content: space-between; align-items: center; gap: 8px 12px; }
+.node-head { align-items: flex-start; margin-bottom: 12px; }
+.node-head p, .node-foot, .usage { font-size: .83rem; }
+.node-head p { margin-top: 4px; overflow-wrap: anywhere; }
+.node-foot { margin-top: 12px; flex-wrap: wrap; }
+.labels { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+.badge { display: inline-block; border-radius: var(--radius-badge); padding: 2px 8px; background: var(--raised); color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; }
+.badge.ok { color: var(--mint); background: var(--mint-surface); }
+.badge.warn { color: var(--amber); background: var(--amber-surface); }
+.usage { color: var(--muted); font-variant-numeric: tabular-nums; }
+progress { display: block; width: 100%; height: 6px; margin: 4px 0 8px; border-radius: var(--radius-meter); border: 0; background: var(--inset); }
+progress::-webkit-progress-bar { background: var(--inset); border-radius: var(--radius-meter); }
+progress::-webkit-progress-value { background: var(--mint); border-radius: var(--radius-meter); }
+progress::-moz-progress-bar { background: var(--mint); border-radius: var(--radius-meter); }
+.desktop-note { margin-top: 8px; font-size: .8rem; color: var(--amber); overflow-wrap: anywhere; }
+.empty { padding: 20px 16px; color: var(--muted); }
+.nodes > .empty { grid-column: 1 / -1; }
+.table-scroll { overflow: auto; border-top: 1px solid var(--line); }
+table { border-collapse: collapse; width: 100%; min-width: 500px; font-size: .88rem; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-weight: 550; font-size: .82rem; }
+tbody tr:last-child td { border-bottom: 0; }
+td:first-child { max-width: 16rem; overflow-wrap: anywhere; }
+td .job-id { display: block; color: var(--muted); font-size: .75rem; font-family: var(--mono); }
+.log-body, .setup-body { padding: 0 16px 16px; }
+.log-controls { display: grid; grid-template-columns: minmax(0, 2fr) minmax(5rem, .65fr) minmax(5rem, .65fr) auto; align-items: end; gap: 8px; }
+.log-controls label, .hub-url { display: grid; gap: 4px; color: var(--muted); }
+pre { background: var(--inset); color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius-code); padding: 12px; font: .81rem/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0 0; overflow: auto; }
+#log-output { min-height: 92px; max-height: 28rem; }
+#log-note, #copy-status { margin-top: 8px; font-size: .83rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.copy-list { display: grid; margin-top: 12px; }
+.copy-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; border-top: 1px solid var(--line); padding: 8px 0; gap: 8px; }
+.copy-row button:first-child { text-align: left; border-color: transparent; padding-left: 2px; font-size: .88rem; }
+.copy-row button[aria-pressed="true"] { color: var(--mint); }
+.copy-row button:last-child { font-size: .81rem; }
+@media (max-width: 920px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  .setup-body { max-width: 55rem; }
+}
+@media (max-width: 610px) {
+  .container { width: calc(100% - 28px); }
+  .top-inner { flex-direction: column; align-items: stretch; gap: 12px; padding-block: 12px; }
+  .access input { width: 100%; }
+  main { padding-top: 16px; }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat { padding: 12px; }
+  .stat dd { font-size: 1.4rem; }
+  .stat:nth-child(3) { border-left: 0; }
+  .stat:nth-child(n+3) { border-top: 1px solid var(--line); }
+  .nodes { grid-template-columns: minmax(0, 1fr); }
+  .node:nth-child(odd) { border-right: 0; }
+  .node:nth-last-child(2) { border-bottom: 1px solid var(--line); }
+  .log-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .log-controls label:first-child { grid-column: 1 / -1; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="container top-inner">
+    <div class="identity">
+      <div class="identity-name">
+        <svg class="identity-mark" viewBox="0 0 64 64" width="36" height="36" aria-hidden="true" focusable="false">
+          <defs>
+            <linearGradient id="banyan-canopy" x1="32" y1="10" x2="32" y2="57" gradientUnits="userSpaceOnUse">
+              <stop class="mint-stop"/>
+              <stop class="jade-stop" offset="1"/>
+            </linearGradient>
+          </defs>
+          <g fill="none" stroke="url(#banyan-canopy)" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 34a24 24 0 0 1 48 0 M16 34a16 16 0 0 1 32 0 M24 34a8 8 0 0 1 16 0 M8 34h16 M40 34h16"/>
+            <path d="M10 34v6l4 4v2 M23.5 34v8l-3 3v6.5 M32 26v29 M40.5 34v8l3 3v6.5 M54 34v6l-4 4v2"/>
+            <circle cx="14" cy="48" r="2"/><circle cx="20.5" cy="53.5" r="2"/><circle cx="32" cy="57" r="2"/>
+            <circle cx="43.5" cy="53.5" r="2"/><circle cx="50" cy="48" r="2"/>
+          </g>
+        </svg>
+        <h1>Banyan</h1>
+      </div>
+      <small id="connection">Dashboard locked</small>
+    </div>
+    <form class="access" id="unlock">
+      <input id="token" type="password" aria-label="Hub bearer token" placeholder="Hub bearer token" autocomplete="off" spellcheck="false" required>
+      <button class="primary" type="submit">Connect</button>
+      <button class="quiet" type="button" id="lock" hidden>Lock</button>
+    </form>
+  </div>
+</header>
+<main class="container">
+  <p class="notice" id="error" role="alert" hidden></p>
+  <noscript><p class="notice">JavaScript is required to connect to the Hub API.</p></noscript>
+  <dl class="stats" aria-label="Cluster health">
+    <div class="stat"><dt>Online nodes</dt><dd id="online">…</dd><small class="muted" id="node-count">Workers</small></div>
+    <div class="stat"><dt>Active jobs</dt><dd id="active">…</dd><small class="muted">On online workers</small></div>
+    <div class="stat"><dt>Output bytes saved</dt><dd class="metric-saved" id="saved">…</dd><small class="muted" id="savings-detail">Raw vs. returned</small></div>
+    <div class="stat control"><dt>Global kill switch</dt><dd><button id="pause-all" class="danger" type="button" disabled>Pause all</button></dd></div>
+  </dl>
+  <div class="layout">
+    <div class="stack">
+      <section class="section" aria-labelledby="nodes-title">
+        <div class="section-head"><h2 id="nodes-title">Nodes</h2><small id="node-state">Awaiting token</small></div>
+        <div class="nodes" id="nodes"><p class="empty">Connect to load workers.</p></div>
+      </section>
+      <section class="section" aria-labelledby="jobs-title">
+        <div class="section-head"><h2 id="jobs-title">Recent jobs</h2><small id="job-state">Awaiting token</small></div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">Job</th><th scope="col">Node</th><th scope="col">State</th><th scope="col">Bytes saved</th><th scope="col">Artifact</th></tr></thead>
+            <tbody id="jobs"><tr><td colspan="5" class="empty">Connect to load jobs.</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="section" id="artifact" aria-labelledby="artifact-title">
+        <div class="section-head"><h2 id="artifact-title">Artifact log</h2><small id="artifact-name">Select an artifact in Recent jobs</small></div>
+        <div class="log-body">
+          <form class="log-controls" id="log-form">
+            <label>Grep<input name="grep" type="text" placeholder="Regex or literal" maxlength="4096"></label>
+            <label>From line<input name="offset" type="number" value="1" min="1" required></label>
+            <label>Lines<input name="limit" type="number" value="80" min="1" max="200" required></label>
+            <button type="submit" id="read-log" disabled>Read log</button>
+          </form>
+          <pre id="log-output" tabindex="0" aria-label="Artifact output">No artifact selected.</pre>
+          <p id="log-note" role="status"></p>
+        </div>
+      </section>
+    </div>
+    <aside class="section" aria-labelledby="connect-title">
+      <div class="section-head"><h2 id="connect-title">Quick connect &amp; expand</h2></div>
+      <div class="setup-body">
+        <label class="hub-url">Hub URL for clients and workers<input id="hub-url" type="url" spellcheck="false"></label>
+        <div class="copy-list" id="connect-options"></div>
+        <pre id="snippet" tabindex="0" aria-label="Configuration snippet"></pre>
+        <p id="copy-status" role="status"></p>
+      </div>
+    </aside>
+  </div>
+</main>
+<script>
+(() => {
+  'use strict';
+  const by = id => document.getElementById(id);
+  const make = (tag, value, className) => {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (value !== undefined) el.textContent = value;
+    return el;
+  };
+  const storeKey = 'banyan-token';
+  const initialURL = new URL(location.href);
+  let token = initialURL.searchParams.get('token') || '';
+  if (initialURL.searchParams.has('token')) {
+    initialURL.searchParams.delete('token');
+    history.replaceState(null, '', initialURL.pathname + initialURL.search + initialURL.hash);
+  }
+  try { token = token || sessionStorage.getItem(storeKey) || ''; } catch {}
+  let currentStatus;
+  let selection;
+  let statusRevision = 0;
+  let lastPoll = false;
+  let changingPause = false;
+  let logRevision = 0;
+  let displaySnippet = 0;
+  const log = by('log-form');
+
+  function saveToken(value) {
+    token = value;
+    try {
+      if (value) sessionStorage.setItem(storeKey, value);
+      else sessionStorage.removeItem(storeKey);
+    } catch {}
+  }
+  function message(text = '') {
+    by('error').textContent = text;
+    by('error').hidden = !text;
+  }
+  function locked(error = '') {
+    ++statusRevision;
+    lastPoll = false;
+    saveToken('');
+    currentStatus = undefined;
+    selection = undefined;
+    ++logRevision;
+    by('lock').hidden = true;
+    by('connection').textContent = 'Dashboard locked';
+    by('pause-all').disabled = true;
+    by('pause-all').textContent = 'Pause all';
+    by('pause-all').className = 'danger';
+    by('node-state').textContent = by('job-state').textContent = 'Awaiting token';
+    by('online').textContent = by('active').textContent = by('saved').textContent = '…';
+    by('node-count').textContent = 'Workers';
+    by('savings-detail').textContent = 'Raw vs. returned';
+    by('nodes').replaceChildren(make('p', 'Connect to load workers.', 'empty'));
+    renderJobs(undefined);
+    by('read-log').disabled = true;
+    by('artifact-name').textContent = 'Select an artifact in Recent jobs';
+    by('log-output').textContent = 'No artifact selected.';
+    by('log-note').textContent = '';
+    message(error);
+  }
+  async function api(path, options = {}) {
+    const response = await fetch(path, { ...options, cache: 'no-store', headers: {
+      Authorization: 'Bearer ' + token, ...(options.body ? {'Content-Type': 'application/json'} : {})
+    } });
+    const result = await response.json();
+    if (!response.ok) {
+      const failure = new Error(result.error || ('HTTP ' + response.status));
+      failure.status = response.status;
+      throw failure;
+    }
+    return result;
+  }
+  function failed(err) {
+    if (err.status === 401) locked('Hub rejected the bearer token. Enter a valid token to connect.');
+    else message(err.message || 'Unable to reach the Hub.');
+  }
+  function size(value) {
+    let amount = Number(value) || 0;
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let idx = 0;
+    while (amount >= 1024 && idx < units.length - 1) { amount /= 1024; idx++; }
+    return new Intl.NumberFormat(undefined, {maximumFractionDigits: idx ? 1 : 0}).format(amount) + ' ' + units[idx];
+  }
+  function ratio(used, total) { return total > 0 ? 100 * used / total : 0; }
+  function progress(label, text, value) {
+    const row = make('div', undefined, 'usage');
+    row.append(make('span', label), make('span', text));
+    const bar = make('progress');
+    bar.max = 100;
+    bar.value = Math.max(0, Math.min(100, Number(value) || 0));
+    bar.setAttribute('aria-label', label);
+    return [row, bar];
+  }
+  function renderStatus(status) {
+    currentStatus = status;
+    const nodes = status.nodes || [];
+    const online = nodes.filter(node => node.online);
+    const stats = status.stats || {};
+    const saved = stats.total_saved_bytes || 0;
+    by('online').textContent = online.length;
+    by('active').textContent = online.reduce((total, node) => total + (node.metrics.active_jobs || 0), 0);
+    by('saved').textContent = size(saved) + ' (' + ratio(saved, stats.total_raw_bytes).toFixed(0) + '%)';
+    by('node-count').textContent = 'of ' + nodes.length + ' registered';
+    by('savings-detail').textContent = size(stats.total_raw_bytes) + ' raw / ' + size(stats.total_returned_bytes) + ' returned';
+    const pause = by('pause-all');
+    pause.textContent = status.global_paused ? 'Resume all' : 'Pause all';
+    pause.className = status.global_paused ? 'primary' : 'danger';
+    pause.disabled = changingPause;
+    by('node-state').textContent = status.global_paused ? 'Cluster paused' : online.length + ' online';
+    const grid = by('nodes');
+    const focused = document.activeElement?.dataset.pauseNode;
+    grid.replaceChildren();
+    for (const node of nodes) {
+      const m = node.metrics;
+      const card = make('article', undefined, 'node');
+      const head = make('div', undefined, 'node-head');
+      const identity = make('div');
+      identity.append(make('h3', node.name || node.node_id), make('p', node.os + ' / ' + node.arch, 'muted'));
+      head.append(identity, make('span', node.role, 'badge'));
+      const state = !node.online ? 'Offline' : node.paused ? 'Paused' : 'Online';
+      const foot = make('div', undefined, 'node-foot');
+      foot.append(make('span', state + ' / ' + (m.active_jobs || 0) + ' active', 'muted'));
+      const btn = make('button', node.paused ? 'Resume' : 'Pause');
+      btn.type = 'button';
+      btn.dataset.pauseNode = node.node_id;
+      btn.disabled = !node.online || status.global_paused || changingPause;
+      btn.setAttribute('aria-label', btn.textContent + ' ' + (node.name || node.node_id));
+      btn.addEventListener('click', () => setPause(!node.paused, node.node_id));
+      foot.append(btn);
+      card.append(head,
+        ...progress('CPU', Number(m.cpu_percent || 0).toFixed(1) + '%', m.cpu_percent),
+        ...progress('RAM', m.mem_total_mb ? size(m.mem_used_mb * 1048576) + ' / ' + size(m.mem_total_mb * 1048576) : 'Unavailable', ratio(m.mem_used_mb, m.mem_total_mb)));
+      const labels = make('div', undefined, 'labels');
+      labels.append(make('span', node.online ? (m.interactive_desktop_ok ? 'Desktop ready' : 'Desktop unavailable') : 'Desktop unknown',
+        'badge ' + (node.online ? (m.interactive_desktop_ok ? 'ok' : 'warn') : '')));
+      for (const plugin of node.plugins || []) labels.append(make('span', plugin.name, 'badge'));
+      card.append(labels);
+      if (node.online && !m.interactive_desktop_ok && m.desktop_warning) card.append(make('p', m.desktop_warning, 'desktop-note'));
+      card.append(foot);
+      grid.append(card);
+    }
+    if (!nodes.length) grid.append(make('p', 'No workers registered. Use Quick connect & expand to add one.', 'empty'));
+    if (focused) {
+      const replacement = [...grid.querySelectorAll('button')].find(button => button.dataset.pauseNode === focused);
+      if (replacement && !replacement.disabled) replacement.focus({preventScroll: true});
+    }
+  }
+  function renderJobs(jobs) {
+    const body = by('jobs');
+    const focused = document.activeElement?.dataset.jobLog;
+    body.replaceChildren();
+    if (!jobs?.length) {
+      const row = make('tr');
+      const cell = make('td', jobs ? 'No jobs submitted yet.' : 'Connect to load jobs.', 'empty');
+      cell.colSpan = 5;
+      row.append(cell);
+      body.append(row);
+      if (jobs) by('job-state').textContent = '0 jobs';
+      return;
+    }
+    by('job-state').textContent = 'Latest ' + Math.min(jobs.length, 20) + ' of ' + jobs.length;
+    for (const job of jobs.slice(0, 20)) {
+      const row = make('tr');
+      const title = make('td', job.request.command || job.plugin?.tool || (job.request.kind || 'job').replaceAll('_', ' '));
+      const id = make('span', job.job_id.slice(0, 10), 'job-id');
+      id.title = job.job_id;
+      title.append(id);
+      const state = make('td');
+      state.append(make('span', job.status, 'badge ' + (job.status === 'succeeded' ? 'ok' : job.status === 'failed' || job.status === 'cancelled' ? 'warn' : '')));
+      const action = make('td', 'None', 'muted');
+      for (const [artifactID, label] of [[job.artifact_id, 'View log'], [job.diff_artifact_id, 'View diff']]) {
+        if (!artifactID) continue;
+        if (!action.children.length) action.textContent = '';
+        const button = make('button', label, 'quiet');
+        button.type = 'button';
+        button.dataset.jobLog = artifactID;
+        button.setAttribute('aria-label', label + ' for ' + job.job_id.slice(0, 10));
+        button.addEventListener('click', () => selectArtifact(job.node_id, artifactID));
+        action.append(button);
+      }
+      row.append(title, make('td', job.node_id), state, make('td', size(job.saved_bytes)), action);
+      body.append(row);
+    }
+    if (focused) [...body.querySelectorAll('button')].find(button => button.dataset.jobLog === focused)?.focus({preventScroll: true});
+  }
+  async function refresh() {
+    if (!token || lastPoll || changingPause) return;
+    const revision = statusRevision;
+    lastPoll = true;
+    try {
+      const [status, jobs] = await Promise.all([api('/api/status'), api('/api/jobs')]);
+      if (revision !== statusRevision) return;
+      by('connection').textContent = 'Connected';
+      by('lock').hidden = false;
+      renderStatus(status);
+      renderJobs(jobs);
+      message();
+    } catch (err) {
+      if (revision === statusRevision) {
+        by('connection').textContent = 'Connection interrupted';
+        failed(err);
+      }
+    } finally {
+      if (revision === statusRevision) lastPoll = false;
+    }
+  }
+  async function setPause(paused, nodeID) {
+    if (!token || changingPause) return;
+    changingPause = true;
+    const revision = ++statusRevision;
+    lastPoll = false;
+    by('pause-all').disabled = true;
+    for (const button of by('nodes').querySelectorAll('button')) button.disabled = true;
+    try {
+      const status = await api('/api/kill-switch', {method: 'POST', body: JSON.stringify({paused, ...(nodeID ? {node_id: nodeID} : {})})});
+      if (revision === statusRevision) {
+        currentStatus = status;
+        message();
+      }
+    } catch (err) {
+      if (revision === statusRevision) failed(err);
+    } finally {
+      changingPause = false;
+      if (revision === statusRevision && currentStatus) renderStatus(currentStatus);
+    }
+  }
+  function selectArtifact(node, id) {
+    selection = {node, id};
+    log.reset();
+    by('artifact-name').textContent = node + ' / ' + id;
+    by('read-log').disabled = false;
+    by('log-output').focus();
+    void readLog();
+  }
+  async function readLog() {
+    if (!selection || !token) return;
+    const revision = ++logRevision;
+    const {node, id} = selection;
+    const query = new URLSearchParams(new FormData(log));
+    by('read-log').disabled = true;
+    by('log-note').textContent = 'Reading…';
+    try {
+      const result = await api('/api/artifacts/' + encodeURIComponent(node) + '/' + encodeURIComponent(id) + '?' + query);
+      if (revision !== logRevision) return;
+      by('log-output').textContent = result.lines?.length ? result.lines.join('\n') : 'No matching lines.';
+      by('log-note').textContent = result.total_lines + ' total lines' + (result.truncated ? ' / slice truncated' : '');
+    } catch (err) {
+      if (revision === logRevision) {
+        by('log-output').textContent = 'Could not read the artifact.';
+        by('log-note').textContent = err.message;
+        if (err.status === 401) failed(err);
+      }
+    } finally {
+      if (revision === logRevision) by('read-log').disabled = false;
+    }
+  }
+  log.addEventListener('submit', e => { e.preventDefault(); void readLog(); });
+  by('pause-all').addEventListener('click', () => { if (currentStatus) void setPause(!currentStatus.global_paused); });
+  by('lock').addEventListener('click', () => { locked(); by('token').focus(); });
+  by('unlock').addEventListener('submit', e => {
+    e.preventDefault();
+    const entered = by('token').value.trim();
+    if (!entered) return;
+    locked();
+    saveToken(entered);
+    by('token').value = '';
+    by('connection').textContent = 'Connecting…';
+    by('node-state').textContent = by('job-state').textContent = 'Loading…';
+    void refresh();
+  });
+  by('hub-url').value = location.origin;
+  const snippets = ['Antigravity / mcp_config.json', 'Codex / config.toml', 'Secondary Windows runner', 'Linux server node'];
+  const ps = value => "'" + value.replaceAll("'", "''") + "'";
+  const sh = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+  function snippet(index, copy) {
+    const address = by('hub-url').value.trim() || location.origin;
+    const key = copy && token ? token : 'YOUR_TOKEN';
+    if (index === 0) return JSON.stringify({mcpServers: {banyan: {command: 'banyan', args: ['mcp'], env: {BANYAN_HUB_URL: address, BANYAN_TOKEN: key}}}}, null, 2);
+    if (index === 1) return '[mcp_servers.banyan]\ncommand = "banyan"\nargs = ["mcp"]\ntool_timeout_sec = 900\n\n[mcp_servers.banyan.env]\nBANYAN_HUB_URL = ' + JSON.stringify(address) + '\nBANYAN_TOKEN = ' + JSON.stringify(key);
+    if (index === 2) return 'banyan init --preset win-runner --plugins playwright,windows-gui --hub-url ' + ps(address) + ' --token ' + ps(key) + '\nbanyan worker';
+    return 'banyan init --preset linux-server --hub-url ' + sh(address) + ' --token ' + sh(key) + '\nbanyan worker';
+  }
+  function selectSnippet(index) {
+    displaySnippet = index;
+    by('snippet').textContent = snippet(index, false);
+    [...by('connect-options').querySelectorAll('[aria-pressed]')].forEach((button, i) => button.setAttribute('aria-pressed', i === index));
+  }
+  async function copySnippet(index) {
+    const value = snippet(index, true);
+    try {
+      if (!navigator.clipboard) throw new Error('clipboard unavailable');
+      await navigator.clipboard.writeText(value);
+    } catch {
+      const temp = make('textarea');
+      temp.value = value;
+      temp.setAttribute('aria-label', 'Configuration to copy');
+      const focus = document.activeElement;
+      document.body.append(temp);
+      temp.select();
+      let copied = false;
+      try { copied = document.execCommand('copy'); } catch {}
+      temp.remove();
+      focus?.focus();
+      if (!copied) {
+        by('copy-status').textContent = 'Clipboard unavailable. Select the snippet to copy it manually.';
+        selectSnippet(index);
+        return;
+      }
+    }
+    by('copy-status').textContent = snippets[index] + ' copied.';
+  }
+  for (const [index, title] of snippets.entries()) {
+    const row = make('div', undefined, 'copy-row');
+    const view = make('button', title, 'quiet');
+    view.setAttribute('aria-pressed', 'false');
+    view.addEventListener('click', () => selectSnippet(index));
+    const copy = make('button', 'Copy');
+    copy.setAttribute('aria-label', 'Copy ' + title);
+    copy.addEventListener('click', () => void copySnippet(index));
+    row.append(view, copy);
+    by('connect-options').append(row);
+  }
+  by('hub-url').addEventListener('input', () => selectSnippet(displaySnippet));
+  selectSnippet(0);
+  if (token) { saveToken(token); by('connection').textContent = 'Connecting…'; void refresh(); }
+  setInterval(refresh, 3500);
+})();
+</script>
+</body>
+</html>

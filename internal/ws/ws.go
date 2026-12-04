@@ -1,4 +1,4 @@
-// Package ws implements the RFC 6455 text transport used by LanMesh.
+// Package ws implements the RFC 6455 text transport used by Banyan.
 package ws
 
 import (

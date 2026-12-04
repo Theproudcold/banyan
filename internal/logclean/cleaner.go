@@ -23,6 +23,7 @@ type CleanResult struct {
 	ReturnedBytes   uint64
 	SavedBytes      uint64
 	TotalLines      int
+	Truncated       bool
 }
 
 func CleanAndSummarize(command string, raw []byte, maxBytes int) CleanResult {
@@ -105,6 +106,7 @@ func CleanReader(command string, raw io.Reader, maxBytes int) (CleanResult, erro
 	if !overflow && !clipped && full.Len() <= summaryBudget {
 		result.Summary = strings.TrimSpace(full.String())
 	} else {
+		result.Truncated = true
 		const omission = "… log truncated …"
 		if summaryBudget < len(omission)+3 {
 			result.Summary = Limit(full.String(), summaryBudget)

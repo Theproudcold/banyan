@@ -8,7 +8,7 @@ import (
 	"syscall"
 	"unsafe"
 
-	"lanmesh/internal/protocol"
+	"banyan/internal/protocol"
 )
 
 var (

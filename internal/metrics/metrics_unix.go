@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"lanmesh/internal/protocol"
+	"banyan/internal/protocol"
 )
 
 func sampleMemory() protocol.NodeMetrics {

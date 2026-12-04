@@ -1,0 +1,147 @@
+//go:build windows
+
+package procutil
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"unsafe"
+)
+
+var (
+	kernel32       = syscall.NewLazyDLL("kernel32.dll")
+	createJob      = kernel32.NewProc("CreateJobObjectW")
+	setJobInfo     = kernel32.NewProc("SetInformationJobObject")
+	assignJob      = kernel32.NewProc("AssignProcessToJobObject")
+	createSnapshot = kernel32.NewProc("CreateToolhelp32Snapshot")
+	threadFirst    = kernel32.NewProc("Thread32First")
+	threadNext     = kernel32.NewProc("Thread32Next")
+	openThread     = kernel32.NewProc("OpenThread")
+	resumeThread   = kernel32.NewProc("ResumeThread")
+)
+
+func Command(name string, args ...string) (*exec.Cmd, error) {
+	full, err := exec.LookPath(name)
+	if err != nil {
+		return nil, err
+	}
+	ext := strings.ToLower(filepath.Ext(full))
+	if ext != ".cmd" && ext != ".bat" {
+		return exec.Command(full, args...), nil
+	}
+	shell := filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
+	var parts []string
+	for _, value := range append([]string{full}, args...) {
+		if strings.ContainsAny(value, "\"%\r\n") {
+			return nil, fmt.Errorf("batch launcher arguments cannot contain quotes, percent signs or newlines")
+		}
+		parts = append(parts, `"`+value+`"`)
+	}
+	cmd := exec.Command(shell)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `"` + shell + `" /d /s /v:off /c "` + strings.Join(parts, " ") + `"`}
+	return cmd, nil
+}
+
+type jobLimits struct {
+	processTime, jobTime int64
+	flags                uint32
+	minWorkingSet        uintptr
+	maxWorkingSet        uintptr
+	activeLimit          uint32
+	affinity             uintptr
+	priority, scheduling uint32
+}
+
+type extendedJobLimits struct {
+	basic                    jobLimits
+	ioCounters               [6]uint64
+	processMemory, jobMemory uintptr
+	peakProcess, peakJob     uintptr
+}
+
+func start(cmd *exec.Cmd) (func(), error) {
+	const (
+		jobObjectExtendedLimitInformation = 9
+		killOnClose                       = 0x2000
+		processSetQuota                   = 0x0100
+		processTerminate                  = 0x0001
+		createSuspended                   = 0x0004
+	)
+	job, _, err := createJob.Call(0, 0)
+	if job == 0 {
+		return nil, err
+	}
+	closeJob := func() { _ = syscall.CloseHandle(syscall.Handle(job)) }
+	limits := extendedJobLimits{basic: jobLimits{flags: killOnClose}}
+	ok, _, err := setJobInfo.Call(job, jobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), unsafe.Sizeof(limits))
+	if ok == 0 {
+		closeJob()
+		return nil, err
+	}
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	// A launcher can spawn a child immediately. Assign the suspended process to
+	// the job before allowing its primary thread to run.
+	cmd.SysProcAttr.CreationFlags |= createSuspended
+	if err := cmd.Start(); err != nil {
+		closeJob()
+		return nil, err
+	}
+	child, err := syscall.OpenProcess(processSetQuota|processTerminate, false, uint32(cmd.Process.Pid))
+	if err == nil {
+		ok, _, err = assignJob.Call(job, uintptr(child))
+		_ = syscall.CloseHandle(child)
+		if ok != 0 {
+			err = resumePrimaryThread(uint32(cmd.Process.Pid))
+			if err == nil {
+				return closeJob, nil
+			}
+		}
+	}
+	closeJob()
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	return nil, fmt.Errorf("start command inside Windows job object: %w", err)
+}
+
+type threadEntry struct {
+	size, usage, id, ownerPID uint32
+	basePriority, delta       int32
+	flags                     uint32
+}
+
+func resumePrimaryThread(pid uint32) error {
+	const (
+		snapshotThreads     = 0x00000004
+		threadSuspendResume = 0x0002
+	)
+	snapshot, _, err := createSnapshot.Call(snapshotThreads, 0)
+	if syscall.Handle(snapshot) == syscall.InvalidHandle {
+		return err
+	}
+	defer syscall.CloseHandle(syscall.Handle(snapshot))
+	entry := threadEntry{size: uint32(unsafe.Sizeof(threadEntry{}))}
+	ok, _, err := threadFirst.Call(snapshot, uintptr(unsafe.Pointer(&entry)))
+	for ok != 0 {
+		if entry.ownerPID == pid {
+			thread, _, err := openThread.Call(threadSuspendResume, 0, uintptr(entry.id))
+			if thread == 0 {
+				return err
+			}
+			defer syscall.CloseHandle(syscall.Handle(thread))
+			previous, _, err := resumeThread.Call(thread)
+			if uint32(previous) == ^uint32(0) {
+				return err
+			}
+			return nil
+		}
+		entry.size = uint32(unsafe.Sizeof(entry))
+		ok, _, err = threadNext.Call(snapshot, uintptr(unsafe.Pointer(&entry)))
+	}
+	return fmt.Errorf("find primary thread for process %d: %w", pid, err)
+}

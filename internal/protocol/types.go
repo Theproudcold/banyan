@@ -3,6 +3,7 @@ package protocol
 
 import (
 	"encoding/json"
+	"errors"
 	"regexp"
 	"time"
 )
@@ -149,6 +150,7 @@ type JobResult struct {
 	DiffArtifactID    string               `json:"diff_artifact_id,omitempty"`
 	ChangedFiles      []string             `json:"changed_files,omitempty"`
 	Steps             []PipelineStepResult `json:"steps,omitempty"`
+	Plugin            *PluginOutput        `json:"plugin,omitempty"`
 	Sync              *SyncResponse        `json:"sync,omitempty"`
 }
 
@@ -220,9 +222,21 @@ type RemoteCodexRequest struct {
 	RepoPath   string           `json:"repo_path,omitempty"`
 	Prompt     string           `json:"prompt"`
 	TimeoutSec int              `json:"timeout_sec,omitempty"`
+	Sandbox    string           `json:"sandbox,omitempty"`
 	ExtraArgs  []string         `json:"extra_args,omitempty"`
 	Selector   ScheduleSelector `json:"selector,omitempty"`
 	Snapshot   *SyncPayload     `json:"snapshot,omitempty"`
+}
+
+func (request RemoteCodexRequest) SandboxMode() (string, error) {
+	switch request.Sandbox {
+	case "":
+		return "workspace-write", nil
+	case "workspace-write", "read-only", "danger-full-access":
+		return request.Sandbox, nil
+	default:
+		return "", errors.New("sandbox must be workspace-write, read-only or danger-full-access")
+	}
 }
 
 type ReadArtifactRequest struct {

@@ -1,3 +1,3 @@
-module lanmesh
+module banyan
 
 go 1.26

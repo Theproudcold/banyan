@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"lanmesh/internal/config"
-	"lanmesh/internal/protocol"
-	"lanmesh/internal/worker"
-	"lanmesh/internal/ws"
+	"banyan/internal/config"
+	"banyan/internal/protocol"
+	"banyan/internal/worker"
+	"banyan/internal/ws"
 )
 
 func TestSelectNodeGUIProtection(t *testing.T) {
@@ -114,7 +114,8 @@ func TestWorkerReconnectPersistsCommandAndResult(t *testing.T) {
 		t.Fatalf("unauthenticated status = %d", response.StatusCode)
 	}
 	var status Status
-	apiRequest(t, server, "", http.MethodGet, "/api/status?token="+cfg.Token, nil, http.StatusOK, &status)
+	apiRequest(t, server, "", http.MethodGet, "/api/status?token="+cfg.Token, nil, http.StatusUnauthorized, nil)
+	apiRequest(t, server, cfg.Token, http.MethodGet, "/api/status", nil, http.StatusOK, &status)
 	workerCfg := cfg
 	workerCfg.HubURL, workerCfg.NodeID, workerCfg.HeartbeatIntervalMS = server.URL, "reconnecting-worker", 50
 	client, err := worker.New(workerCfg)
@@ -159,7 +160,7 @@ func TestWorkerReconnectPersistsCommandAndResult(t *testing.T) {
 	var job protocol.JobRecord
 	apiRequest(t, server, cfg.Token, http.MethodPost, "/api/jobs/run", protocol.JobRequest{
 		Command: executable, Args: []string{"-test.run=^TestReconnectJobProcess$"},
-		Env: map[string]string{"LANMESH_TEST_GATE": gate},
+		Env: map[string]string{"BANYAN_TEST_GATE": gate},
 	}, http.StatusAccepted, &job)
 	artifact := filepath.Join(cfg.DataDir, "artifacts", job.JobID+".log")
 	waitUntil(t, "command running and writing logs", func() bool {
@@ -239,6 +240,7 @@ func TestHeartbeatTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mesh.workerTimeout = time.Second
 	server := httptest.NewServer(mesh)
 	defer server.Close()
 	defer mesh.Close()
@@ -248,7 +250,10 @@ func TestHeartbeatTimeout(t *testing.T) {
 	if conn, err := ws.Dial(ctx, address, nil); conn != nil || err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("expected WebSocket authorization rejection, got %v %v", conn, err)
 	}
-	conn, err := ws.Dial(ctx, address+"?token="+cfg.Token, nil)
+	if conn, err := ws.Dial(ctx, address+"?token="+cfg.Token, nil); conn != nil || err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("query token should not authorize a WebSocket, got %v %v", conn, err)
+	}
+	conn, err := ws.Dial(ctx, address, http.Header{"Authorization": {"Bearer " + cfg.Token}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,13 +270,35 @@ func TestHeartbeatTimeout(t *testing.T) {
 	if err := conn.WriteText(raw); err != nil {
 		t.Fatal(err)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(workerTimeout + 5*time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
 	ack, err := readEnvelope(conn)
 	if err != nil || ack.Type != protocol.RegisterAck {
 		t.Fatalf("register acknowledgement: %+v, %v", ack, err)
 	}
 	if !mesh.Status().Nodes[0].Online {
 		t.Fatal("node was not marked online")
+	}
+	firstSeen := mesh.Status().Nodes[0].LastSeen
+	time.Sleep(500 * time.Millisecond)
+	// A valid job frame must renew the lease even if heartbeats are delayed.
+	jobID := requestID()
+	message, err = protocol.NewEnvelope(protocol.JobAckMessage, jobID, node.NodeID, protocol.JobAck{JobID: jobID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err = json.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.WriteText(raw); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "job acknowledgement updates last seen", func() bool {
+		return mesh.Status().Nodes[0].LastSeen.After(firstSeen)
+	})
+	time.Sleep(time.Until(firstSeen.Add(mesh.workerTimeout + 100*time.Millisecond)))
+	if !mesh.Status().Nodes[0].Online {
+		t.Fatal("node expired at the original deadline despite the job frame")
 	}
 	if _, err := conn.ReadText(); err == nil {
 		t.Fatal("silent worker connection did not close")
@@ -282,7 +309,7 @@ func TestHeartbeatTimeout(t *testing.T) {
 }
 
 func TestReconnectJobProcess(t *testing.T) {
-	gate := os.Getenv("LANMESH_TEST_GATE")
+	gate := os.Getenv("BANYAN_TEST_GATE")
 	if gate == "" {
 		return
 	}
