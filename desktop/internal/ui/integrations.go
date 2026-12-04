@@ -9,6 +9,7 @@ import (
 	"banyan/desktop/internal/host"
 	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
+	"banyan/internal/protocol"
 	"github.com/egoist/mygo"
 	native "github.com/egoist/mygo/ui"
 )
@@ -37,6 +38,9 @@ func (a *App) plugins(c *native.Context, snap state.AppSnapshot) {
 	native.Grid(c).FillWidth().Columns(columns).Gap(theme.Space3).Children(func() {
 		a.integrationCard(c.Key(host.Antigravity), snap, host.Antigravity, "Antigravity", "json", iconPlugin)
 		a.integrationCard(c.Key(host.Codex), snap, host.Codex, "Codex", "toml", iconCodex)
+		a.integrationCard(c.Key(host.ClaudeCode), snap, host.ClaudeCode, "Claude Code", "json", iconCodex)
+		a.integrationCard(c.Key(host.GeminiCLI), snap, host.GeminiCLI, "Gemini CLI", "json", iconCodex)
+		a.integrationCard(c.Key(host.Cursor), snap, host.Cursor, "Cursor", "json", iconPlugin)
 	})
 }
 
@@ -136,7 +140,7 @@ func (a *App) pluginSettings(c *native.Context, snap state.AppSnapshot) {
 		native.Box(c).FillWidth().Height(1).Background(theme.Line)
 		native.Row(c.Key("doctor-actions")).Gap(theme.Space2).Wrap().AlignItems(native.Start).Children(func() {
 			native.Column(c).Grow(1).MinWidth(235).Children(func() {
-				label := fmt.Sprintf("运行环境详情 · %d/5 就绪", ready)
+				label := fmt.Sprintf("运行环境详情 · %d/%d 就绪", ready, len(snap.Doctor.Tools))
 				native.Collapsible(c.Key("doctor"), label, &view.doctorExpanded, func() {
 					native.Column(c).FillWidth().Gap(theme.Space2).Children(func() {
 						for _, tool := range snap.Doctor.Tools {
@@ -145,6 +149,34 @@ func (a *App) pluginSettings(c *native.Context, snap state.AppSnapshot) {
 								label, colors := toolStatus(tool.Status)
 								statusPill(c, label, colors)
 								muted(c, tool.Detail)
+							})
+						}
+						if len(snap.Doctor.Agents) > 0 {
+							text(c, "Agent").FontWeight(600)
+						}
+						for _, agent := range snap.Doctor.Agents {
+							native.Row(c.Key("agent:" + agent.Name)).Gap(theme.Space3).Wrap().AlignItems(native.Center).Children(func() {
+								text(c, agent.Name).Font(theme.Mono).Width(72)
+								switch agent.Status {
+								case protocol.AgentReady:
+									statusPill(c, "可用", good)
+								case protocol.AgentDegraded:
+									statusPill(c, "未就绪", caution)
+								default:
+									statusPill(c, "未找到", neutral)
+								}
+								auth := "认证状态未知"
+								switch agent.AuthStatus {
+								case protocol.AuthAuthenticated:
+									auth = "已检测到凭据"
+								case protocol.AuthUnauthenticated:
+									auth = "尚未认证"
+								}
+								detail := cmp.Or(agent.Detail, auth)
+								if agent.Detail != "" && agent.Detail != auth && agent.AuthStatus != protocol.AuthUnknown {
+									detail += " · " + auth
+								}
+								muted(c, detail)
 							})
 						}
 					})

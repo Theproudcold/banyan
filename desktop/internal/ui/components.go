@@ -48,17 +48,125 @@ func secondary(c *native.Context, label string, disabled bool) bool {
 
 var interaction = native.Animation{Duration: 150 * time.Millisecond, Ease: native.EaseInOut}
 
+type segmentIndicatorMatch struct{ key string }
+type tabIndicatorMatch struct{ key string }
+
+var tabContentTransition = native.ElementTransition{
+	Duration: 140 * time.Millisecond,
+	Ease:     native.EaseOut,
+	Enter:    &native.Motion{Y: 4, Opacity: 0},
+}
+
+func smoothSegmented(c *native.Context, key string, selected *int, label string, disabled bool, labels ...string) native.Element {
+	parts := native.SegmentedBase(c.Key(key), selected, len(labels))
+	return parts.Track.Background(theme.Inset).Radius(theme.Control).Padding(3).
+		Gap(2).AlignItems(native.Stretch).Label(label).Disabled(disabled).Children(func() {
+		for i, label := range labels {
+			on := i == *selected
+			segment := parts.Segment(i).Label(label).Padding(5, 11).MinHeight(28).Radius(theme.Control - 2)
+			styleTabLabel(segment, on)
+			if on {
+				// Keep the moving slider behind the other segments' labels too.
+				segment.ZIndex(-1)
+			}
+			segment.Children(func() {
+				if on {
+					native.Box(c).Absolute().Left(0).Right(0).Top(0).Bottom(0).ZIndex(-1).
+						Background(theme.Surface).Radius(theme.Control-2).Shadow(0, 1, 2, 0, theme.Shadow).
+						Transition(native.ElementTransition{Match: segmentIndicatorMatch{key}, Animation: &native.Snappy})
+				}
+				native.Text(c, label).FontSize(theme.Small).SingleLine()
+			})
+		}
+	})
+}
+
+func smoothTabs(c *native.Context, key string, selected *int, labels ...string) native.Element {
+	parts := native.TabsBase(c.Key(key), selected, len(labels))
+	return parts.List.Gap(theme.Space1).Draw(func(p *native.Painter, r native.Rect) {
+		p.Fill(native.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, theme.Line, 0)
+	}).Children(func() {
+		for i, label := range labels {
+			on := i == *selected
+			tab := parts.Tab(i).Label(label).Padding(6, theme.Space3).Radius(theme.Control).FocusRingOffset(-2)
+			styleTabLabel(tab, on)
+			tab.Children(func() {
+				if on {
+					native.Box(c).Absolute().Left(6).Right(6).Bottom(0).Height(2).
+						Radius(1).Background(theme.Forest).
+						Transition(native.ElementTransition{Match: tabIndicatorMatch{key}, Animation: &native.Snappy})
+				}
+				native.Text(c, label).FontSize(theme.Small).SingleLine()
+			})
+		}
+	})
+}
+
+func styleTabLabel(el native.Element, selected bool) {
+	color := theme.Muted
+	if !el.IsDisabled() {
+		el.Cursor(native.CursorPointer)
+		if el.Hovered() {
+			color = theme.Ink
+		}
+	}
+	if selected {
+		el.FontWeight(600)
+		color = theme.Trunk
+	}
+	el.TextColor(el.AnimateColor("text", color, interaction))
+}
+
+func ghostHover(button native.Element) {
+	background := native.Color{}
+	if !button.IsDisabled() {
+		button.Cursor(native.CursorPointer)
+		if button.Hovered() || button.Pressed() {
+			background = theme.Inset
+		}
+	}
+	button.Background(button.AnimateColor("background", background, interaction))
+}
+
+func ghostAction(c *native.Context, label string) bool {
+	button := native.ButtonBase(c).Label(label).MinHeight(32).Padding(5, theme.Space2).Radius(theme.Control)
+	ghostHover(button)
+	button.Children(func() {
+		native.Text(c, label).SingleLine().FontSize(theme.Small).FontWeight(550).TextColor(theme.Trunk)
+	})
+	return button.Clicked()
+}
+
+type metaField struct{ label, value string }
+
+func metaStrip(c *native.Context, fields ...metaField) {
+	native.Grid(c).FillWidth().Columns(2).Gap(theme.Space3).Children(func() {
+		for _, field := range fields {
+			native.Column(c.Key(field.label)).MinWidth(0).Gap(2).Children(func() {
+				muted(c, field.label).FontSize(13)
+				text(c, field.value).FontSize(theme.Small).TextColor(theme.Ink).FontWeight(600).Selectable()
+			})
+		}
+	})
+	native.Divider(c).Background(theme.Line)
+}
+
+func rowTitleColor(selected bool) native.Color {
+	if selected {
+		return theme.Trunk
+	}
+	return theme.Ink
+}
+
 func hoverSurface(el native.Element, background, border native.Color, selected, disabled bool) {
-	ink := theme.Ink
 	switch {
 	case selected:
 		background, border = theme.SageTint, theme.Forest
-		ink = theme.Trunk
 	case el.Hovered() && !disabled:
 		background, border = theme.SurfaceHover, theme.BorderHover
 	}
 	el.Background(el.AnimateColor("background", background, interaction)).
-		Border(1, el.AnimateColor("border", border, interaction)).TextColor(ink)
+		Border(1, el.AnimateColor("border", border, interaction)).TextColor(rowTitleColor(selected))
 }
 
 func rowButton(c *native.Context, label string, disabled bool) native.Element {
@@ -70,9 +178,35 @@ func rowButton(c *native.Context, label string, disabled bool) native.Element {
 	return row
 }
 
+func taskListEntry(c *native.Context, label string, selected bool) native.Element {
+	// Checked exposes selection to accessibility without applying MyGo's accent palette.
+	entry := rowButton(c, label, false).MinHeight(64).Padding(10, theme.Space3).Checked(selected)
+	background := native.Color{}
+	switch {
+	case selected:
+		background = theme.SageTint
+		entry.DrawOver(func(p *native.Painter, r native.Rect) {
+			p.Fill(native.Rect{X: r.X + 2, Y: r.Y + 12, W: 3, H: r.H - 24}, theme.Forest, 1.5)
+		})
+	case entry.Hovered():
+		background = theme.Inset
+	}
+	return entry.Background(entry.AnimateColor("background", background, interaction)).TextColor(rowTitleColor(selected))
+}
+
+func taskListRows(c *native.Context, key any, scroll bool, build func()) {
+	if scroll {
+		native.Scroll(c.Key(key)).Grow(1).FillWidth().MinHeight(0).ScrollbarInsets(4, 0, 4, 0).Children(func() {
+			native.Column(c).FillWidth().Gap(theme.Space1).Padding(0, 12, 0, 0).Children(build)
+		})
+		return
+	}
+	native.Column(c).FillWidth().Gap(theme.Space1).Children(build)
+}
+
 func action(c *native.Context, label string, icon *native.SVG, prominent, disabled bool) bool {
 	button := native.ButtonBase(c).Role(native.RoleButton).Label(label).Disabled(disabled).
-		MinHeight(34).Padding(5, theme.Space3).Gap(6).Radius(theme.Control)
+		Shrink(0).MinHeight(34).Padding(5, theme.Space3).Gap(6).Radius(theme.Control)
 	bg, fg, border := theme.Inset, theme.Ink, theme.Line
 	if prominent {
 		bg, fg, border = theme.Forest, theme.Surface, theme.Forest
@@ -131,27 +265,32 @@ func badge(c *native.Context, label string, colors tone) {
 		Background(colors.background).Padding(3, 8).Radius(theme.Badge)
 }
 
-func statusPill(c *native.Context, label string, colors tone) {
-	native.Row(c).Gap(6).AlignItems(native.Center).Shrink(0).Padding(3, 8).
-		Background(colors.background).Radius(theme.Badge).Children(func() {
+func statusDot(c *native.Context, label string, colors tone) native.Element {
+	return native.Row(c).Gap(6).AlignItems(native.Center).Shrink(0).Children(func() {
 		native.Box(c).Size(6, 6).Shrink(0).Radius(3).Background(colors.foreground)
 		native.Text(c, label).FontSize(13).FontWeight(550).TextColor(colors.foreground)
 	})
+}
+
+func statusPill(c *native.Context, label string, colors tone) {
+	statusDot(c, label, colors).Padding(3, 8).Background(colors.background).Radius(theme.Badge)
 }
 
 func taskPager(c *native.Context, offset, total, size int, connected bool, page func(int)) {
 	if total <= size && offset == 0 {
 		return
 	}
-	native.Row(c).Gap(theme.Space1).Wrap().Children(func() {
-		if secondary(c, "上一页", offset == 0 || !connected) {
-			page(offset - size)
-		}
-		if secondary(c, "下一页", offset+size >= total || !connected) {
-			page(offset + size)
-		}
+	native.Column(c).Shrink(0).Gap(theme.Space2).Children(func() {
+		native.Row(c).Gap(theme.Space1).Wrap().Children(func() {
+			if secondary(c, "上一页", offset == 0 || !connected) {
+				page(offset - size)
+			}
+			if secondary(c, "下一页", offset+size >= total || !connected) {
+				page(offset + size)
+			}
+		})
+		muted(c, fmt.Sprintf("第 %d 页 · 共 %d 项", offset/size+1, total))
 	})
-	muted(c, fmt.Sprintf("第 %d 页 · 共 %d 项", offset/size+1, total))
 }
 
 func banner(c *native.Context, message string, colors tone) {
@@ -269,9 +408,13 @@ func (a *App) copiedRecently(c *native.Context, id string) bool {
 }
 
 func (a *App) copyAction(c *native.Context, id, label string, disabled bool) bool {
-	icon := iconCopy
-	if a.copiedRecently(c, id) {
-		label, icon = "已复制", iconCheck
-	}
+	label, icon := a.copyFeedback(c, id, label)
 	return action(c.Key(id), label, icon, false, disabled)
+}
+
+func (a *App) copyFeedback(c *native.Context, id, label string) (string, *native.SVG) {
+	if a.copiedRecently(c, id) {
+		return "已复制", iconCheck
+	}
+	return label, iconCopy
 }

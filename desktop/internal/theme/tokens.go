@@ -59,5 +59,11 @@ func Native() *native.Theme {
 	t.Danger, t.Warning, t.Success = Red, Amber, Forest
 	t.Inverse, t.InverseText = Trunk, Surface
 	t.Font, t.FontSize, t.Radius, t.Spacing = Sans, Body, Control, Space1
+	t.ScrollbarStyle = native.ScrollbarStyle{
+		TrackWidth: 8, ThumbWidth: 4, MinLength: 28,
+		Thumb:  native.Color{R: 92, G: 105, B: 95, A: 72},
+		Hover:  native.Color{R: 92, G: 105, B: 95, A: 128},
+		Active: native.Color{R: 31, G: 107, B: 72, A: 165},
+	}
 	return t
 }

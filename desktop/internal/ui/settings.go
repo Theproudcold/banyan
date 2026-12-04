@@ -2,6 +2,8 @@ package ui
 
 import (
 	"cmp"
+	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"banyan/desktop/internal/host"
 	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
+	"banyan/internal/config"
 	native "github.com/egoist/mygo/ui"
 )
 
@@ -16,15 +19,112 @@ type settingsForm struct {
 	name, workspace, concurrency, cpu, memory, codex, codexArgs string
 	saving, advanced, testing                                   bool
 	error                                                       string
+	agent                                                       string
+	agents                                                      map[string]*agentSettingsForm
+}
+
+type agentSettingsForm struct {
+	bin, args, mode string
+}
+
+var agentModes = []choice{{"", "自动探测"}, {"enabled", "强制启用"}, {"disabled", "禁用"}}
+
+func agentMode(enabled *bool) string {
+	switch {
+	case enabled == nil:
+		return ""
+	case *enabled:
+		return "enabled"
+	default:
+		return "disabled"
+	}
 }
 
 func newSettingsForm(snap state.AppSnapshot) settingsForm {
 	cfg := snap.Settings
-	return settingsForm{
+	form := settingsForm{
 		name: cfg.NodeName, workspace: cfg.WorkspaceRoot, codex: cfg.CodexBin, codexArgs: strings.Join(cfg.CodexArgs, "\n"),
 		concurrency: strconv.Itoa(cfg.MaxConcurrentJobs), cpu: strconv.FormatFloat(cfg.WorkstationMaxCPU, 'f', -1, 64),
 		memory: strconv.FormatUint(cfg.WorkstationMinFreeMemMB, 10),
+		agent:  "claude", agents: make(map[string]*agentSettingsForm),
 	}
+	for name, entry := range cfg.Agents {
+		form.agents[name] = &agentSettingsForm{bin: entry.Bin, args: strings.Join(entry.Args, "\n"), mode: agentMode(entry.Enabled)}
+	}
+	if form.agents["codex"] == nil {
+		form.agents["codex"] = &agentSettingsForm{}
+	}
+	return form
+}
+
+func (form *settingsForm) agentSettings(c *native.Context, snap state.AppSnapshot) {
+	subheading(c, "多 Agent 配置")
+	choices := make([]choice, 0, len(builtinAgentNames)+len(snap.Settings.Agents))
+	for _, name := range builtinAgentNames[1:] {
+		choices = append(choices, choice{name, name})
+	}
+	choices = append(choices, choice{"codex", "codex"})
+	for _, name := range slices.Sorted(maps.Keys(snap.Settings.Agents)) {
+		if !slices.Contains(builtinAgentNames, name) {
+			choices = append(choices, choice{name, name})
+		}
+	}
+	text(c, "Agent")
+	if name, changed := selectValue(c, "配置 Agent", form.agent, choices, snap.Busy); changed {
+		form.agent = name
+	}
+	fields := form.agents[form.agent]
+	if fields == nil {
+		fields = &agentSettingsForm{}
+		form.agents[form.agent] = fields
+	}
+	native.Column(c.Key(form.agent)).FillWidth().Gap(theme.Space2).Children(func() {
+		text(c, "启用方式")
+		if mode, changed := selectValue(c, "启用方式", fields.mode, agentModes, snap.Busy); changed {
+			fields.mode = mode
+		}
+		bin, args := &fields.bin, &fields.args
+		if form.agent == "codex" {
+			bin, args = &form.codex, &form.codexArgs
+		}
+		formText(c, "可执行文件（留空使用默认）", bin, snap.Busy)
+		formArea(c, "默认参数（每行一项）", args, 88, snap.Busy)
+	})
+}
+
+func (form *settingsForm) agentConfigs(previous host.CoreSettings) map[string]config.AgentConfig {
+	agents := maps.Clone(previous.Agents)
+	for name, fields := range form.agents {
+		original := previous.Agents[name]
+		entry := original
+		if fields.mode != agentMode(entry.Enabled) {
+			entry.Enabled = nil
+			if fields.mode != "" {
+				enabled := fields.mode == "enabled"
+				entry.Enabled = &enabled
+			}
+		}
+		bin, args := fields.bin, fields.args
+		oldBin, oldArgs := original.Bin, original.Args
+		if name == "codex" {
+			bin, args = form.codex, form.codexArgs
+			oldBin, oldArgs = previous.CodexBin, previous.CodexArgs
+		}
+		if bin != oldBin {
+			entry.Bin = strings.TrimSpace(bin)
+		}
+		if args != strings.Join(oldArgs, "\n") {
+			// Empty args explicitly clear the previous default arguments.
+			entry.Args = append([]string{}, argumentLines(args)...)
+		}
+		if !reflect.DeepEqual(entry, original) {
+			if agents == nil {
+				agents = make(map[string]config.AgentConfig)
+			}
+			agents[name] = entry
+		}
+	}
+	return agents
 }
 
 func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
@@ -32,9 +132,9 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 	if form.saving && !snap.Busy {
 		form.saving = false
 		if !snap.Notice.Error {
-			advanced := form.advanced
+			advanced, agent := form.advanced, form.agent
 			*form = newSettingsForm(snap)
-			form.advanced = advanced
+			form.advanced, form.agent = advanced, agent
 		}
 	}
 	heading(c, "设置")
@@ -111,6 +211,8 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 				muted(c, "工作站的 CPU 和内存填 0 时分别使用 55% 和 4096 MB。")
 				formText(c, "Codex 可执行文件", &form.codex, snap.Busy)
 				formArea(c, "Codex 默认参数（每行一项）", &form.codexArgs, 88, snap.Busy)
+				native.Box(c).FillWidth().Height(1).Background(theme.Line)
+				form.agentSettings(c.Key("agent-settings"), snap)
 			})
 		})
 		banner(c, form.error, bad)
@@ -167,6 +269,7 @@ func (a *App) saveSettings(snap state.AppSnapshot) {
 	core := host.CoreSettings{
 		NodeName: strings.TrimSpace(form.name), WorkspaceRoot: strings.TrimSpace(form.workspace), CodexBin: strings.TrimSpace(form.codex),
 		MaxConcurrentJobs: concurrency, WorkstationMaxCPU: cpu, WorkstationMinFreeMemMB: memory, CodexArgs: args,
+		Agents: form.agentConfigs(snap.Settings),
 	}
 	prefs := snap.Prefs
 	settings := state.FullSettings{CoreSettings: core, StartOnLogin: prefs.StartOnLogin, StartMinimized: prefs.StartMinimized, CloseToTray: prefs.CloseToTray}
@@ -177,7 +280,7 @@ func (a *App) saveSettings(snap state.AppSnapshot) {
 	changed := core.NodeName != snap.Settings.NodeName || core.WorkspaceRoot != snap.Settings.WorkspaceRoot ||
 		core.CodexBin != snap.Settings.CodexBin || core.MaxConcurrentJobs != snap.Settings.MaxConcurrentJobs ||
 		core.WorkstationMaxCPU != snap.Settings.WorkstationMaxCPU || core.WorkstationMinFreeMemMB != snap.Settings.WorkstationMinFreeMemMB ||
-		!slices.Equal(core.CodexArgs, snap.Settings.CodexArgs)
+		!slices.Equal(core.CodexArgs, snap.Settings.CodexArgs) || !reflect.DeepEqual(core.Agents, snap.Settings.Agents)
 	local, _ := snap.LocalNode()
 	if changed && snap.Runtime.WorkerRunning && (local.Metrics.ActiveJobs > 0 || local.Metrics.GUIBusy) {
 		a.confirm("保存执行设置", "执行设置变更会重载本机节点，正在本机执行的任务会收到取消请求。", "保存执行设置", save)

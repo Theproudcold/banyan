@@ -44,8 +44,16 @@ type App struct {
 	settings                                 settingsForm
 	tasks                                    tasksView
 	integrations                             integrationsView
-	pairOpen, pairCommand                    bool
+	pairOpen                                 bool
+	pairTab                                  int
+	deviceTab                                int
+	sshForm                                  *sshHostForm
+	sshLogOpen, sshRemoveOpen                bool
+	sshLogID, sshRemoveID                    string
+	sshCleanupRemote                         bool
+	sshLogPane                               codePane
 	pairAddress                              string
+	pairCommandPane                          codePane
 	confirmOpen                              bool
 	confirmTitle, confirmBody, confirmButton string
 	confirmAction                            func()
@@ -177,7 +185,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 	if width < 980 {
 		navWidth = 164
 	}
-	if !a.confirmOpen && !a.pairOpen && !a.tasks.form.open {
+	if !a.confirmOpen && !a.pairOpen && !a.tasks.form.open && !a.sshLogOpen && !a.sshRemoveOpen {
 		for _, item := range navigation {
 			if c.Shortcut(native.Cmd, item.key) {
 				a.navigate(item.page, snap)
@@ -196,18 +204,19 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 			native.Box(c).Height(theme.Space1)
 			for _, item := range navigation {
 				selected := a.page == item.page
-				button := rowButton(c.Key(item.page), string(item.page), false).MinHeight(42).Gap(theme.Space2).Selected(selected)
-				bg, ink, accent := theme.SidebarBg, theme.Muted, theme.SidebarBg
-				if selected {
-					bg, ink, accent = theme.SageTint, theme.Trunk, theme.Forest
-				} else if button.Hovered() {
-					bg, ink = theme.SurfaceHover, theme.Ink
+				button := rowButton(c.Key(item.page), string(item.page), false).MinHeight(42).Gap(theme.Space2).Checked(selected)
+				bg, ink, accent := theme.SidebarBg, rowTitleColor(selected), theme.SidebarBg
+				switch {
+				case selected:
+					bg, accent = theme.SageTint, theme.Forest
+				case button.Hovered():
+					bg = theme.SurfaceHover
 					accent = bg
 				}
 				button.Background(button.AnimateColor("nav", bg, interaction)).TextColor(ink).Children(func() {
 					native.Box(c).Width(3).Height(24).Shrink(0).Radius(2).Background(accent)
 					native.Icon(c, item.icon).Size(16, 16).Shrink(0)
-					native.Text(c, string(item.page)).FontSize(theme.Small).FontWeight(550).Shrink(0)
+					native.Text(c, string(item.page)).TextColor(ink).FontSize(theme.Small).FontWeight(550).Shrink(0)
 					native.Box(c).Grow(1).MinWidth(0)
 					var count int
 					switch item.page {
@@ -262,9 +271,21 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 		native.Box(c).Width(1).FillHeight().Shrink(0).Background(theme.Line)
 		native.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
 			native.Box(c.Key("window-drag")).FillWidth().Height(dragHeight).Shrink(0).DragWindow()
-			native.Scroll(c.Key(a.page)).Grow(1).FillWidth().MinWidth(0).Children(func() {
-				native.Column(c).FillWidth().MaxWidth(theme.ContentMax).AlignSelf(native.Center).
-					Padding(contentTop, 24, 24, 24).Gap(theme.Space4).Children(func() {
+			pageContainer := native.Scroll
+			if a.page == jobsPage {
+				pageContainer = native.Column
+			}
+			pageBody := pageContainer(c.Key(a.page)).Grow(1).FillWidth().MinWidth(0)
+			if a.page == jobsPage {
+				pageBody.MinHeight(0)
+			}
+			pageBody.Children(func() {
+				content := native.Column(c).FillWidth().MaxWidth(theme.ContentMax).AlignSelf(native.Center).
+					Padding(contentTop, 24, 24, 24).Gap(theme.Space4)
+				if a.page == jobsPage {
+					content.Grow(1).MinHeight(0).Padding(contentTop, 24, 16, 24).Gap(theme.Space3)
+				}
+				content.Children(func() {
 					if snap.ConnectionError != "" {
 						if snap.AuthFailed {
 							native.Row(c.Key("reconnect")).FillWidth().Gap(theme.Space2).AlignItems(native.Center).
@@ -307,6 +328,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 		})
 	})
 	a.pairDialog(c, snap)
+	a.sshHostDialogs(c, snap)
 	if a.page == jobsPage {
 		a.newTaskDialog(c, snap)
 	}
@@ -366,6 +388,8 @@ func jobKind(kind string) string {
 		return "流水线"
 	case protocol.RemoteCodex:
 		return "远程 Codex"
+	case protocol.RemoteAgent:
+		return "远程 Agent"
 	case protocol.PluginJob:
 		return "插件任务"
 	case protocol.SyncRepoJob:
@@ -449,7 +473,7 @@ func (a *App) beginExit() {
 	a.exit()
 }
 
-func remainingText(until time.Time) string {
-	seconds := max(0, int(time.Until(until).Seconds()+0.999))
+func remainingText(remaining time.Duration) string {
+	seconds := max(0, int((remaining+time.Second-time.Nanosecond)/time.Second))
 	return fmt.Sprintf("%02d:%02d", seconds/60, seconds%60)
 }

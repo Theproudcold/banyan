@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,9 +20,11 @@ type taskStep struct {
 
 type taskForm struct {
 	open, overlay, uncertain, advanced                bool
+	agentOverlay, agentChosen                         bool
 	kind, target                                      string
+	agent, model                                      string
 	command, args, dir, capabilities                  string
-	pipelineRepo, codexRepo, prompt, sandbox, timeout string
+	pipelineRepo, agentRepo, prompt, sandbox, timeout string
 	steps                                             []taskStep
 	nextStep                                          int
 	submitted, reply                                  uint64
@@ -30,7 +33,7 @@ type taskForm struct {
 
 func newTaskForm() taskForm {
 	return taskForm{
-		open: true, kind: protocol.RemoteCodex, sandbox: "workspace-write", timeout: "600",
+		open: true, kind: protocol.RemoteAgent, agent: "codex", sandbox: "workspace-write", timeout: "600",
 		steps: []taskStep{{id: 1}}, nextStep: 2,
 	}
 }
@@ -52,7 +55,47 @@ var sandboxes = []choice{
 	{"workspace-write", "仅工作区可写"}, {"read-only", "只读"}, {"danger-full-access", "完全权限"},
 }
 
-var taskKinds = []string{protocol.RemoteCodex, protocol.Pipeline, protocol.Command}
+var taskKinds = []string{protocol.RemoteAgent, protocol.Pipeline, protocol.Command}
+
+var builtinAgentNames = []string{"codex", "claude", "gemini", "opencode", "aider", "qwen", "kimi"}
+
+var taskAgentName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+func taskAgentChoices(nodes []state.Node, target string) (options []choice, defaultAgent string) {
+	statuses := make(map[string]string)
+	for _, node := range nodes {
+		if !node.Online || target != "" && node.ID != target {
+			continue
+		}
+		for _, agent := range node.Agents {
+			if agent.Name == "" || statuses[agent.Name] == protocol.AgentReady {
+				continue
+			}
+			switch agent.Status {
+			case protocol.AgentReady:
+				options = append(options, choice{agent.Name, agent.Name})
+				statuses[agent.Name] = protocol.AgentReady
+			case protocol.AgentDegraded:
+				statuses[agent.Name] = protocol.AgentDegraded
+			}
+		}
+	}
+	defaultAgent = "codex"
+	if len(options) > 0 {
+		defaultAgent = options[0].value
+	}
+	for _, name := range builtinAgentNames {
+		switch statuses[name] {
+		case protocol.AgentReady:
+			continue
+		case protocol.AgentDegraded:
+			options = append(options, choice{name, name + " · 未就绪"})
+		default:
+			options = append(options, choice{name, name + " · 未检测到"})
+		}
+	}
+	return options, defaultAgent
+}
 
 func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 	form := &a.tasks.form
@@ -61,8 +104,7 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 		native.Column(c).Width(min(640, width-64)).Gap(theme.Space3).Children(func() {
 			subheading(c, "新建任务")
 			kind := max(0, slices.Index(taskKinds, form.kind))
-			if native.Segmented(c.Key("task-kind"), &kind, "远程 Codex", "流水线", "单条命令（调试）").
-				Label("任务类型").Disabled(snap.Submitting).Changed() {
+			if smoothSegmented(c, "task-kind", &kind, "任务类型", snap.Submitting, "远程 Agent", "流水线", "单条命令（调试）").Changed() {
 				form.kind = taskKinds[kind]
 			}
 			banner(c, form.error, bad)
@@ -78,8 +120,21 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 							a.taskRepository(c, snap, &form.pipelineRepo)
 							native.Checkbox(c, &form.overlay, "带上未提交改动").Disabled(snap.Submitting)
 							a.pipelineSteps(c, snap)
-						case protocol.RemoteCodex:
-							a.taskRepository(c, snap, &form.codexRepo)
+						case protocol.RemoteAgent:
+							agents, defaultAgent := taskAgentChoices(snap.Nodes, form.target)
+							if !form.agentChosen {
+								form.agent = defaultAgent
+							}
+							if !slices.ContainsFunc(agents, func(option choice) bool { return option.value == form.agent }) {
+								agents = append(agents, choice{form.agent, form.agent + " · 未检测到"})
+							}
+							text(c, "Agent")
+							if agent, changed := selectValue(c, "Agent", form.agent, agents, snap.Submitting); changed {
+								form.agent, form.agentChosen = agent, true
+							}
+							formText(c, "模型（可选）", &form.model, snap.Submitting)
+							a.taskRepository(c, snap, &form.agentRepo)
+							native.Checkbox(c, &form.agentOverlay, "带上未提交改动").Disabled(snap.Submitting)
 							formArea(c, "任务说明", &form.prompt, 124, snap.Submitting)
 							text(c, "沙箱模式")
 							if sandbox, changed := selectValue(c, "沙箱模式", form.sandbox, sandboxes, snap.Submitting); changed {
@@ -200,8 +255,17 @@ func (a *App) submitTask(snap state.AppSnapshot) {
 			steps[i] = protocol.PipelineStep{Name: strings.TrimSpace(step.name), Command: command, Args: argumentLines(step.args)}
 		}
 		a.store.SubmitPipeline(protocol.PipelineRequest{RepoPath: repo, IncludeOverlay: form.overlay, Selector: selector, Steps: steps})
-	case protocol.RemoteCodex:
-		repo, prompt := strings.TrimSpace(form.codexRepo), strings.TrimSpace(form.prompt)
+	case protocol.RemoteAgent:
+		agent := strings.TrimSpace(form.agent)
+		if agent == "" {
+			form.error = "请选择 Agent"
+			return
+		}
+		if !taskAgentName.MatchString(agent) || strings.Contains(agent, "..") {
+			form.error = "Agent 名称无效"
+			return
+		}
+		repo, prompt := strings.TrimSpace(form.agentRepo), strings.TrimSpace(form.prompt)
 		if repo == "" || prompt == "" {
 			form.error = "请填写主机上的仓库路径和任务说明"
 			return
@@ -211,7 +275,8 @@ func (a *App) submitTask(snap state.AppSnapshot) {
 			form.error = "超时秒数须在 1 到 86400 之间"
 			return
 		}
-		a.store.SubmitCodex(protocol.RemoteCodexRequest{RepoPath: repo, Prompt: prompt, TimeoutSec: timeout, Sandbox: form.sandbox, Selector: selector})
+		a.store.SubmitAgent(protocol.RemoteAgentRequest{Agent: agent, RepoPath: repo, IncludeOverlay: form.agentOverlay, Prompt: prompt,
+			Model: strings.TrimSpace(form.model), TimeoutSec: timeout, Sandbox: form.sandbox, Selector: selector})
 	default:
 		command := strings.TrimSpace(form.command)
 		if command == "" {

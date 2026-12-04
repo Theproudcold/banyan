@@ -39,6 +39,9 @@ func sessionSource(session protocol.SessionSummary) string {
 
 func sessionTitle(session protocol.SessionSummary) string {
 	title := session.Title
+	if !session.Explicit && session.ClientName != "" {
+		title = strings.TrimPrefix(title, session.ClientName+" · ")
+	}
 	if !session.Explicit && session.LatestKind != "" {
 		kind := jobKind(session.LatestKind)
 		if title == session.LatestKind {
@@ -61,7 +64,7 @@ func taskTime(t time.Time, format string) string {
 	return t.Local().Format(format)
 }
 
-func (a *App) sessionList(c *native.Context, snap state.AppSnapshot, height float32) {
+func (a *App) sessionList(c *native.Context, snap state.AppSnapshot, scroll bool) {
 	sessions := snap.Sessions
 	query := strings.ToLower(strings.TrimSpace(a.tasks.query))
 	if query != "" {
@@ -77,7 +80,7 @@ func (a *App) sessionList(c *native.Context, snap state.AppSnapshot, height floa
 			}
 		}
 	}
-	card(c).FillWidth().Padding(theme.Space2).Children(func() {
+	taskListRows(c, snap.SessionFilter, scroll, func() {
 		if len(sessions) == 0 {
 			switch {
 			case query != "" && len(snap.Sessions) > 0:
@@ -91,58 +94,52 @@ func (a *App) sessionList(c *native.Context, snap state.AppSnapshot, height floa
 			}
 			return
 		}
-		native.Scroll(c.Key(snap.SessionFilter)).FillWidth().Height(min(height, float32(len(sessions))*80)).Children(func() {
-			native.Column(c).FillWidth().Gap(theme.Space1).Children(func() {
-				entries := make([]native.Element, 0, len(sessions))
-				focus := -1
-				for i, session := range sessions {
-					title := sessionTitle(session)
-					label, colors := jobStatus(session.Status)
-					selected := session.SessionID == snap.SelectedSessionID
-					entry := rowButton(c.Key(session.SessionID), title+"，"+label, false).
-						Height(75).Padding(theme.Space2).Gap(theme.Space2).Selected(selected)
-					hoverSurface(entry, theme.Surface, theme.Line, selected, false)
-					entry.Children(func() {
-						native.Box(c).Width(3).Height(41).Shrink(0).Radius(2).Background(colors.foreground)
-						native.Column(c).Grow(1).MinWidth(0).Children(func() {
-							native.Row(c).Gap(5).AlignItems(native.Center).Children(func() {
-								native.Text(c, title).FontSize(theme.Small).FontWeight(650).Grow(1).MinWidth(0).MaxLines(1)
-								statusPill(c, label, colors)
-							})
-							meta := fmt.Sprintf("%s · %d 次调用 · %s", sessionSource(session), session.JobCount, taskTime(session.UpdatedAt, "01-02 15:04"))
-							muted(c, meta).MaxLines(1)
-							var artifacts []string
-							if session.DiffCount > 0 {
-								artifacts = append(artifacts, fmt.Sprintf("%d 份变更", session.DiffCount))
-							}
-							if session.ImageCount > 0 {
-								artifacts = append(artifacts, fmt.Sprintf("%d 张截图", session.ImageCount))
-							}
-							if len(artifacts) > 0 {
-								muted(c, strings.Join(artifacts, " · ")).MaxLines(1)
-							}
-						})
+		entries := make([]native.Element, 0, len(sessions))
+		focus := -1
+		for i, session := range sessions {
+			title := sessionTitle(session)
+			label, colors := jobStatus(session.Status)
+			selected := session.SessionID == snap.SelectedSessionID
+			entry := taskListEntry(c.Key(session.SessionID), title+"，"+label, selected)
+			entry.Children(func() {
+				native.Column(c).Grow(1).MinWidth(0).Children(func() {
+					native.Row(c).Gap(5).AlignItems(native.Center).Children(func() {
+						native.Text(c, title).TextColor(rowTitleColor(selected)).
+							FontSize(theme.Small).FontWeight(650).Grow(1).MinWidth(0).MaxLines(1)
+						statusDot(c, label, colors)
 					})
-					entries = append(entries, entry)
-					if entry.Shortcut(0, native.KeyUp) {
-						focus = max(0, i-1)
+					meta := fmt.Sprintf("%s · %d 次调用 · %s", sessionSource(session), session.JobCount, taskTime(session.UpdatedAt, "01-02 15:04"))
+					muted(c, meta).MaxLines(1)
+					var artifacts []string
+					if session.DiffCount > 0 {
+						artifacts = append(artifacts, fmt.Sprintf("%d 份变更", session.DiffCount))
 					}
-					if entry.Shortcut(0, native.KeyDown) {
-						focus = min(len(sessions)-1, i+1)
+					if session.ImageCount > 0 {
+						artifacts = append(artifacts, fmt.Sprintf("%d 张截图", session.ImageCount))
 					}
-					if entry.Clicked() {
-						a.tasks.narrowDetail = true
-						a.store.SelectSession(session.SessionID)
-						c.Invalidate()
+					if len(artifacts) > 0 {
+						muted(c, strings.Join(artifacts, " · ")).MaxLines(1)
 					}
-				}
-				if focus >= 0 {
-					entries[focus].Focus()
-					a.store.SelectSession(sessions[focus].SessionID)
-					c.Invalidate()
-				}
+				})
 			})
-		})
+			entries = append(entries, entry)
+			if entry.Shortcut(0, native.KeyUp) {
+				focus = max(0, i-1)
+			}
+			if entry.Shortcut(0, native.KeyDown) {
+				focus = min(len(sessions)-1, i+1)
+			}
+			if entry.Clicked() {
+				a.tasks.narrowDetail = true
+				a.store.SelectSession(session.SessionID)
+				c.Invalidate()
+			}
+		}
+		if focus >= 0 {
+			entries[focus].Focus()
+			a.store.SelectSession(sessions[focus].SessionID)
+			c.Invalidate()
+		}
 	})
 	taskPager(c, snap.SessionsOffset, snap.SessionsTotal, state.SessionsPerPage, snap.Connection == state.Connected, a.store.SessionPage)
 }
@@ -152,7 +149,7 @@ func canStopCall(job protocol.JobRecord) bool {
 }
 
 func (a *App) sessionDetail(c *native.Context, snap state.AppSnapshot) {
-	card(c.Key(snap.SelectedSessionID)).FillWidth().MinWidth(0).Children(func() {
+	card(c.Key(snap.SelectedSessionID)).FillWidth().MinWidth(0).Gap(theme.Space2).Children(func() {
 		session := snap.SelectedSession
 		banner(c, snap.SelectedSessionError, caution)
 		if session == nil {
@@ -177,18 +174,18 @@ func (a *App) sessionDetail(c *native.Context, snap state.AppSnapshot) {
 		for _, id := range session.NodeIDs {
 			devices = append(devices, nodeName(snap, id))
 		}
-		if len(devices) != 0 {
-			muted(c, sessionSource(session.SessionSummary)+" · "+strings.Join(devices, "、"))
-		} else {
-			muted(c, sessionSource(session.SessionSummary))
+		subtitle := []string{sessionSource(session.SessionSummary)}
+		if len(devices) > 0 {
+			subtitle = append(subtitle, strings.Join(devices, "、"))
 		}
 		if session.Workspace != "" {
-			muted(c, "工作区  "+session.Workspace).Selectable()
+			subtitle = append(subtitle, "工作区 "+session.Workspace)
 		}
-		native.Tabs(c.Key("session-tabs"), &a.tasks.sessionTab, "概览",
+		muted(c, strings.Join(subtitle, " · ")).Selectable()
+		smoothTabs(c, "session-tabs", &a.tasks.sessionTab, "概览",
 			countedTab("变更 Diff", session.DiffCount), countedTab("截图原图", session.ImageCount),
 			fmt.Sprintf("执行明细 (%d)", session.JobCount)).FillWidth()
-		native.Column(c.Key(a.tasks.sessionTab)).FillWidth().MinWidth(0).Gap(theme.Space2).Children(func() {
+		native.Column(c.Key(a.tasks.sessionTab)).FillWidth().MinWidth(0).Gap(theme.Space2).Transition(tabContentTransition).Children(func() {
 			switch a.tasks.sessionTab {
 			case sessionDiffTab:
 				a.sessionDiff(c, snap, session.Jobs)
@@ -211,11 +208,13 @@ func countedTab(label string, count int) string {
 }
 
 func sessionCallTitle(job protocol.JobRecord) string {
+	if job.Request.Kind == protocol.RemoteAgent {
+		return remoteAgentTitle(job.Agent, job.Model)
+	}
 	return cmp.Or(state.JobCommandSummary(job), jobTitle(job.Request.Kind, job.Request.Command))
 }
 
 func (a *App) sessionOverview(c *native.Context, snap state.AppSnapshot, session *protocol.SessionDetail) {
-	label, _ := jobStatus(session.Status)
 	const dateTime = "2006-01-02 15:04:05"
 	endLabel := "结束时间"
 	if session.ActiveCount > 0 {
@@ -227,20 +226,12 @@ func (a *App) sessionOverview(c *native.Context, snap state.AppSnapshot, session
 			running++
 		}
 	}
-	native.Grid(c).FillWidth().Columns(2).Gap(theme.Space2).Children(func() {
-		for _, cell := range []struct{ label, value string }{
-			{"状态", label}, {"来源", sessionSource(session.SessionSummary)},
-			{"开始时间", taskTime(session.CreatedAt, dateTime)}, {endLabel, taskTime(session.UpdatedAt, dateTime)},
-			{"调用统计", fmt.Sprintf("%d 次调用 · %d 运行中 · %d 失败", session.JobCount, running, session.FailedCount)},
-			{"输出与节省", fmt.Sprintf("%s · 节省 %s", bytesLabel(session.TotalRawBytes), bytesLabel(session.TotalSavedBytes))},
-		} {
-			native.Column(c.Key(cell.label)).MinWidth(0).Gap(2).Padding(theme.Space2).
-				Background(theme.Inset).Radius(theme.Control).Children(func() {
-				muted(c, cell.label)
-				text(c, cell.value).FontWeight(600).Selectable()
-			})
-		}
-	})
+	metaStrip(c,
+		metaField{"开始时间", taskTime(session.CreatedAt, dateTime)},
+		metaField{endLabel, taskTime(session.UpdatedAt, dateTime)},
+		metaField{"调用统计", fmt.Sprintf("%d 次调用 · %d 运行中 · %d 失败", session.JobCount, running, session.FailedCount)},
+		metaField{"输出与节省", fmt.Sprintf("%s · 节省 %s", bytesLabel(session.TotalRawBytes), bytesLabel(session.TotalSavedBytes))},
+	)
 	for _, job := range session.Jobs {
 		if job.Status == protocol.Running || job.Status == protocol.Dispatched {
 			label, colors := jobStatus(job.Status)
@@ -249,27 +240,30 @@ func (a *App) sessionOverview(c *native.Context, snap state.AppSnapshot, session
 	}
 	if session.FailedCount > 0 {
 		subheading(c, "失败调用")
-		for _, job := range session.Jobs {
-			if job.Status != protocol.Failed {
-				continue
-			}
-			native.Column(c.Key(job.JobID)).FillWidth().Gap(theme.Space1).Children(func() {
-				native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
-					text(c, sessionCallTitle(job)+" · "+nodeName(snap, job.NodeID)).Grow(1)
-					if secondary(c, "查看失败明细", false) {
-						a.tasks.sessionTab, a.tasks.executionID = executionTab, job.JobID
-						a.store.SelectSessionJob(job)
-						c.Invalidate()
+		native.Column(c).FillWidth().MinWidth(0).Gap(theme.Space2).Padding(theme.Space2).
+			Background(theme.RedSurface).Radius(theme.Control).Children(func() {
+			for _, job := range session.Jobs {
+				if job.Status != protocol.Failed {
+					continue
+				}
+				native.Column(c.Key(job.JobID)).FillWidth().Gap(theme.Space1).Children(func() {
+					native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
+						text(c, sessionCallTitle(job)+" · "+nodeName(snap, job.NodeID)).Grow(1).MinWidth(0)
+						if ghostAction(c, "查看失败明细") {
+							a.tasks.sessionTab, a.tasks.executionID = executionTab, job.JobID
+							a.store.SelectSessionJob(job)
+							c.Invalidate()
+						}
+					})
+					if len(job.ErrorHighlights) == 0 && job.Summary != "" {
+						text(c, job.Summary).TextColor(theme.Red).Selectable()
+					}
+					for _, line := range job.ErrorHighlights {
+						text(c, line).TextColor(theme.Red).Selectable()
 					}
 				})
-				if len(job.ErrorHighlights) == 0 {
-					banner(c, job.Summary, bad)
-				}
-				for _, line := range job.ErrorHighlights {
-					banner(c, line, bad)
-				}
-			})
-		}
+			}
+		})
 	}
 	if len(session.Jobs) == 1 && session.Jobs[0].Request.Kind != protocol.Command {
 		jobSteps(c, session.Jobs[0])
@@ -377,18 +371,29 @@ func (a *App) sessionExecution(c *native.Context, snap state.AppSnapshot, jobs [
 			title := sessionCallTitle(job)
 			label, colors := jobStatus(job.Status)
 			expanded := a.tasks.executionID == job.JobID
-			row := rowButton(c, title+"，"+label, false).Padding(theme.Space2).Gap(theme.Space2).Selected(expanded)
-			hoverSurface(row, theme.Surface, theme.Line, expanded, false)
+			row := rowButton(c, title+"，"+label, false).Padding(theme.Space2).Gap(theme.Space2).Checked(expanded)
+			background, ink := native.Color{}, rowTitleColor(expanded)
+			switch {
+			case expanded:
+				background = theme.SageTint
+			case row.Hovered():
+				background = theme.SurfaceHover
+			}
+			row.Background(row.AnimateColor("background", background, interaction)).TextColor(ink)
 			row.Children(func() {
 				native.Column(c).Grow(1).MinWidth(0).Children(func() {
-					text(c, title).FontWeight(600).MaxLines(1)
+					text(c, title).TextColor(ink).FontWeight(600).MaxLines(1)
 					timing := taskTime(job.CreatedAt, "01-02 15:04:05")
 					if job.DurationMS > 0 {
 						timing += " · " + (time.Duration(job.DurationMS) * time.Millisecond).String()
 					}
-					muted(c, jobKind(job.Request.Kind)+" · "+nodeName(snap, job.NodeID)+" · "+timing).MaxLines(1)
+					metadata := nodeName(snap, job.NodeID) + " · " + timing
+					if job.Request.Kind != protocol.RemoteAgent {
+						metadata = jobKind(job.Request.Kind) + " · " + metadata
+					}
+					muted(c, metadata).MaxLines(1)
 				})
-				statusPill(c, label, colors)
+				statusDot(c, label, colors)
 			})
 			if row.Clicked() {
 				if expanded {
@@ -400,7 +405,8 @@ func (a *App) sessionExecution(c *native.Context, snap state.AppSnapshot, jobs [
 				return
 			}
 			if expanded && a.useSessionJob(c, snap, job) {
-				native.Column(c.Key("call-detail")).Gap(theme.Space2).FillWidth().MinWidth(0).Children(func() {
+				native.Column(c.Key("call-detail")).Gap(theme.Space2).FillWidth().MinWidth(0).
+					Padding(0, 0, theme.Space2, theme.Space3).Children(func() {
 					jobSummary(c, job)
 					if canStopCall(job) && danger(c, "取消调用", snap.Busy || snap.Connection != state.Connected) {
 						a.confirm("取消调用", "将向执行设备发送取消请求。", "取消调用", func() { a.store.CancelJob(job.JobID) })
@@ -409,6 +415,7 @@ func (a *App) sessionExecution(c *native.Context, snap state.AppSnapshot, jobs [
 					a.jobLog(c, snap, job)
 				})
 			}
+			native.Divider(c).Background(theme.Line)
 		})
 	}
 	if !shown {

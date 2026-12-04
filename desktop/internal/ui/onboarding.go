@@ -121,7 +121,7 @@ func (a *App) roleCard(c *native.Context, snap state.AppSnapshot, mode host.Mode
 		icon = iconControl
 	}
 	panel := rowButton(c.Key(mode), modeLabel(mode), snap.Busy).Width(0).Grow(1).MinWidth(0).
-		Padding(theme.Space4).Radius(theme.Card).AlignItems(native.Start).Selected(selected)
+		Padding(theme.Space4).Radius(theme.Card).AlignItems(native.Start).Checked(selected)
 	hoverSurface(panel, theme.Surface, theme.Line, selected, snap.Busy)
 	panel.Children(func() {
 		native.Column(c).Grow(1).MinWidth(0).Gap(theme.Space2).Children(func() {
@@ -133,7 +133,7 @@ func (a *App) roleCard(c *native.Context, snap state.AppSnapshot, mode host.Mode
 						Background(theme.Forest).TextColor(theme.Surface).Label("已选中")
 				}
 			})
-			subheading(c, modeLabel(mode))
+			subheading(c, modeLabel(mode)).TextColor(rowTitleColor(selected))
 			muted(c, description)
 		})
 	})
@@ -177,12 +177,12 @@ func (a *App) remoteFields(c *native.Context, snap state.AppSnapshot) {
 				for _, match := range snap.Discovered {
 					selected := a.form.address == match.Address
 					row := rowButton(c.Key(match.Address), match.HubName+" · "+match.Host, snap.Busy).
-						Selected(selected).MinHeight(52).Padding(4, theme.Space3).Gap(theme.Space3)
+						Checked(selected).MinHeight(52).Padding(4, theme.Space3).Gap(theme.Space3)
 					hoverSurface(row, theme.Surface, theme.Line, selected, snap.Busy)
 					row.Children(func() {
 						native.Icon(c, iconHost).Size(16, 16).TextColor(theme.Forest)
 						native.Column(c).Grow(1).MinWidth(0).Children(func() {
-							text(c, match.HubName).FontWeight(550).MaxLines(1)
+							text(c, match.HubName).TextColor(rowTitleColor(selected)).FontWeight(550).MaxLines(1)
 							muted(c, match.Host).MaxLines(1)
 						})
 						badge(c, fmt.Sprintf("%d 台在线", match.OnlineNodes), good)

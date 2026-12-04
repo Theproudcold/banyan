@@ -2,6 +2,10 @@ package ui
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +19,8 @@ import (
 	"banyan/internal/config"
 	"banyan/internal/hub"
 	"banyan/internal/protocol"
+	"banyan/internal/sshconn"
+	"banyan/internal/sshhost"
 	native "github.com/egoist/mygo/ui"
 )
 
@@ -105,10 +111,254 @@ func click(t *testing.T, tester *native.Tester, label string) {
 	}
 }
 
+func clickControl(t *testing.T, tester *native.Tester, role native.Role, label string) {
+	t.Helper()
+	control, ok := tester.AccessByRole(role, label)
+	if !ok || control.Bounds.W == 0 || control.Bounds.H == 0 || control.Disabled {
+		t.Fatalf("control %q is unavailable: %+v", label, control)
+	}
+	bounds := control.Bounds
+	tester.ClickAt(bounds.X+bounds.W/2, bounds.Y+bounds.H/2)
+}
+
 func requireText(t *testing.T, tester *native.Tester, label string) {
 	t.Helper()
 	if !tester.HasText(label) {
 		t.Fatalf("missing %q in %v", label, tester.Texts())
+	}
+}
+
+func TestAddDeviceSSHForm(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := desktopFixture()
+	snap.SSHConfigEntries = []sshconn.SSHConfigEntry{{
+		Alias: "builder", HostName: "build.example", Port: 2222, User: "deploy",
+		IdentityFiles: []string{"/keys/build"}, ProxyJump: "gateway",
+	}}
+	snap.SSHSettings = sshhost.Settings{EffectiveBinaryMirrorURL: "https://mirror.example/banyan", SecretBackend: "test-store"}
+	app.pairOpen = true
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.colors)
+		app.pairDialog(c, snap)
+	}, 1080, 950)
+	requireText(t, tester, "局域网配对")
+	clickControl(t, tester, native.RoleTab, "SSH 云主机")
+	for _, label := range []string{"节点 ID", "主机地址", "SSH Agent", "私钥文件", "账号密码", "高级设置", "全局默认下载镜像", "测试连接", "仅保存", "保存并连接"} {
+		requireText(t, tester, label)
+	}
+	click(t, tester, "从 ~/.ssh/config 导入")
+	click(t, tester, "builder")
+	form := app.sshForm
+	if form.SSHConfigAlias != "builder" || form.Host != "build.example" || form.port != "2222" ||
+		form.User != "deploy" || form.KeyPath != "/keys/build" || form.ProxyJump != "gateway" {
+		t.Fatalf("import did not fill the form: %+v", form)
+	}
+	requireText(t, tester, "私钥口令")
+	click(t, tester, "全局默认下载镜像")
+	for _, label := range []string{"https://mirror.example/banyan", "凭据后端 · test-store", "保存默认镜像", "恢复默认"} {
+		requireText(t, tester, label)
+	}
+}
+
+func TestSSHTestHostKeyFeedback(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := desktopFixture()
+	form := newSSHHostForm(snap, sshhost.HostView{})
+	form.ID, form.Host = "cloud", "build.example"
+	input := form.testInput()
+	form.tested = &input
+	snap.SSHTestResult = &sshhost.TestResult{
+		HostKeyStatus: "untrusted", HostKeyType: "ssh-ed25519", HostKeyFingerprint: "SHA256:sample", HostKeyAuthorized: "test-key",
+	}
+	app.pairOpen, app.deviceTab, app.sshForm = true, 1, form
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.colors)
+		app.pairDialog(c, snap)
+	}, 1080, 900)
+	requireText(t, tester, "首次连接，请核对主机指纹")
+	requireText(t, tester, "ssh-ed25519 SHA256:sample")
+	if button, ok := tester.AccessByRole(native.RoleButton, "保存并连接"); !ok || !button.Disabled {
+		t.Fatal("an unconfirmed host key must block save and connect")
+	}
+	clickControl(t, tester, native.RoleCheckBox, "确认并信任此主机指纹")
+	if button, ok := tester.AccessByRole(native.RoleButton, "保存并连接"); !ok || button.Disabled {
+		t.Fatal("confirmed host key should allow save and connect")
+	}
+	snap.SSHTestResult.HostKeyStatus = "mismatch"
+	tester.Frame()
+	requireText(t, tester, "主机指纹不匹配。请先核实主机身份。")
+	if _, ok := tester.AccessByRole(native.RoleCheckBox, "确认并信任此主机指纹"); ok {
+		t.Fatal("a mismatched host key cannot be trusted from the form")
+	}
+	if button, ok := tester.AccessByRole(native.RoleButton, "仅保存"); !ok || !button.Disabled {
+		t.Fatal("a mismatched host key must block saving")
+	}
+}
+
+func TestSSHDeviceCardsAndDialogs(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := desktopFixture()
+	snap.Nodes = append(snap.Nodes, state.Node{ID: "offline", Name: "旧注册记录"})
+	snap.SSHHosts = []sshhost.HostView{
+		{Config: config.SSHHostConfig{ID: "runner", Mode: "direct"}, State: sshhost.Running, Source: "config"},
+		{Config: config.SSHHostConfig{ID: "offline", Name: "云端构建", Host: "build.example", User: "deploy"},
+			State: sshhost.Reconnecting, DeployNote: "正在重试", LastError: "连接超时", RecentStderr: []string{"retrying SSH"}},
+	}
+	tester := shellTester(app, snap, 1080, 900)
+	for _, label := range []string{"SSH 直连", "SSH 穿透", "SSH 管理", "重连中", "deploy@build.example:22", "正在重试", "连接超时", "断开"} {
+		requireText(t, tester, label)
+	}
+	if tester.HasText("旧注册记录") {
+		t.Fatal("offline SSH host should occupy a single card")
+	}
+	click(t, tester, "SSH 管理")
+	requireText(t, tester, "来自 banyan.json")
+	for _, label := range []string{"编辑配置", "移除云主机"} {
+		if item, ok := tester.AccessByRole(native.RoleMenuItem, label); !ok || !item.Disabled {
+			t.Fatalf("config-managed host action %q should be disabled", label)
+		}
+	}
+	tester.Key(0, native.KeyEscape)
+	click(t, tester, "SSH 日志")
+	if log, ok := tester.AccessByRole(native.RoleTextField, "SSH 日志内容"); !ok || !log.ReadOnly {
+		t.Fatal("SSH log should be available in a read-only editor")
+	}
+	click(t, tester, "复制日志")
+	if got := tester.Clipboard(); got != "retrying SSH" {
+		t.Fatalf("copied log = %q", got)
+	}
+	click(t, tester, "关闭")
+	click(t, tester, "移除")
+	requireText(t, tester, "移除 SSH 云主机")
+	requireText(t, tester, "同时卸载远端服务并清理远端配置/二进制")
+}
+
+func TestSmoothSegmented(t *testing.T) {
+	selected, disabled := 0, false
+	var changes []int
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(theme.Native())
+		native.Column(c).Fill().Background(theme.Page).Padding(8).Children(func() {
+			if smoothSegmented(c, "test-segments", &selected, "Task type", disabled, "One", "Two", "Long third option").Changed() {
+				changes = append(changes, selected)
+			}
+		})
+	}, 400, 72)
+
+	if _, ok := tester.AccessByRole(native.RoleRadioGroup, "Task type"); !ok {
+		t.Fatal("segmented control lost its radio group label")
+	}
+	assertIndicatorSlides(t, tester, native.RoleRadio, theme.Surface, 4)
+	third, _ := tester.AccessByRole(native.RoleRadio, "Long third option")
+	if selected != 2 || !third.Checked {
+		t.Fatalf("click selected %d, third segment checked: %t", selected, third.Checked)
+	}
+	tester.Key(0, native.KeyLeft)
+	if selected != 1 || !tester.Focused("Two") {
+		t.Fatalf("left arrow selected %d, second segment focused: %t", selected, tester.Focused("Two"))
+	}
+
+	disabled = true
+	tester.Frame()
+	first, ok := tester.AccessByRole(native.RoleRadio, "One")
+	if !ok || !first.Disabled {
+		t.Fatal("disabled state did not reach the segments")
+	}
+	tester.ClickAt(first.Bounds.X+first.Bounds.W/2, first.Bounds.Y+first.Bounds.H/2)
+	tester.Key(0, native.KeyTab)
+	tester.Key(0, native.KeyRight)
+	if selected != 1 || !slices.Equal(changes, []int{2, 1}) || tester.Focused("Two") || tester.Focused("One") || tester.Focused("Long third option") {
+		t.Fatalf("disabled control took input or Changed reported the wrong choices: %v", changes)
+	}
+}
+
+func TestSmoothTabs(t *testing.T) {
+	selected := 0
+	var changes []int
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(theme.Native())
+		native.Column(c).Fill().Background(theme.Page).Padding(8).Children(func() {
+			if smoothTabs(c, "test-tabs", &selected, "One", "Two", "Long third option").FillWidth().Changed() {
+				changes = append(changes, selected)
+			}
+		})
+	}, 400, 72)
+
+	if _, ok := tester.AccessByRole(native.RoleTabList, ""); !ok {
+		t.Fatal("missing tab list")
+	}
+	assertIndicatorSlides(t, tester, native.RoleTab, theme.Forest, -1)
+	third, _ := tester.AccessByRole(native.RoleTab, "Long third option")
+	if selected != 2 || !third.Selected {
+		t.Fatalf("click selected %d, third tab selected for assistive technology: %t", selected, third.Selected)
+	}
+	tester.Key(0, native.KeyLeft)
+	if selected != 1 || !tester.Focused("Two") {
+		t.Fatalf("left arrow selected %d, second tab focused: %t", selected, tester.Focused("Two"))
+	}
+	tester.Key(0, native.KeyHome)
+	if selected != 0 || !tester.Focused("One") || !slices.Equal(changes, []int{2, 1, 0}) {
+		t.Fatalf("Home selected %d, first tab focused: %t, Changed: %v", selected, tester.Focused("One"), changes)
+	}
+}
+
+func assertIndicatorSlides(t *testing.T, tester *native.Tester, role native.Role, color native.Color, yOffset int) {
+	t.Helper()
+	first, ok := tester.AccessByRole(role, "One")
+	if !ok {
+		t.Fatal("missing first control")
+	}
+	y := int(first.Bounds.Y) + yOffset
+	if yOffset < 0 {
+		y += int(first.Bounds.H)
+	}
+	span := func() (left, right int) {
+		img := tester.Image()
+		left = img.Bounds().Max.X
+		for x := 0; x < img.Bounds().Max.X; x++ {
+			if p := img.RGBAAt(x, y); p.R == color.R && p.G == color.G && p.B == color.B && p.A == color.A {
+				left, right = min(left, x), x+1
+			}
+		}
+		return left, right
+	}
+	start, startRight := span()
+	if start < int(first.Bounds.X) || startRight > int(first.Bounds.X+first.Bounds.W)+1 || start >= startRight {
+		t.Fatalf("initial indicator [%d, %d) lies outside the first control %v", start, startRight, first.Bounds)
+	}
+	click(t, tester, "Long third option")
+	if left, right := span(); left != start || right != startRight {
+		t.Fatalf("indicator did not start from its matched predecessor: [%d, %d), want [%d, %d)", left, right, start, startRight)
+	}
+	if role == native.RoleRadio {
+		// The new segment paints the slider over the old segment's area at the start.
+		// Its predecessor's label should remain visible over that moving surface.
+		img := tester.Image()
+		ink := 0
+		for py := int(first.Bounds.Y) + 6; py < int(first.Bounds.Y+first.Bounds.H)-6; py++ {
+			for px := start + 6; px < startRight-6; px++ {
+				if p := img.RGBAAt(px, py); p.R < 100 && p.G < 120 && p.B < 100 {
+					ink++
+				}
+			}
+		}
+		if ink == 0 {
+			t.Fatal("moving slider painted over the previous segment's label")
+		}
+	}
+	tester.Advance(50 * time.Millisecond)
+	mid, _ := span()
+	tester.Advance(time.Second)
+	end, endRight := span()
+	third, ok := tester.AccessByRole(role, "Long third option")
+	if !ok {
+		t.Fatal("missing third control")
+	}
+	if end < int(third.Bounds.X) || endRight > int(third.Bounds.X+third.Bounds.W)+1 || !(start < mid && mid < end) {
+		t.Fatalf("indicator did not slide into %v: start %d, intermediate %d, end [%d, %d)", third.Bounds, start, mid, end, endRight)
+	}
+	if endRight-end <= startRight-start {
+		t.Fatal("indicator did not grow to fit the longer label")
 	}
 }
 
@@ -208,24 +458,439 @@ func TestDeviceActions(t *testing.T) {
 	}
 }
 
+func TestNodeCapabilityBadgesAndRefresh(t *testing.T) {
+	store := &state.AppStore{}
+	app := New(store, nil, nil)
+	snap := desktopFixture()
+	node := &snap.Nodes[0]
+	node.Agents = []protocol.AgentStatus{
+		{Name: "claude", Status: protocol.AgentReady},
+		{Name: "gemini", Status: protocol.AgentDegraded},
+		{Name: "kimi", Status: protocol.AgentUnavailable},
+	}
+	node.Devices = &protocol.DeviceCapabilities{GPUAvailable: true, DockerReady: true, ADBAuthorized: 2}
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.colors)
+		app.nodeCard(c, snap, *node, false, nil)
+	}, 600, 580)
+	for _, label := range []string{"claude", "gemini · 未就绪", "GPU", "Docker", "ADB · 2 台", "刷新能力"} {
+		requireText(t, tester, label)
+	}
+	if tester.HasText("kimi") {
+		t.Fatal("unavailable agent badge was rendered")
+	}
+	click(t, tester, "刷新能力")
+	if notice := store.Snapshot().Notice; notice.Message != "请先连接主机" || !notice.Error {
+		t.Fatalf("refresh button did not call the store: %+v", notice)
+	}
+	snap.RefreshingNodes = map[string]bool{node.ID: true}
+	tester.Frame()
+	if button, ok := tester.AccessByRole(native.RoleButton, "正在刷新…"); !ok || !button.Disabled {
+		t.Fatalf("refresh button did not show its disabled busy state: %+v", button)
+	}
+	snap.RefreshingNodes = nil
+	node.Online = false
+	tester.Frame()
+	if button, ok := tester.AccessByRole(native.RoleButton, "刷新能力"); !ok || !button.Disabled || tester.HasText("GPU") {
+		t.Fatalf("offline capability controls: %+v, visible labels %v", button, tester.Texts())
+	}
+}
+
+func TestRemoteAgentTaskSubmission(t *testing.T) {
+	online := []protocol.NodeInfo{
+		{NodeID: "other", Name: "通用设备", Online: true, Agents: []protocol.AgentStatus{{Name: "codex", Status: protocol.AgentReady}}},
+		{NodeID: "runner", Name: "构建设备", Online: true, Agents: []protocol.AgentStatus{
+			{Name: "claude", Status: protocol.AgentReady}, {Name: "aider", Status: protocol.AgentReady},
+			{Name: "gemini", Status: protocol.AgentDegraded},
+		}},
+	}
+	received := make(chan protocol.RemoteAgentRequest, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(hub.Status{Nodes: online})
+	})
+	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("[]")) })
+	mux.HandleFunc("POST /api/jobs/agent", func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.RemoteAgentRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode Agent submission: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		received <- req
+		_ = json.NewEncoder(w).Encode(protocol.JobRecord{JobResult: protocol.JobResult{
+			JobID: firstFixtureJob, Status: protocol.Succeeded, Agent: req.Agent, Model: req.Model,
+		}, Request: protocol.JobRequest{Kind: protocol.RemoteAgent}})
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	store, _ := newUIStore(t)
+	store.Connect(state.ConnectionInput{Mode: host.Control, Address: server.URL, Token: "test-token"})
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.Connection == state.Connected && len(s.Nodes) == 2 })
+	app := New(store, nil, nil)
+	snap := store.Snapshot()
+	app.openTask(snap, "")
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.colors)
+		app.newTaskDialog(c, snap)
+	}, 1100, 1000)
+	if app.tasks.form.kind != protocol.RemoteAgent || app.tasks.form.agent != "codex" {
+		t.Fatalf("initial form = %+v", app.tasks.form)
+	}
+	clickControl(t, tester, native.RolePopUpButton, "目标设备")
+	click(t, tester, "构建设备")
+	if app.tasks.form.target != "runner" || app.tasks.form.agent != "claude" {
+		t.Fatalf("form did not select the first ready Agent on the target: %+v", app.tasks.form)
+	}
+	clickControl(t, tester, native.RolePopUpButton, "Agent")
+	requireText(t, tester, "gemini · 未就绪")
+	click(t, tester, "aider")
+	clickControl(t, tester, native.RoleTextField, "模型（可选）")
+	tester.Type("test-model")
+	clickControl(t, tester, native.RoleTextField, "主机上的仓库路径")
+	tester.Type("repo")
+	click(t, tester, "带上未提交改动")
+	clickControl(t, tester, native.RoleTextField, "任务说明")
+	tester.Type("执行测试")
+	click(t, tester, "提交任务")
+	select {
+	case got := <-received:
+		if got.Agent != "aider" || got.Model != "test-model" || !got.IncludeOverlay || got.RepoPath != "repo" ||
+			got.Prompt != "执行测试" || got.TimeoutSec != 600 || got.Sandbox != "workspace-write" || got.Selector.TargetNode != "runner" {
+			t.Fatalf("unexpected Agent request: %+v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Agent request not sent: %+v", app.tasks.form)
+	}
+}
+
+func TestAgentJobTitles(t *testing.T) {
+	const want = "远程 Agent · claude · sonnet"
+	if got := jobListTitle(state.Job{Kind: protocol.RemoteAgent, Agent: "claude", Model: "sonnet"}); got != want {
+		t.Fatalf("job list title = %q", got)
+	}
+	job := protocol.JobRecord{Request: protocol.JobRequest{Kind: protocol.RemoteAgent},
+		JobResult: protocol.JobResult{Agent: "claude", Model: "sonnet"}}
+	if got := sessionCallTitle(job); got != want {
+		t.Fatalf("session call title = %q", got)
+	}
+	if got := jobKind(protocol.RemoteCodex); got != "远程 Codex" {
+		t.Fatalf("legacy Codex title = %q", got)
+	}
+}
+
 func TestPairingCopyFeedback(t *testing.T) {
 	app := New(&state.AppStore{}, nil, nil)
 	snap := desktopFixture()
+	snap.HubURL = "http://192.168.150.18:7788"
+	snap.Runtime.Addresses = []string{snap.HubURL}
 	snap.Pair = hub.PairCode{Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
-	app.pairOpen, app.pairAddress = true, snap.HubURL
+	app.pairOpen = true
 	tester := shellTester(app, snap, 1080, 780)
 	requireText(t, tester, "剩余")
+	requireText(t, tester, "6 位配对码")
 	click(t, tester, "217483")
 	if tester.Clipboard() != snap.Pair.Code {
 		t.Fatal("clicking the pairing code did not copy it")
 	}
 	requireText(t, tester, "已复制")
-	tester.Advance(1501 * time.Millisecond)
+	tester.Advance(1499 * time.Millisecond)
+	requireText(t, tester, "已复制")
+	tester.Advance(2 * time.Millisecond)
 	if _, found := tester.Find("已复制"); found {
 		t.Fatal("copy feedback did not expire")
 	}
-	click(t, tester, "Linux 命令行加入")
-	requireText(t, tester, "复制加入命令")
+	address, found := tester.Find(snap.HubURL)
+	copyAddress, ok := tester.AccessByRole(native.RoleButton, "复制地址")
+	button := copyAddress.Bounds
+	if !found || !ok || button.W < 70 || button.W > 120 || button.X < address.X+address.W ||
+		address.Y+address.H/2 < button.Y || address.Y+address.H/2 > button.Y+button.H {
+		t.Fatalf("address and copy button should share one row: address=%+v, button=%+v", address, button)
+	}
+	clickControl(t, tester, native.RoleButton, "复制地址")
+	if got := tester.Clipboard(); got != snap.HubURL {
+		t.Fatalf("copied address = %q, want %q", got, snap.HubURL)
+	}
+	if app.toast != "已复制主机地址" {
+		t.Fatalf("address copy toast = %q", app.toast)
+	}
+	clickControl(t, tester, native.RoleRadio, "Linux 命令行加入")
+	requireText(t, tester, "剩余")
+	if tester.HasText("6 位配对码") {
+		t.Fatal("Linux tab should only show the command for a single address")
+	}
+	if _, ok := tester.Find("主机地址"); ok {
+		t.Fatal("Linux tab duplicated the single host address")
+	}
+	clickControl(t, tester, native.RoleButton, "复制加入命令")
+	if got, want := tester.Clipboard(), linuxJoin(snap.HubURL, snap.Pair.Code); got != want {
+		t.Fatalf("copied command = %q, want %q", got, want)
+	}
+	if _, ok := tester.AccessByRole(native.RoleButton, "已复制"); !ok {
+		t.Fatal("command copy did not show inline feedback")
+	}
+	tester.Advance(1499 * time.Millisecond)
+	if _, ok := tester.AccessByRole(native.RoleButton, "已复制"); !ok {
+		t.Fatal("command copy feedback ended before 1.5 seconds")
+	}
+	tester.Advance(2 * time.Millisecond)
+	if _, ok := tester.AccessByRole(native.RoleButton, "复制加入命令"); !ok {
+		t.Fatal("command copy feedback did not expire")
+	}
+}
+
+func TestLinuxJoinContinuations(t *testing.T) {
+	command := linuxJoin("http://192.168.150.18:7788/", "217483")
+	for line := range strings.SplitSeq(command, "\n") {
+		if len(line) > 51 {
+			t.Errorf("joining command has a line longer than 51 characters: %q", line)
+		}
+	}
+	const want = `hub='http://192.168.150.18:7788'
+if [ ! -e banyan.json ] && token=$(curl -fsS -H 'Content-Type: application/json' -d '{"code":"217483"}' "$hub/api/pair/claim" | jq -er .token) && [ -n "$token" ]; then
+  banyan init --preset linux-server --hub-url "$hub" --token "$token" &&
+  (unset token; banyan worker --config banyan.json)
+fi
+unset token`
+	if logical := strings.NewReplacer("\\\n    ", "", "\\\n  ", "").Replace(command); logical != want {
+		t.Fatalf("continuations changed the joining command:\n%s", logical)
+	}
+}
+
+func TestPairingDialogLayout(t *testing.T) {
+	const address = "http://192.168.150.18:7788"
+	for _, tc := range []struct {
+		name, address string
+		width         int
+		wantOverflow  bool
+	}{
+		{"normal", address, 1080, false},
+		{"narrow", address, 424, true},
+		{"long address", "https://" + strings.Repeat("long-hostname.", 6) + "example.test:7788", 1080, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := New(&state.AppStore{}, nil, nil)
+			snap := desktopFixture()
+			snap.HubURL = tc.address
+			snap.Runtime.Addresses = []string{snap.HubURL}
+			snap.Pair = hub.PairCode{Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
+			app.pairOpen, app.pairTab = true, 1
+			tester := native.NewTester(func(c *native.Context) {
+				c.SetTheme(app.colors)
+				app.pairDialog(c, snap)
+			}, tc.width, 780)
+			title, hasTitle := tester.Find("添加设备")
+			terminal, hasPreview := tester.AccessByRole(native.RoleTextField, "加入命令预览")
+			preview := terminal.Bounds
+			heading, hasHeading := tester.Find("Linux 终端")
+			if !hasTitle || !hasPreview || !terminal.ReadOnly || !hasHeading || preview.X != title.X+theme.Space3+1 {
+				t.Fatalf("command card should start at the title with standard inner padding: title=%+v, heading=%+v, preview=%+v", title, heading, preview)
+			}
+			wantWidth := float32(min(540, max(360, tc.width-64))) - 2*(theme.Space3+1)
+			if preview.W != wantWidth || title.X < 0 || preview.X+preview.W > float32(tc.width) {
+				t.Fatalf("preview width = %v, want %v within window %d", preview, wantWidth, tc.width)
+			}
+			track, hasTrack := tester.AccessByRole(native.RoleRadioGroup, "加入方式")
+			linuxTab, hasLinuxTab := tester.AccessByRole(native.RoleRadio, "Linux 命令行加入")
+			if !hasTrack || !hasLinuxTab || track.Bounds.X != title.X ||
+				track.Bounds.X+track.Bounds.W-(linuxTab.Bounds.X+linuxTab.Bounds.W) > 4 || track.Bounds.W >= preview.W {
+				t.Fatalf("segmented track should hug both segments: track=%+v, last segment=%+v", track.Bounds, linuxTab.Bounds)
+			}
+			copyCommand, ok := tester.AccessByRole(native.RoleButton, "复制加入命令")
+			button := copyCommand.Bounds
+			if !ok || button.W < 100 || button.W > 135 || button.H != 30 || button.Y+button.H >= preview.Y ||
+				button.X < heading.X+heading.W || heading.Y < button.Y || heading.Y+heading.H > button.Y+button.H ||
+				button.X+button.W != preview.X+preview.W {
+				t.Fatalf("command copy should sit at the right of the heading: heading=%+v, button=%+v", heading, button)
+			}
+			barPixel := tester.Image().RGBAAt(int(button.X)-8, int(button.Y+button.H/2))
+			if barPixel.R != pairTerminalBar.R || barPixel.G != pairTerminalBar.G || barPixel.B != pairTerminalBar.B {
+				t.Fatalf("copy button should be inside the dark header: got %v", barPixel)
+			}
+			command := linuxJoin(snap.HubURL, snap.Pair.Code)
+			pane := app.pairCommandPane.editor
+			if pane.Buffer.Language() == nil || pane.Buffer.String() != command {
+				t.Fatal("terminal should use Shell syntax and show the full clipboard command")
+			}
+			last, visible := pane.Rect(len(command))
+			if !visible || preview.H-(last.Y+last.H) < pairTerminalTrackWidth-1 ||
+				preview.H-(last.Y+last.H) > pairTerminalTrackWidth+1 {
+				t.Fatalf("last line should sit immediately above the scrollbar area: last=%+v, preview=%+v", last, preview)
+			}
+			var end, widestEnd int
+			var widestX float32
+			for line := range strings.SplitSeq(command, "\n") {
+				end += len(line)
+				caret, visible := pane.Rect(end)
+				if !visible {
+					t.Fatalf("invalid preview line %q, caret=%+v", line, caret)
+				}
+				if caret.X > widestX {
+					widestEnd, widestX = end, caret.X
+				}
+				end++
+			}
+			if (widestX > preview.W) != tc.wantOverflow {
+				t.Fatalf("widest line ends at %v, preview width %v, want overflow %v", widestX, preview.W, tc.wantOverflow)
+			}
+
+			// Check actual thumb pixels only inside the reserved track at the bottom.
+			hasThumb := func() bool {
+				img := tester.Image()
+				for y := int(preview.Y+preview.H) - pairTerminalTrackWidth + 1; y < int(preview.Y+preview.H)-1; y++ {
+					for x := int(preview.X) + theme.Space3; x < int(preview.X+preview.W)-theme.Space3; x++ {
+						pixel := img.RGBAAt(x, y)
+						if pixel.R != pairTerminalBg.R || pixel.G != pairTerminalBg.G || pixel.B != pairTerminalBg.B {
+							return true
+						}
+					}
+				}
+				return false
+			}
+			if hasThumb() {
+				t.Fatal("the horizontal scrollbar should stay hidden until hover")
+			}
+			x, y := preview.X+preview.W/2, preview.Y+preview.H/2
+			tester.Move(x, y)
+			if hasThumb() != tc.wantOverflow {
+				t.Fatalf("horizontal scrollbar on hover, want visible %v", tc.wantOverflow)
+			}
+			tester.Wheel(x, y, 1000, 0)
+			tester.Advance(200 * time.Millisecond)
+			scrolled, _ := pane.Rect(widestEnd)
+			if scrolled.X > preview.W || (scrolled.X < widestX) != tc.wantOverflow || pane.ScrollY() != 0 {
+				t.Fatalf("horizontal scroll should reveal the end of the longest line: before=%v, after=%+v", widestX, scrolled)
+			}
+			if app.pairCommandPane.editor != pane {
+				t.Fatal("rendering and scrolling should retain the command editor")
+			}
+		})
+	}
+}
+
+func TestPairingMultipleAddresses(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := desktopFixture()
+	const first, second = "http://192.168.1.18:7788", "http://10.0.0.18:7788"
+	snap.Runtime.Addresses = []string{first, second}
+	snap.Pair = hub.PairCode{Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
+	app.pairOpen, app.pairAddress = true, "http://old-address:7788"
+	tester := shellTester(app, snap, 1080, 780)
+	requireText(t, tester, "2 个可用地址")
+	clickControl(t, tester, native.RoleButton, "复制地址")
+	if tester.Clipboard() != first {
+		t.Fatalf("stale address was not normalized to %q", first)
+	}
+	clickControl(t, tester, native.RolePopUpButton, "主机地址")
+	click(t, tester, second)
+	clickControl(t, tester, native.RoleButton, "复制地址")
+	if tester.Clipboard() != second {
+		t.Fatalf("desktop copy did not use %q", second)
+	}
+	clickControl(t, tester, native.RoleRadio, "Linux 命令行加入")
+	clickControl(t, tester, native.RoleButton, "复制加入命令")
+	if tester.Clipboard() != linuxJoin(second, snap.Pair.Code) {
+		t.Fatal("Linux command did not use the address selected on the desktop tab")
+	}
+	clickControl(t, tester, native.RolePopUpButton, "主机地址")
+	click(t, tester, first)
+	clickControl(t, tester, native.RoleButton, "复制加入命令")
+	if tester.Clipboard() != linuxJoin(first, snap.Pair.Code) {
+		t.Fatal("Linux command did not update after switching the address")
+	}
+	clickControl(t, tester, native.RoleRadio, "桌面端配对")
+	clickControl(t, tester, native.RoleButton, "复制地址")
+	if tester.Clipboard() != first {
+		t.Fatal("desktop address did not update after switching on the Linux tab")
+	}
+}
+
+func TestPairingExpiredAndGenerating(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := desktopFixture()
+	snap.Pair = hub.PairCode{Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
+	app.pairOpen = true
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.colors)
+		app.pairDialog(c, snap)
+	}, 1080, 780)
+	warning := "当前监听地址不可从局域网访问，请检查主机的监听地址"
+	requireText(t, tester, warning)
+	requireText(t, tester, "剩余")
+	before, _ := tester.AccessByRole(native.RoleDialog, "")
+	tester.Advance(time.Minute + time.Second)
+	requireText(t, tester, "配对码已过期")
+	after, _ := tester.AccessByRole(native.RoleDialog, "")
+	if before.Bounds.H == 0 || before.Bounds.H != after.Bounds.H {
+		t.Fatalf("dialog height changed on expiry: %v → %v", before.Bounds.H, after.Bounds.H)
+	}
+	if _, ok := tester.AccessByRole(native.RoleButton, "复制配对码"); ok {
+		t.Fatal("expired code is still copyable")
+	}
+	if button, ok := tester.AccessByRole(native.RoleButton, "重新生成"); !ok || button.Disabled {
+		t.Fatal("expired code has no enabled recovery button")
+	}
+	clickControl(t, tester, native.RoleRadio, "Linux 命令行加入")
+	requireText(t, tester, "配对码已过期")
+	requireText(t, tester, "生成有效配对码后可复制加入命令")
+	requireText(t, tester, warning)
+	if _, ok := tester.AccessByRole(native.RoleButton, "复制加入命令"); ok {
+		t.Fatal("command with an expired code is still copyable")
+	}
+	snap.Busy, snap.Pair = true, hub.PairCode{}
+	tester.Frame()
+	requireText(t, tester, "正在生成…")
+	requireText(t, tester, "正在生成加入命令…")
+	clickControl(t, tester, native.RoleRadio, "桌面端配对")
+	requireText(t, tester, "正在生成配对码…")
+	snap.Busy = false
+	snap.Notice = state.Notice{Error: true, Message: "生成失败"}
+	tester.Frame()
+	requireText(t, tester, "生成失败")
+	requireText(t, tester, "暂未生成可用配对码")
+}
+
+func TestPairingRegeneratesExpiredCode(t *testing.T) {
+	expired := hub.PairCode{Code: "217483", ExpiresAt: time.Now().Add(-time.Minute)}
+	fresh := hub.PairCode{Code: "618359", ExpiresAt: time.Now().Add(time.Minute)}
+	responses := make(chan hub.PairCode, 2)
+	responses <- expired
+	responses <- fresh
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(hub.Status{})
+	})
+	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("[]")) })
+	mux.HandleFunc("POST /api/pair/create", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case pair := <-responses:
+			_ = json.NewEncoder(w).Encode(pair)
+		default:
+			t.Error("unexpected pairing request")
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	store, _ := newUIStore(t)
+	store.Connect(state.ConnectionInput{Mode: host.Control, Address: server.URL, Token: "test-token"})
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.Connection == state.Connected && !s.Busy })
+	app := New(store, nil, nil)
+	app.pairTab = 1
+	app.openPair(store.Snapshot())
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.Pair.Code == expired.Code && !s.Busy })
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.colors)
+		app.pairDialog(c, store.Snapshot())
+	}, 1080, 780)
+	if desktop, ok := tester.AccessByRole(native.RoleRadio, "桌面端配对"); !ok || !desktop.Checked {
+		t.Fatal("opening the dialog did not reset to the desktop tab")
+	}
+	clickControl(t, tester, native.RoleButton, "重新生成")
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.Pair.Code == fresh.Code && !s.Busy })
+	tester.Frame()
+	requireText(t, tester, fresh.Code)
+	requireText(t, tester, "剩余")
 }
 
 func TestTaskNavigationBadge(t *testing.T) {
@@ -294,6 +959,14 @@ func TestJobsSplitTabsAndSearch(t *testing.T) {
 		t.Fatalf("splitter not rendered: %v", tester.Texts())
 	}
 	x, y := divider.X+divider.W/2, divider.Y+divider.H/2
+	idle := tester.Image().RGBAAt(int(x), int(y))
+	if idle.R != theme.Page.R || idle.G != theme.Page.G || idle.B != theme.Page.B {
+		t.Fatalf("idle divider = %v, want the page background", idle)
+	}
+	tester.Move(x, y)
+	if hover := tester.Image().RGBAAt(int(x), int(y)); hover == idle {
+		t.Fatal("no divider line appeared on hover")
+	}
 	tester.Press(x, y)
 	tester.Move(x+200, y)
 	tester.Release(x+200, y)
@@ -339,6 +1012,183 @@ func TestJobsSplitTabsAndSearch(t *testing.T) {
 	}
 	tester.Key(native.Cmd, native.KeyN)
 	requireText(t, tester, "目标设备")
+}
+
+func TestNarrowTaskBackButtonStaysVisibleOnScroll(t *testing.T) {
+	snap := desktopFixture()
+	snap.TaskViewMode = state.TaskViewJobs
+	snap.SelectedJob.Summary = strings.Repeat("任务输出内容\n", 100)
+	app := New(&state.AppStore{}, nil, nil)
+	app.page = jobsPage
+	tester := shellTester(app, snap, 886, 700)
+	back, ok := tester.AccessByRole(native.RoleButton, "返回列表")
+	detail, hasDetail := tester.Find("退出码")
+	if !ok || back.Offscreen || !hasDetail || back.Bounds.Y+back.Bounds.H > detail.Y || back.Bounds.W >= float32(150) {
+		t.Fatalf("expected a compact back button above the detail: button %+v, detail %v", back, detail)
+	}
+
+	tester.Scroll(detail.X+10, detail.Y+60, 0, 400)
+	tester.Advance(400 * time.Millisecond)
+	scrolled, found := tester.Find("退出码")
+	if !found || scrolled.Y >= detail.Y {
+		t.Fatalf("detail did not scroll: before %v, after %v", detail, scrolled)
+	}
+	after, ok := tester.AccessByRole(native.RoleButton, "返回列表")
+	if !ok || after.Offscreen || after.Bounds != back.Bounds {
+		t.Fatalf("back button moved or disappeared: before %+v, after %+v", back, after)
+	}
+	click(t, tester, "返回列表")
+	requireText(t, tester, "go test，已完成")
+}
+
+func TestSelectedTaskTitlesRenderDark(t *testing.T) {
+	const listTitle = "Selected task title"
+	const callTitle = "Expanded call title"
+	app := New(&state.AppStore{}, nil, nil)
+	job := protocol.JobRecord{
+		JobResult: protocol.JobResult{JobID: firstFixtureJob, Status: protocol.Succeeded},
+		Request:   protocol.JobRequest{Kind: protocol.Command, Command: callTitle},
+	}
+	app.tasks.executionID = job.JobID
+	snap := state.AppSnapshot{SelectedJobID: job.JobID, SelectedJob: &job}
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.colors)
+		native.Column(c).Fill().Background(theme.Page).Padding(10).Gap(8).Children(func() {
+			taskListEntry(c, listTitle+"，已完成", true).Children(func() {
+				text(c, listTitle).FontWeight(650)
+			})
+			app.sessionExecution(c, snap, []protocol.JobRecord{job})
+		})
+	}, 640, 420)
+	for _, title := range []string{listTitle, callTitle} {
+		t.Run(title, func(t *testing.T) {
+			bounds, ok := tester.Find(title)
+			if !ok {
+				t.Fatalf("missing title %q", title)
+			}
+			row, ok := tester.Find(title + "，已完成")
+			if !ok {
+				t.Fatalf("missing selected row for %q", title)
+			}
+			x, y := row.X+row.W/2, row.Y+row.H/2
+			assertColors := func(interaction string) {
+				t.Helper()
+				img := tester.Image()
+				background := img.RGBAAt(int(row.X+row.W-8), int(y))
+				if bg := theme.SageTint; background.R != bg.R || background.G != bg.G || background.B != bg.B {
+					t.Errorf("%s background = %v, want %v", interaction, background, bg)
+				}
+				darkPixels := 0
+				for py := int(bounds.Y); py < int(bounds.Y+bounds.H); py++ {
+					for px := int(bounds.X); px < int(bounds.X+bounds.W); px++ {
+						if pixel := img.RGBAAt(px, py); pixel.R < 65 && pixel.G < 110 && pixel.B < 85 {
+							darkPixels++
+						}
+					}
+				}
+				if darkPixels < 10 {
+					t.Errorf("%s title has only %d dark pixels on its selected background", interaction, darkPixels)
+				}
+			}
+			tester.Move(1, 1)
+			assertColors("selected")
+			tester.Move(x, y)
+			assertColors("hovered")
+			tester.Press(x, y)
+			assertColors("pressed")
+			tester.Release(x, y)
+		})
+	}
+}
+
+func TestPaginatedTasksFitWindow(t *testing.T) {
+	snap := desktopFixture()
+	snap.TaskViewMode = state.TaskViewSessions
+	snap.SessionsTotal = 142
+	for i := range state.SessionsPerPage {
+		snap.Sessions = append(snap.Sessions, protocol.SessionSummary{
+			SessionID: fmt.Sprint(i), Title: fmt.Sprintf("分页会话 %02d", i), Status: protocol.Succeeded, JobCount: 1,
+		})
+	}
+	snap.Sessions[0].ImageCount = 1
+	snap.SelectedSessionID = snap.Sessions[0].SessionID
+	snap.SelectedSession = &protocol.SessionDetail{SessionSummary: snap.Sessions[0]}
+
+	for _, size := range [][2]int{{1024, 700}, {1200, 820}, {1400, 950}} {
+		width, height := size[0], size[1]
+		t.Run(fmt.Sprintf("%dx%d", width, height), func(t *testing.T) {
+			app := New(&state.AppStore{}, nil, nil)
+			app.page = jobsPage
+			tester := shellTester(app, snap, width, height)
+			tester.SetTitleBar(native.TitleBar{Height: 32, Right: 138, Bottom: 32})
+			find := func(label string) native.Rect {
+				t.Helper()
+				rect, ok := tester.Find(label)
+				if !ok {
+					t.Fatalf("missing %q", label)
+				}
+				return rect
+			}
+			search, split, pager := find("搜索任务"), find("Divider"), find("第 1 页 · 共 142 项")
+			if search.Y < 32 || search.Y+search.H > split.Y || split.Y+split.H > float32(height) ||
+				pager.Y+pager.H > split.Y+split.H || split.W != 6 {
+				t.Fatalf("toolbar %v, splitter %v, pager %v outside the task layout", search, split, pager)
+			}
+			first := find("分页会话 00，已完成")
+			second := find("分页会话 01，已完成")
+			visible, ok := tester.AccessByRole(native.RoleButton, "分页会话 00，已完成")
+			artifact := find("1 张截图")
+			if !ok || visible.Offscreen || visible.Bounds != first || first.Y != split.Y ||
+				first.H <= second.H || artifact.Y+artifact.H > first.Y+first.H {
+				t.Fatalf("first row %v, visible %v, second %v, artifact %v", first, visible.Bounds, second, artifact)
+			}
+			x, y := split.X-10, split.Y+32
+			tester.Move(x, y)
+			img := tester.Image()
+			page := img.RGBAAt(width-1, int(split.Y))
+			for py := int(split.Y); py < height; py++ {
+				for px := width - 8; px < width; px++ {
+					if img.RGBAAt(px, py) != page {
+						t.Fatalf("unexpected paint at the outer scroll edge (%d, %d)", px, py)
+					}
+				}
+			}
+			if img.RGBAAt(int(x), int(y)) == page ||
+				img.RGBAAt(int(split.X+split.W/2), int(y)) != page ||
+				first.X+first.W > split.X-14 {
+				t.Fatalf("left scrollbar does not have its own gutter next to the inactive splitter")
+			}
+			tester.Scroll(first.X+20, y, 0, 320)
+			tester.Advance(400 * time.Millisecond)
+			if find("搜索任务") != search || find("Divider") != split ||
+				find("第 1 页 · 共 142 项") != pager || find("分页会话 01，已完成").Y >= second.Y {
+				t.Fatal("scrolling the left list did not keep the toolbar, pager and split fixed")
+			}
+		})
+	}
+}
+
+func TestSessionTitleTrimsLegacyClientPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		title, want string
+		explicit    bool
+	}{
+		{"Antigravity · lanmesh", "lanmesh", false},
+		{"Antigravity · command", "命令任务", false},
+		{"lanmesh", "lanmesh", false},
+		{"Antigravity · 发布验收", "Antigravity · 发布验收", true},
+	} {
+		session := protocol.SessionSummary{
+			Title: tc.title, ClientName: "Antigravity", Explicit: tc.explicit,
+			Origin: protocol.OriginMCP, LatestKind: protocol.Command,
+		}
+		if got := sessionTitle(session); got != tc.want {
+			t.Errorf("session title = %q, want %q", got, tc.want)
+		}
+		if got := sessionSource(session); got != "Antigravity" {
+			t.Errorf("session source = %q, want Antigravity", got)
+		}
+	}
 }
 
 func TestSessionTaskView(t *testing.T) {
@@ -423,6 +1273,24 @@ func TestPluginPendingChanges(t *testing.T) {
 	}
 }
 
+func TestMCPIntegrationCardsAndAgentDoctor(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	app.page = pluginsPage
+	snap := desktopFixture()
+	snap.Doctor.Agents = []protocol.AgentStatus{
+		{Name: "claude", Status: protocol.AgentReady, AuthStatus: protocol.AuthAuthenticated},
+		{Name: "gemini", Status: protocol.AgentDegraded, Detail: "版本检查超时"},
+	}
+	tester := shellTester(app, snap, 1250, 1250)
+	for _, label := range []string{"Antigravity", "Codex", "Claude Code", "Gemini CLI", "Cursor"} {
+		requireText(t, tester, label)
+	}
+	click(t, tester, "运行环境详情 · 1/1 就绪")
+	for _, label := range []string{"claude", "已检测到凭据", "gemini", "未就绪", "版本检查超时"} {
+		requireText(t, tester, label)
+	}
+}
+
 func newUIStore(t *testing.T) (*state.AppStore, host.Paths) {
 	t.Helper()
 	dir := t.TempDir()
@@ -487,5 +1355,55 @@ func TestSettingsSaveDesktopPreferences(t *testing.T) {
 	after, err := os.ReadFile(paths.Core)
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("desktop preference changed the core config: %v", err)
+	}
+}
+
+func TestSettingsSaveMultipleAgents(t *testing.T) {
+	store, paths := newUIStore(t)
+	initial := store.Snapshot()
+	initial.Settings.Agents = map[string]config.AgentConfig{
+		"custom-cli": {Adapter: "custom", Bin: "custom-tool", Env: map[string]string{"KEEP": "unchanged"}},
+	}
+	store.SaveSettings(state.FullSettings{CoreSettings: initial.Settings})
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return !s.Busy && s.Settings.Agents["custom-cli"].Bin == "custom-tool" })
+	app := New(store, nil, nil)
+	app.page, app.settings = settingsPage, newSettingsForm(store.Snapshot())
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.colors)
+		app.shell(c, store.Snapshot())
+	}, 1250, 1760)
+	click(t, tester, "高级执行设置")
+	tester.Advance(time.Second)
+	requireText(t, tester, "多 Agent 配置")
+	clickControl(t, tester, native.RoleTextField, "可执行文件（留空使用默认）")
+	tester.Type("claude-tool")
+	clickControl(t, tester, native.RolePopUpButton, "启用方式")
+	click(t, tester, "禁用")
+	clickControl(t, tester, native.RolePopUpButton, "配置 Agent")
+	requireText(t, tester, "custom-cli")
+	click(t, tester, "gemini")
+	clickControl(t, tester, native.RoleTextField, "默认参数（每行一项）")
+	tester.Type("--gemini-flag")
+	clickControl(t, tester, native.RolePopUpButton, "配置 Agent")
+	click(t, tester, "claude")
+	if edited := app.settings.agents["claude"]; edited.bin != "claude-tool" || edited.mode != "disabled" {
+		t.Fatalf("switching Agents lost edits: %+v", edited)
+	}
+	clickControl(t, tester, native.RolePopUpButton, "配置 Agent")
+	click(t, tester, "codex")
+	clickControl(t, tester, native.RoleTextField, "可执行文件（留空使用默认）")
+	tester.Key(native.Cmd, native.KeyA)
+	tester.Type("codex-tool")
+	clickControl(t, tester, native.RoleTextField, "Codex 默认参数（每行一项）")
+	tester.Type("--codex-flag")
+	click(t, tester, "保存执行设置")
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return !s.Busy && s.Settings.CodexBin == "codex-tool" })
+	core, _, err := paths.Load()
+	claude, gemini, codex := core.Agents["claude"], core.Agents["gemini"], core.Agents["codex"]
+	if err != nil || claude.Bin != "claude-tool" || claude.Enabled == nil || *claude.Enabled ||
+		!slices.Equal(gemini.Args, []string{"--gemini-flag"}) || core.Agents["custom-cli"].Env["KEEP"] != "unchanged" ||
+		core.CodexBin != "codex-tool" || codex.Bin != core.CodexBin ||
+		!slices.Equal(core.CodexArgs, []string{"--codex-flag"}) || !slices.Equal(codex.Args, core.CodexArgs) {
+		t.Fatalf("saved Agent settings = %+v, Codex = %q %v: %v", core.Agents, core.CodexBin, core.CodexArgs, err)
 	}
 }
