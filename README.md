@@ -1,7 +1,6 @@
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/banyan-logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/brand/banyan-logo-light.svg">
     <img alt="Banyan" src="assets/brand/banyan-logo-light.svg" width="360">
   </picture>
   <p><strong>独木成林。</strong> One trunk, many roots.</p>

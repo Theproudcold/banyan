@@ -9,32 +9,52 @@ Banyan 是面向局域网的轻量 Go 调度内核。Hub 汇集调度状态，Wo
 
 | 资产 | 使用场景 | 最小显示尺寸 |
 | --- | --- | --- |
-| `banyan-mark.svg` | 深色面板、集群身份标记 | 32 × 32 px |
-| `banyan-mark-light.svg` | 浅色文档、浅色界面图标 | 32 × 32 px |
+| `banyan-mark.svg` | 默认徽标，用于暖白面板和浅色文档 | 32 × 32 px |
+| `banyan-mark-dark.svg` | 用于深色界面的独立徽标 | 32 × 32 px |
 | `banyan-logo-dark.svg` | GitHub 暗色主题、深色横幅 | 224 px 宽 |
 | `banyan-logo-light.svg` | GitHub 亮色主题、浅色横幅 | 224 px 宽 |
 
-徽标使用透明的 64 × 64 画布。以 `(32, 34)` 为圆心，向上绘制半径为 24、16 和 8 的三层树冠。两侧水平枝架位于 `y=34`，范围为 `8–24` 和 `40–56`。五条气根以 `x=32` 为对称轴，分别落在 `(14, 48)`、`(20.5, 53.5)`、`(32, 57)`、`(43.5, 53.5)`、`(50, 48)`。横向锁合标志（lockup）在徽标右侧放置小写粗体 `banyan` 及细体英文副标。
+徽标使用透明的 64 × 64 画布。三层圆润的树冠由贝塞尔曲线勾出云朵般的边缘，由外围森林绿过渡到内层鼠尾草绿。微弯的主干与左右垂落的拱形气根在 `y=55` 的圆端地平线上汇合。横向锁合标志（lockup）在徽标右侧放置小写粗体 `banyan`，字标下方保留英文副标。
 
-以单个圆形节点的直径为 `1x`，从整枚标志可见轮廓向外保留至少 `2x` 的安全留白。按原始宽高比缩放。浅色背景使用深翠绿版本，深色背景使用薄荷绿版本。背景复杂时，选择有足够对比度的纯色区域。禁止拉伸、旋转、裁去树冠或气根、改变颜色顺序、描边加粗、添加阴影，或单独重排横向标志的文字和徽标。
+按原始宽高比缩放，以徽标画布边长的八分之一（原尺寸 8 个单位）作为可见轮廓外的最小安全留白。浅色背景优先使用默认徽标，深色背景使用暗底适配版。图片背景上应选用明暗均匀且对比清晰的区域。
 
-## Graphite & Mint 色板
+禁止拉伸、旋转、裁切树冠或气根，或单独重排横向标志的构成。禁止使用霓虹发光、外发光滤镜、电路板式折线和端点圆点，禁止把气根改造成电路走线。
+
+## 暖白纸感与森林树冠（Sunlit Paper & Forest Canopy）
 
 | 色名 | 色值 | 用途 |
 | --- | --- | --- |
-| Canopy Ink | `#111518` | 页面底色、亮色 Logo 字标 |
-| Bark Surface | `#1A2024` | 卡片与面板底色 |
-| Deep Slate | `#12171A` | 页眉、输入框、代码与日志底色 |
-| Root Line | `#323E45` | 边框和分隔线 |
-| Banyan Mint | `#A8EDCA` | 徽标渐变起点、焦点与主要操作 |
-| Jade Canopy | `#34D399` | 徽标渐变终点 |
-| Forest Core | `#142820` | 薄荷绿按钮文字 |
-| Warm Amber | `#FFD497` | 警告文字 |
-| Coral Alert | `#FFB5AA` | 错误和暂停等操作 |
-| Mist White | `#F0F4F2` | 主要文字、暗色 Logo 字标 |
-| Stone Muted | `#A6B6BA` | 次要文字、暗色 Logo 副标 |
+| Paper Canvas | `#F8F7F2` | 页面底色 |
+| Linen Surface | `#FFFFFF` | 卡片底色、主要和危险操作的反白文字 |
+| Warm Mist | `#F1EFE6` | 顶栏、输入框、代码与日志底色 |
+| Soft Pebble | `#E9E6DA` | 次级按钮与进度槽底色 |
+| Twig Line | `#DDD9CB` | 卡片边框与分隔线 |
+| Deep Bark | `#1C241E` | 主文字、浅色 Logo 字标 |
+| Moss Gray | `#5C695F` | 次要文字、浅色 Logo 副标 |
+| Canopy Forest | `#1F6B48` | 外层树冠、气根、主按钮、焦点和成功文字 |
+| Canopy Forest Hover | `#175538` | 主按钮悬停底色 |
+| New Leaf | `#3A9D6B` | 中层树冠与进度填充 |
+| Soft Sage | `#8FD1AE` | 内层树冠高光 |
+| Sage Tint | `#E3F2EA` | 成功标签底色 |
+| Trunk Green | `#184E36` | 主干、地平线 |
+| Sunlit Ochre | `#9A5B13` · `#FDF3E3` | 警告文字及其浅色底，桌面提示使用同一文字色 |
+| Terracotta | `#B83B2A` · `#FCECE9` · `#E5B4AC` | 暂停与错误的文字、浅底和边框 |
+| Control Line | `#7D8373` | 可操作表单控件的边界 |
 
-浅色徽标的渐变从深翠绿 `#0F766E` 到翠绿 `#10B981`，浅色 Logo 的副标使用 `#475569`。面板辅助色包括浮起表面 `#232B30`、成功底色 `#213A33`、警告底色 `#3B3022` 和错误底色 `#402B2A`。状态同时使用文字与颜色。
+卡片使用 1 px Twig Line 边框与 `0 1px 2px rgba(28, 36, 30, 0.04)` 投影。状态保留清晰的文字标签，进度条同时显示数值，并以森林绿勾边增强填充与轨道的区分。
+
+### 暗色背景兼容色
+
+| 元素 | 色值 |
+| --- | --- |
+| 外层树冠与气根 | `#2E8B5C` |
+| 中层树冠 | `#58BC88` |
+| 内层树冠 | `#A7E2C2` |
+| 主干与地平线 | `#8BD6B0` |
+| 暗色 Logo 字标 | `#F4F3EE` |
+| 暗色 Logo 副标 | `#A5B5AA` |
+
+暗底配色用于透明徽标和 GitHub 暗色主题的横向标志。Web 控制台统一使用暖白纸感主题。
 
 ## 字体与界面变量
 
@@ -55,8 +75,8 @@ Web 面板正文使用 `system-ui, "Segoe UI", sans-serif`，字号 `15px`，行
 | --- | --- |
 | [banyan-emblem.jpg](../assets/brand/banyan-emblem.jpg) | 高分辨率品牌徽章图 |
 | [banyan-social-preview.jpg](../assets/brand/banyan-social-preview.jpg) | 高分辨率社交预览横幅 |
-| [banyan-mark.svg](../assets/brand/banyan-mark.svg) | 薄荷绿独立徽标 |
-| [banyan-mark-light.svg](../assets/brand/banyan-mark-light.svg) | 深翠绿独立徽标 |
+| [banyan-mark.svg](../assets/brand/banyan-mark.svg) | 默认暖白背景有机榕树徽标 |
+| [banyan-mark-dark.svg](../assets/brand/banyan-mark-dark.svg) | 暗色背景有机榕树徽标 |
 | [banyan-logo-dark.svg](../assets/brand/banyan-logo-dark.svg) | 暗色背景横向锁合标志 |
 | [banyan-logo-light.svg](../assets/brand/banyan-logo-light.svg) | 亮色背景横向锁合标志 |
 | [design-tokens.json](../assets/brand/design-tokens.json) | 供工具读取的 Design Tokens |

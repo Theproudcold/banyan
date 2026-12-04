@@ -1,25 +1,30 @@
 {
   "color": {
     "brand": {
-      "mint": "#A8EDCA",
-      "jade": "#34D399",
-      "mint-ink": "#142820"
+      "forest": "#1F6B48",
+      "forest-hover": "#175538",
+      "leaf": "#3A9D6B",
+      "sage": "#8FD1AE",
+      "trunk": "#184E36"
     },
     "surface": {
-      "page": "#111518",
-      "surface": "#1A2024",
-      "inset": "#12171A",
-      "raised": "#232B30",
-      "line": "#323E45"
+      "page": "#F8F7F2",
+      "surface": "#FFFFFF",
+      "inset": "#F1EFE6",
+      "raised": "#E9E6DA",
+      "line": "#DDD9CB",
+      "control-line": "#7D8373"
     },
     "semantic": {
-      "ink": "#F0F4F2",
-      "muted": "#A6B6BA",
-      "mint-surface": "#213A33",
-      "amber": "#FFD497",
-      "amber-surface": "#3B3022",
-      "red": "#FFB5AA",
-      "red-surface": "#402B2A"
+      "ink": "#1C241E",
+      "muted": "#5C695F",
+      "action-ink": "#FFFFFF",
+      "sage-tint": "#E3F2EA",
+      "amber": "#9A5B13",
+      "amber-surface": "#FDF3E3",
+      "red": "#B83B2A",
+      "red-surface": "#FCECE9",
+      "red-line": "#E5B4AC"
     }
   },
   "typography": {
@@ -41,6 +46,9 @@
     "space-3": "12px",
     "space-4": "16px",
     "gap": "20px"
+  },
+  "elevation": {
+    "card-shadow": "0 1px 2px rgba(28, 36, 30, 0.04)"
   },
   "layout": {
     "content": "1460px"
