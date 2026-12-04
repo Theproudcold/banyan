@@ -391,6 +391,15 @@ func (hub *Hub) serveSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid session_id")
 		return
 	}
+	detail := hub.sessionDetail(id)
+	if detail == nil {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (hub *Hub) sessionDetail(id string) *protocol.SessionDetail {
 	hub.mu.Lock()
 	jobs := hub.jobsInSession(id)
 	for i := range jobs {
@@ -398,14 +407,13 @@ func (hub *Hub) serveSession(w http.ResponseWriter, r *http.Request) {
 	}
 	hub.mu.Unlock()
 	if len(jobs) == 0 {
-		writeError(w, http.StatusNotFound, "session not found")
-		return
+		return nil
 	}
 	detail := protocol.SessionDetail{SessionSummary: summarizeSession(id, jobs), Jobs: make([]protocol.JobRecord, 0, len(jobs))}
 	for _, job := range jobs {
 		detail.Jobs = append(detail.Jobs, publicJob(job.JobRecord))
 	}
-	writeJSON(w, http.StatusOK, detail)
+	return &detail
 }
 
 func (hub *Hub) serveCancelSession(w http.ResponseWriter, r *http.Request) {

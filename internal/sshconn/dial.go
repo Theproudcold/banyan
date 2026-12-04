@@ -39,6 +39,7 @@ type Client struct {
 	raw         *ssh.Client
 	jumps       []*ssh.Client
 	transport   net.Conn
+	remoteAddr  string
 	fingerprint string
 	authorized  string
 	done        chan struct{}
@@ -49,6 +50,7 @@ type Client struct {
 func (c *Client) HostKeyFingerprint() string { return c.fingerprint }
 func (c *Client) HostKeyAuthorized() string  { return c.authorized }
 func (c *Client) RawClient() *ssh.Client     { return c.raw }
+func (c *Client) RemoteAddr() string         { return c.remoteAddr }
 
 func (c *Client) NewSession() (*ssh.Session, error) {
 	return c.raw.NewSession()
@@ -179,8 +181,15 @@ func Dial(ctx context.Context, opts DialOptions) (*Client, error) {
 		}
 		clients = append(clients, raw)
 	}
+	// A jump tunnel exposes the configured endpoint, while a direct socket
+	// also provides the resolved peer IP.
+	remoteAddr := route[len(route)-1].addr
+	if len(route) == 1 {
+		remoteAddr = transport.RemoteAddr().String()
+	}
 	client := &Client{
 		raw: clients[len(clients)-1], jumps: clients[:len(clients)-1], transport: transport,
+		remoteAddr:  remoteAddr,
 		fingerprint: ssh.FingerprintSHA256(presented), authorized: authorizedHostKey(presented),
 		done: make(chan struct{}),
 	}

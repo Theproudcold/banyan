@@ -84,6 +84,7 @@ const (
 type NodeInfo struct {
 	NodeID                  string            `json:"node_id"`
 	Name                    string            `json:"name"`
+	RemoteAddr              string            `json:"remote_addr,omitempty"`
 	OS                      string            `json:"os"`
 	Arch                    string            `json:"arch"`
 	Role                    string            `json:"role"`
@@ -171,11 +172,119 @@ type ClusterEvent struct {
 	NodeID        string          `json:"node_id,omitempty"`
 	JobID         string          `json:"job_id,omitempty"`
 	WorkflowID    string          `json:"workflow_id,omitempty"`
+	AlertID       string          `json:"alert_id,omitempty"`
 	SessionID     string          `json:"session_id,omitempty"`
+	ThreadRef     string          `json:"thread_ref,omitempty"`
+	TriggerID     string          `json:"trigger_id,omitempty"`
 	CapabilityRev uint64          `json:"capability_rev,omitempty"`
 	Status        string          `json:"status,omitempty"`
 	Summary       string          `json:"summary,omitempty"`
 	Payload       json.RawMessage `json:"payload,omitempty"`
+}
+
+const (
+	TriggerGitHub   = "github"
+	TriggerCI       = "ci"
+	TriggerIM       = "im"
+	TriggerSchedule = "schedule"
+	TriggerWebhook  = "webhook"
+	TriggerCustom   = "custom"
+
+	DecisionDispatched      = "dispatched"
+	DecisionDirectRouted    = "direct_routed"
+	DecisionWorkflowStarted = "workflow_started"
+	DecisionDroppedFast     = "dropped_fast"
+	DecisionDroppedSlow     = "dropped_slow"
+	DecisionDeduped         = "deduped"
+	DecisionPaused          = "paused"
+	DecisionError           = "error"
+
+	ThreadActive = "active"
+	ThreadPaused = "paused"
+	ThreadClosed = "closed"
+)
+
+type TriggerEvent struct {
+	Source       string            `json:"source"`
+	EventType    string            `json:"event_type"`
+	ThreadRef    string            `json:"thread_ref,omitempty"`
+	Repo         string            `json:"repo,omitempty"`
+	RepoPath     string            `json:"repo_path,omitempty"`
+	Sender       string            `json:"sender,omitempty"`
+	Subject      string            `json:"subject,omitempty"`
+	Body         string            `json:"body,omitempty"`
+	URL          string            `json:"url,omitempty"`
+	Labels       []string          `json:"labels,omitempty"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
+	DedupeKey    string            `json:"dedupe_key,omitempty"`
+	Agent        string            `json:"agent,omitempty"`
+	Model        string            `json:"model,omitempty"`
+	Sandbox      string            `json:"sandbox,omitempty"`
+	BypassFilter bool              `json:"bypass_filter,omitempty"`
+}
+
+type TriggerRecord struct {
+	TriggerID   string       `json:"trigger_id"`
+	Event       TriggerEvent `json:"event"`
+	Decision    string       `json:"decision"`
+	Rule        string       `json:"rule,omitempty"`
+	Reason      string       `json:"reason,omitempty"`
+	Path        string       `json:"path"`
+	SessionID   string       `json:"session_id,omitempty"`
+	JobID       string       `json:"job_id,omitempty"`
+	WorkflowID  string       `json:"workflow_id,omitempty"`
+	Agent       string       `json:"agent,omitempty"`
+	NodeID      string       `json:"node_id,omitempty"`
+	ReceivedAt  time.Time    `json:"received_at"`
+	ProcessedAt time.Time    `json:"processed_at"`
+}
+
+type ThreadSubscription struct {
+	ThreadRef      string    `json:"thread_ref"`
+	Status         string    `json:"status"`
+	SessionID      string    `json:"session_id"`
+	Rule           string    `json:"rule,omitempty"`
+	Repo           string    `json:"repo,omitempty"`
+	RepoPath       string    `json:"repo_path,omitempty"`
+	Agent          string    `json:"agent,omitempty"`
+	Model          string    `json:"model,omitempty"`
+	Sandbox        string    `json:"sandbox,omitempty"`
+	NodeID         string    `json:"node_id,omitempty"`
+	LastJobID      string    `json:"last_job_id,omitempty"`
+	LastWorkflowID string    `json:"last_workflow_id,omitempty"`
+	LastBranch     string    `json:"last_branch,omitempty"`
+	TriggerCount   int       `json:"trigger_count"`
+	Summary        string    `json:"summary,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+	LastTriggerAt  time.Time `json:"last_trigger_at,omitzero"`
+}
+
+type ThreadDetail struct {
+	ThreadSubscription
+	Triggers []TriggerRecord `json:"triggers"`
+	Session  *SessionDetail  `json:"session,omitempty"`
+}
+
+type RouterStats struct {
+	TotalTriggers   int `json:"total_triggers"`
+	Dispatched      int `json:"dispatched"`
+	DirectRouted    int `json:"direct_routed"`
+	WorkflowStarted int `json:"workflow_started"`
+	DroppedFast     int `json:"dropped_fast"`
+	DroppedSlow     int `json:"dropped_slow"`
+	Deduped         int `json:"deduped"`
+	Errors          int `json:"errors"`
+}
+
+type RouterStatus struct {
+	Enabled       bool        `json:"enabled"`
+	RuleCount     int         `json:"rule_count"`
+	ScheduleCount int         `json:"schedule_count"`
+	ActiveThreads int         `json:"active_threads"`
+	TotalThreads  int         `json:"total_threads"`
+	LLMConfigured bool        `json:"llm_configured"`
+	Stats         RouterStats `json:"stats"`
 }
 
 type PluginSummary struct {
@@ -577,6 +686,61 @@ type WorkflowStageResult struct {
 	Summary           string   `json:"summary,omitempty"`
 	ErrorHighlights   []string `json:"error_highlights,omitempty"`
 	Error             string   `json:"error,omitempty"`
+}
+
+const (
+	WatchdogStalled         = "stalled"
+	WatchdogDispatchTimeout = "dispatch_timeout"
+	WatchdogErrorLoop       = "error_loop"
+	WatchdogNodeOffline     = "node_offline"
+
+	WatchdogActionAlert  = "alert"
+	WatchdogActionCancel = "cancel"
+	WatchdogActionRetry  = "retry"
+)
+
+type WatchdogAlert struct {
+	AlertID          string    `json:"alert_id"`
+	Kind             string    `json:"kind"`
+	JobID            string    `json:"job_id"`
+	NodeID           string    `json:"node_id"`
+	SessionID        string    `json:"session_id,omitempty"`
+	Agent            string    `json:"agent,omitempty"`
+	Severity         string    `json:"severity"`
+	Detail           string    `json:"detail"`
+	SampleLine       string    `json:"sample_line,omitempty"`
+	ActionTaken      string    `json:"action_taken"`
+	ReplacementJobID string    `json:"replacement_job_id,omitempty"`
+	Acknowledged     bool      `json:"acknowledged"`
+	DetectedAt       time.Time `json:"detected_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+type WatchdogJobHealth struct {
+	JobID       string   `json:"job_id"`
+	NodeID      string   `json:"node_id"`
+	Kind        string   `json:"kind"`
+	Agent       string   `json:"agent,omitempty"`
+	Status      string   `json:"status"`
+	IdleSec     int64    `json:"idle_sec"`
+	OutputBytes uint64   `json:"output_bytes"`
+	NodeOnline  bool     `json:"node_online"`
+	Anomalies   []string `json:"anomalies,omitempty"`
+}
+
+type WatchdogStatus struct {
+	Enabled              bool                `json:"enabled"`
+	Action               string              `json:"action"`
+	ScanIntervalSec      int                 `json:"scan_interval_sec"`
+	StallTimeoutSec      int                 `json:"stall_timeout_sec"`
+	DispatchTimeoutSec   int                 `json:"dispatch_timeout_sec"`
+	OfflineGraceSec      int                 `json:"offline_grace_sec"`
+	RepeatErrorThreshold int                 `json:"repeat_error_threshold"`
+	MaxRetries           int                 `json:"max_retries"`
+	ScanCount            uint64              `json:"scan_count"`
+	LastScanAt           time.Time           `json:"last_scan_at,omitzero"`
+	ActiveJobs           []WatchdogJobHealth `json:"active_jobs"`
+	Alerts               []WatchdogAlert     `json:"alerts"`
 }
 
 type FileOverlap struct {

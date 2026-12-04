@@ -716,6 +716,29 @@ func readTestJobStatus(t *testing.T, reader *bufio.Reader, event string) protoco
 	return job
 }
 
+func TestStatusReportsHubAndWorkerIdentity(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir, cfg.NodeName = "test-credential", t.TempDir(), "test-hub"
+	mesh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mesh.Close)
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+
+	registerTestWorker(t, server, cfg.Token, protocol.NodeInfo{
+		NodeID: "runner", Role: protocol.Runner, RemoteAddr: "192.0.2.10",
+	})
+	status := mesh.Status()
+	if status.HubName != cfg.NodeName {
+		t.Errorf("hub name = %q, want %q", status.HubName, cfg.NodeName)
+	}
+	if len(status.Nodes) != 1 || status.Nodes[0].NodeID != "runner" || status.Nodes[0].RemoteAddr != "127.0.0.1" {
+		t.Fatalf("registered worker identity = %+v", status.Nodes)
+	}
+}
+
 func registerTestWorker(t *testing.T, server *httptest.Server, token string, node protocol.NodeInfo) (*ws.Conn, protocol.PauseState) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

@@ -162,14 +162,8 @@ func (hub *Hub) serveStartWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	switch req.Mode {
-	case protocol.WorkflowRelay, protocol.WorkflowFanout:
-	default:
-		writeError(w, http.StatusBadRequest, "workflow mode must be relay or fanout")
-		return
-	}
-	if strings.TrimSpace(req.RepoPath) == "" || len(req.Stages) == 0 {
-		writeError(w, http.StatusBadRequest, "workflow requires repo_path and at least one stage")
+	if err := validateWorkflowRequest(req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	var bodyID json.RawMessage
@@ -180,7 +174,27 @@ func (hub *Hub) serveStartWorkflow(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	record, status, err := hub.submitWorkflow(req, session)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, status, record)
+}
 
+func validateWorkflowRequest(req protocol.WorkflowRequest) error {
+	switch req.Mode {
+	case protocol.WorkflowRelay, protocol.WorkflowFanout:
+	default:
+		return errors.New("workflow mode must be relay or fanout")
+	}
+	if strings.TrimSpace(req.RepoPath) == "" || len(req.Stages) == 0 {
+		return errors.New("workflow requires repo_path and at least one stage")
+	}
+	return nil
+}
+
+func (hub *Hub) submitWorkflow(req protocol.WorkflowRequest, session sessionInput) (protocol.WorkflowRecord, int, error) {
 	id := requestID()
 	session.ID, session.Explicit = cmp.Or(session.ID, "wf-"+id[:16]), true
 	session.ThreadRef = cmp.Or(session.ThreadRef, protocol.CleanSessionText(req.ThreadRef, 128))
@@ -199,8 +213,7 @@ func (hub *Hub) serveStartWorkflow(w http.ResponseWriter, r *http.Request) {
 			Selector: agentSelector(stage.Agent, stage.Selector),
 		}
 		if err := validateAgentJob(input); err != nil {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("stage %d: %v", i+1, err))
-			return
+			return protocol.WorkflowRecord{}, http.StatusBadRequest, fmt.Errorf("stage %d: %w", i+1, err)
 		}
 		name := cmp.Or(protocol.CleanSessionText(stage.Name, 120), fmt.Sprintf("%s-%d", stage.Agent, i+1))
 		record.Stages[i] = protocol.WorkflowStageResult{
@@ -209,11 +222,8 @@ func (hub *Hub) serveStartWorkflow(w http.ResponseWriter, r *http.Request) {
 		inputs[i] = input
 	}
 
-	if status, err := hub.startWorkflow(record, req, inputs, session); err != nil {
-		writeError(w, status, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusAccepted, record)
+	status, err := hub.startWorkflow(record, req, inputs, session)
+	return record, status, err
 }
 
 func (hub *Hub) startWorkflow(record protocol.WorkflowRecord, req protocol.WorkflowRequest, inputs []protocol.RemoteAgentRequest, session sessionInput) (int, error) {
@@ -482,15 +492,33 @@ func (hub *Hub) runWorkflowStage(ctx context.Context, state *workflowState, req 
 			input.Prompt = workflowHandoff(prev) + input.Prompt
 		}
 	}
-	job, err := hub.dispatchWorkflowStage(snapshotCtx, req, snapshot, input, node.NodeID, prev.JobID, session)
+	retry := retrySpec{workflowCtx: ctx}
+	if input.BaseBranch != "" {
+		retry.relayHistory = slices.Clone(history)
+	}
+	job, err := hub.dispatchWorkflowStage(snapshotCtx, req, snapshot, input, node.NodeID, prev.JobID, session, retry)
 	cancel()
 	if err != nil {
 		return fail(err)
 	}
 
-	stage.JobID, stage.NodeID = job.JobID, job.NodeID
-	hub.updateWorkflow(state, func(record *protocol.WorkflowRecord) { record.Stages[stage.Index] = stage })
-	result, ok, waitErr := hub.waitJob(ctx, job.JobID)
+	var result protocol.JobRecord
+	var ok bool
+	var waitErr error
+	for {
+		stage.JobID, stage.NodeID = job.JobID, job.NodeID
+		hub.updateWorkflow(state, func(record *protocol.WorkflowRecord) { record.Stages[stage.Index] = stage })
+		result, ok, waitErr = hub.waitJobTransition(ctx, job.JobID, true)
+		if !ok || (result.Status != protocol.Cancelled && result.Status != protocol.Cancelling) {
+			break
+		}
+		replacementID := hub.waitWatchdogReplacement(job.JobID)
+		replacement, found := hub.store.Get(replacementID)
+		if !found {
+			break
+		}
+		job = replacement
+	}
 	if !ok {
 		stage.Status, stage.Error = protocol.Failed, "child job not found"
 		return stage
@@ -536,8 +564,9 @@ func (hub *Hub) runWorkflowStage(ctx context.Context, state *workflowState, req 
 	return stage
 }
 
-func (hub *Hub) dispatchWorkflowStage(ctx context.Context, req protocol.WorkflowRequest, snapshot *protocol.SyncPayload, input protocol.RemoteAgentRequest, nodeID, parentID string, session sessionInput) (protocol.JobRecord, error) {
+func (hub *Hub) dispatchWorkflowStage(ctx context.Context, req protocol.WorkflowRequest, snapshot *protocol.SyncPayload, input protocol.RemoteAgentRequest, nodeID, parentID string, session sessionInput, retry retrySpec) (protocol.JobRecord, error) {
 	attempted := make(map[string]bool)
+	input.RepoPath = req.RepoPath
 	for {
 		var err error
 		input.Snapshot, _, err = hub.snapshotForNode(ctx, req.RepoPath, snapshot, nodeID)
@@ -547,7 +576,7 @@ func (hub *Hub) dispatchWorkflowStage(ctx context.Context, req protocol.Workflow
 		if err := ctx.Err(); err != nil {
 			return protocol.JobRecord{}, err
 		}
-		job, status, err := hub.dispatchAgentJob(input, nodeID, parentID, session.ThreadRef, session)
+		job, status, err := hub.dispatchAgentJob(input, nodeID, parentID, session.ThreadRef, session, retry)
 		if status != http.StatusConflict || req.Mode != protocol.WorkflowFanout {
 			return job, err
 		}

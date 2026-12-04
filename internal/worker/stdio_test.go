@@ -240,7 +240,7 @@ func startStdioWorker(t *testing.T, mesh *hub.Hub, cfg config.Config, expected s
 		defer close(pair.hubDone)
 		conn, err := transport.AcceptStdio(hubCtx, hubIn, hubOut, closeHubStreams)
 		if err == nil {
-			err = mesh.AttachTrustedWorker(hubCtx, conn, expected)
+			err = mesh.AttachTrustedWorker(hubCtx, conn, expected, "")
 		}
 		pair.hubErr = err
 	}()

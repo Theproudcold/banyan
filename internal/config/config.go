@@ -17,10 +17,12 @@ import (
 )
 
 type Config struct {
-	ListenAddr   string `json:"listen_addr"`
-	Token        string `json:"token"`
-	DataDir      string `json:"data_dir"`
-	GlobalPaused bool   `json:"global_paused"`
+	ListenAddr   string         `json:"listen_addr"`
+	Token        string         `json:"token"`
+	DataDir      string         `json:"data_dir"`
+	GlobalPaused bool           `json:"global_paused"`
+	Watchdog     WatchdogConfig `json:"watchdog,omitempty,omitzero"`
+	Router       RouterConfig   `json:"router,omitempty,omitzero"`
 
 	WorkerTokens       map[string]string `json:"worker_tokens,omitempty"`
 	SSHBinaryMirrorURL string            `json:"ssh_binary_mirror_url,omitempty"`
@@ -58,6 +60,66 @@ type Config struct {
 	Agents                         map[string]AgentConfig `json:"agents,omitempty"`
 	CapabilityScanIntervalSec      int                    `json:"capability_scan_interval_sec,omitempty"`
 	CapabilityDeepProbeIntervalSec int                    `json:"capability_deep_probe_interval_sec,omitempty"`
+}
+
+type RouterConfig struct {
+	Enabled             *bool                   `json:"enabled,omitempty"` // nil enables the router
+	GitHubWebhookSecret string                  `json:"github_webhook_secret,omitempty"`
+	IMWebhookSecret     string                  `json:"im_webhook_secret,omitempty"`
+	Repos               map[string]string       `json:"repos,omitempty"`
+	LLMBaseURL          string                  `json:"llm_base_url,omitempty"`
+	LLMModel            string                  `json:"llm_model,omitempty"`
+	LLMAPIKeyEnv        string                  `json:"llm_api_key_env,omitempty"`
+	LLMTimeoutSec       int                     `json:"llm_timeout_sec,omitempty"`
+	Rules               []RouterRule            `json:"rules,omitempty"`
+	Schedules           []ScheduleTriggerConfig `json:"schedules,omitempty"`
+}
+
+type RouterRule struct {
+	Name            string                       `json:"name"`
+	Enabled         *bool                        `json:"enabled,omitempty"` // nil enables the rule
+	Sources         []string                     `json:"sources,omitempty"`
+	EventTypes      []string                     `json:"event_types,omitempty"`
+	Repos           []string                     `json:"repos,omitempty"`
+	IgnoreSenders   []string                     `json:"ignore_senders,omitempty"`
+	IncludePatterns []string                     `json:"include_patterns,omitempty"`
+	ExcludePatterns []string                     `json:"exclude_patterns,omitempty"`
+	RequireMention  string                       `json:"require_mention,omitempty"`
+	CooldownSec     int                          `json:"cooldown_sec,omitempty"`
+	SemanticFilter  bool                         `json:"semantic_filter,omitempty"`
+	SemanticPolicy  string                       `json:"semantic_policy,omitempty"`
+	RepoPath        string                       `json:"repo_path,omitempty"`
+	Agent           string                       `json:"agent,omitempty"`
+	Model           string                       `json:"model,omitempty"`
+	Sandbox         string                       `json:"sandbox,omitempty"`
+	TimeoutSec      int                          `json:"timeout_sec,omitempty"`
+	IncludeOverlay  bool                         `json:"include_overlay,omitempty"`
+	WorkflowMode    string                       `json:"workflow_mode,omitempty"` // "", "relay", or "fanout"
+	Stages          []protocol.WorkflowStageSpec `json:"stages,omitempty"`
+	PromptTemplate  string                       `json:"prompt_template,omitempty"`
+	Selector        protocol.ScheduleSelector    `json:"selector,omitempty"`
+}
+
+type ScheduleTriggerConfig struct {
+	Name        string `json:"name"`
+	Enabled     *bool  `json:"enabled,omitempty"`
+	IntervalSec int    `json:"interval_sec"`
+	ThreadRef   string `json:"thread_ref,omitempty"`
+	Repo        string `json:"repo,omitempty"`
+	RepoPath    string `json:"repo_path,omitempty"`
+	Subject     string `json:"subject,omitempty"`
+	Body        string `json:"body,omitempty"`
+}
+
+type WatchdogConfig struct {
+	Enabled              *bool  `json:"enabled,omitempty"`
+	ScanIntervalSec      int    `json:"scan_interval_sec,omitempty"`
+	StallTimeoutSec      int    `json:"stall_timeout_sec,omitempty"`
+	DispatchTimeoutSec   int    `json:"dispatch_timeout_sec,omitempty"`
+	OfflineGraceSec      int    `json:"offline_grace_sec,omitempty"`
+	RepeatErrorThreshold int    `json:"repeat_error_threshold,omitempty"`
+	Action               string `json:"action,omitempty"`
+	MaxRetries           int    `json:"max_retries,omitempty"`
 }
 
 type SSHHostConfig struct {

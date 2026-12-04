@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,29 @@ import (
 
 	"banyan/internal/protocol"
 )
+
+func TestWatchdogConfigRoundTrip(t *testing.T) {
+	disabled := false
+	want := WatchdogConfig{
+		Enabled: &disabled, ScanIntervalSec: 7, StallTimeoutSec: 90, DispatchTimeoutSec: 12,
+		OfflineGraceSec: 35, RepeatErrorThreshold: 3, Action: protocol.WatchdogActionRetry, MaxRetries: 2,
+	}
+	file := filepath.Join(t.TempDir(), "banyan.json")
+	raw, err := json.Marshal(Config{Watchdog: want})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(file)
+	if err != nil || !reflect.DeepEqual(loaded.Watchdog, want) {
+		t.Fatalf("watchdog config = %+v (%v)", loaded.Watchdog, err)
+	}
+	if raw, err := json.Marshal(Defaults()); err != nil || strings.Contains(string(raw), `"watchdog"`) {
+		t.Fatalf("default config should omit watchdog: %s (%v)", raw, err)
+	}
+}
 
 func TestSSHHostConfigFile(t *testing.T) {
 	filename := filepath.Join(t.TempDir(), "banyan.json")
@@ -126,6 +150,41 @@ func TestEffectiveAgents(t *testing.T) {
 	cfg.Agents["codex"] = AgentConfig{Args: []string{}}
 	if codex := cfg.EffectiveAgents()["codex"]; codex.Bin != "legacy-codex" || codex.Args == nil || len(codex.Args) != 0 {
 		t.Errorf("explicit empty args: %+v", codex)
+	}
+}
+
+func TestRouterConfigRoundTrip(t *testing.T) {
+	cfg := Defaults()
+	raw, err := json.Marshal(cfg)
+	if err != nil || strings.Contains(string(raw), `"router":`) {
+		t.Fatalf("zero-value router changed the legacy config JSON: %s (%v)", raw, err)
+	}
+	cfg.Router = RouterConfig{
+		Enabled: new(true), GitHubWebhookSecret: "github-test", IMWebhookSecret: "im-test",
+		Repos: map[string]string{"owner/repo": "repo"}, LLMBaseURL: "https://example.test/v1",
+		LLMModel: "classifier", LLMAPIKeyEnv: "ROUTER_TEST_KEY", LLMTimeoutSec: 7,
+		Rules: []RouterRule{{
+			Name: "review", Sources: []string{"github"}, EventTypes: []string{"comment"},
+			Repos: []string{"owner/repo"}, IgnoreSenders: []string{"review-bot"},
+			IncludePatterns: []string{"review"}, ExcludePatterns: []string{"skip"},
+			RequireMention: "@banyan", CooldownSec: 15, SemanticFilter: true, SemanticPolicy: "Review requests only",
+			RepoPath: "repo", Agent: "codex", Model: "agent-model", Sandbox: "read-only",
+			TimeoutSec: 50, IncludeOverlay: true, WorkflowMode: protocol.WorkflowRelay,
+			Stages:         []protocol.WorkflowStageSpec{{Agent: "codex", Prompt: "Review it"}},
+			PromptTemplate: "{{.Subject}}", Selector: protocol.ScheduleSelector{TargetNode: "runner-a"},
+		}},
+		Schedules: []ScheduleTriggerConfig{{
+			Name: "daily", Enabled: new(false), IntervalSec: 86400, ThreadRef: "maintenance",
+			Repo: "owner/repo", RepoPath: "repo", Subject: "Check build", Body: "Report failing builds.",
+		}},
+	}
+	path := filepath.Join(t.TempDir(), "router.json")
+	if err := cfg.SaveNew(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path)
+	if err != nil || !reflect.DeepEqual(got, cfg) {
+		t.Fatalf("round trip changed router config: %+v (%v)", got.Router, err)
 	}
 }
 

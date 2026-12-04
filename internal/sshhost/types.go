@@ -10,7 +10,7 @@ import (
 )
 
 type HubBridge interface {
-	AttachTrustedWorker(ctx context.Context, conn transport.Conn, expectedNodeID string) error
+	AttachTrustedWorker(ctx context.Context, conn transport.Conn, expectedNodeID, remoteAddr string) error
 	IssueWorkerToken(nodeID string) (string, error)
 	RevokeWorkerToken(nodeID string) error
 	IsNodeOnline(nodeID string) bool

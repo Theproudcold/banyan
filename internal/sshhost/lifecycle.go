@@ -254,7 +254,7 @@ func (m *Manager) runStdio(ctx context.Context, host *managedHost, client *sshco
 	var attachedErr error
 	go func() {
 		defer close(done)
-		attachedErr = m.bridge.AttachTrustedWorker(ctx, conn, host.Config.ID)
+		attachedErr = m.bridge.AttachTrustedWorker(ctx, conn, host.Config.ID, client.RemoteAddr())
 	}()
 	defer func() {
 		_ = conn.Close()

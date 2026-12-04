@@ -252,7 +252,9 @@ func TestStdioProtocolAndFixedCatalog(t *testing.T) {
 		len(initialization.Instructions) > 2000 || !strings.Contains(initialization.Instructions, "transfer_files") ||
 		!strings.Contains(initialization.Instructions, "fetch_files") ||
 		!strings.Contains(initialization.Instructions, "cluster_status(refresh: true)") ||
-		!strings.Contains(initialization.Instructions, "run_remote_agent") {
+		!strings.Contains(initialization.Instructions, "run_remote_agent") || !strings.Contains(initialization.Instructions, "run_agent_workflow") ||
+		!strings.Contains(initialization.Instructions, "watchdog_inspect") ||
+		!strings.Contains(initialization.Instructions, "router_control") {
 		t.Fatalf("bad negotiation: %+v", init)
 	}
 	for _, guidance := range []string{
@@ -282,14 +284,14 @@ func TestStdioProtocolAndFixedCatalog(t *testing.T) {
 
 func assertCatalog(t *testing.T, raw json.RawMessage) {
 	t.Helper()
-	want := []string{"cluster_status", "discover_plugins", "call_plugin_tool", "run_command", "run_pipeline", "run_remote_codex", "job_inspect", "transfer_files", "fetch_files", "run_remote_agent"}
+	want := []string{"cluster_status", "discover_plugins", "call_plugin_tool", "run_command", "run_pipeline", "run_remote_codex", "job_inspect", "transfer_files", "fetch_files", "run_remote_agent", "run_agent_workflow", "watchdog_inspect", "router_control"}
 	var catalog struct {
 		Tools []protocol.MCPTool `json:"tools"`
 	}
 	if err := json.Unmarshal(raw, &catalog); err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) >= 8<<10 || len(catalog.Tools) != len(want) {
+	if len(raw) >= 10<<10 || len(catalog.Tools) != len(want) {
 		t.Fatalf("unexpected catalog: %d tools, %d bytes", len(catalog.Tools), len(raw))
 	}
 	for i, tool := range catalog.Tools {
@@ -297,6 +299,30 @@ func assertCatalog(t *testing.T, raw json.RawMessage) {
 			t.Fatalf("tool %d is %+v, expected %q", i, tool, want[i])
 		}
 		switch tool.Name {
+		case "router_control":
+			var schema struct {
+				Properties map[string]struct {
+					Type string
+					Enum []string
+				}
+				Required []string
+			}
+			if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(schema.Required, []string{"action"}) ||
+				!slices.Equal(schema.Properties["action"].Enum, []string{"status", "threads", "thread", "triggers", "emit", "set_thread_state"}) ||
+				len(schema.Properties) != 7 {
+				t.Fatalf("invalid router_control schema: %s", tool.InputSchema)
+			}
+			for field, want := range map[string]string{
+				"thread_ref": "string", "status": "string", "source": "string",
+				"decision": "string", "limit": "integer", "event": "object",
+			} {
+				if schema.Properties[field].Type != want {
+					t.Fatalf("router_control %s must have type %s", field, want)
+				}
+			}
 		case "call_plugin_tool", "run_command", "run_pipeline", "run_remote_codex", "run_remote_agent", "transfer_files":
 			var schema struct {
 				Properties map[string]struct {
@@ -331,12 +357,15 @@ func assertCatalog(t *testing.T, raw json.RawMessage) {
 		0: {`"refresh":{"type":"boolean"}`, `"node_id":{"type":"string"}`},
 		3: {`"shell":{"enum":["auto","pwsh","powershell","cmd","sh","bash"]}`, `"stdin":{"type":"string"}`, `"gui_exclusive":{"type":"boolean"}`},
 		4: {`"shell":{"enum":["auto","pwsh","powershell","cmd","sh","bash"]}`, `"stdin":{"type":"string"}`, `"gui_exclusive":{"type":"boolean"}`},
-		6: {`"raw":{"type":"boolean"}`, `"tail":{"type":"boolean"}`, `"list":{"enum":["jobs","sessions"]}`, `"session_id":{"type":"string"}`, `"status":{"type":"string"}`,
+		6: {`"raw":{"type":"boolean"}`, `"tail":{"type":"boolean"}`, `"list":{"enum":["jobs","sessions","workflows"]}`, `"session_id":{"type":"string"}`, `"workflow_id":{"type":"string"}`, `"status":{"type":"string"}`,
 			`"wait_for_log":{"type":"string"}`, `"wait_for_port":{"type":"integer"}`},
 		8: {`"mode":{"enum":["list","read","pull"]}`, `"required":["mode","source_dir"]`, `"target_node":{"type":"string"}`,
 			`"os":{"type":"string"}`, `"require_caps":{"type":"array"`, `"strategy":{"type":"string"}`},
 		9: {`"required":["agent","repo_path","prompt"]`, `"model":{"type":"string"}`, `"include_overlay":{"type":"boolean"}`,
 			`"continue_job_id":{"type":"string"}`, `"base_branch":{"type":"string"}`, `"parent_job_id":{"type":"string"}`, `"thread_ref":{"type":"string"}`},
+		10: {`"mode":{"enum":["relay","fanout"]}`, `"required":["mode","repo_path","stages"]`, `"stages":{"type":"array"`,
+			`"pass_summary":{"type":"boolean"}`, `"max_parallel":{"type":"integer"}`, `"target_node":{"type":"string"}`},
+		11: {`"scan":{"type":"boolean"}`, `"ack_alert_id":{"type":"string"}`, `"action":{"enum":["ack","cancel","retry"]}`},
 	} {
 		for _, field := range fields {
 			if !bytes.Contains(catalog.Tools[i].InputSchema, []byte(field)) {
@@ -414,6 +443,192 @@ func TestGatewayRemoteAgentAndCapabilityRefresh(t *testing.T) {
 	if len(after.Nodes) != 1 || !slices.Contains(after.Nodes[0].Capabilities, "mobile") ||
 		after.Nodes[0].Env.Devices.ADBAuthorized != 1 || after.Nodes[0].CapabilityRev <= before.Nodes[0].CapabilityRev {
 		t.Fatalf("refresh did not return new device capabilities: before %+v, after %+v", before, after)
+	}
+}
+
+func TestGatewayWorkflowAndWatchdog(t *testing.T) {
+	_, endpoint, cfg := fixtureMeshWithWatchdog(t, config.WatchdogConfig{ScanIntervalSec: 3600, RepeatErrorThreshold: 2})
+	gateway, err := New(endpoint.URL, cfg.Token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := connect(t, gateway)
+	client.send(t, 1, "initialize", map[string]string{"protocolVersion": protocol.MCPVersion})
+	if reply := client.receive(t, 1); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+
+	req := map[string]any{
+		"mode": "fanout", "repo_path": gatewayRepo(t), "prompt": "mock Codex change\nDetails for Codex",
+		"async": true, "session_id": "workflow-fixture", "session_title": "Compare", "thread_ref": "workflow-thread",
+		"stages": []map[string]any{{
+			"name": "Draft", "agent": "codex", "target_node": cfg.NodeID, "os": runtime.GOOS,
+			"require_caps": []string{"shell"}, "strategy": protocol.LeastLoaded,
+		}},
+	}
+	var workflow protocol.WorkflowRecord
+	parseText(t, client.call(t, 2, "run_agent_workflow", req), &workflow)
+	if workflow.Status != protocol.Dispatched || workflow.SessionID != "workflow-fixture" {
+		t.Fatalf("workflow submission = %+v", workflow)
+	}
+	id := workflow.WorkflowID
+	parseText(t, client.call(t, 3, "job_inspect", map[string]any{"workflow_id": id, "wait_sec": 30}), &workflow)
+	if workflow.Status != protocol.Succeeded || workflow.ThreadRef != "workflow-thread" ||
+		workflow.Stages[0].NodeID != cfg.NodeID || !strings.Contains(workflow.Stages[0].DiffPatch, "changed by gateway Codex") {
+		t.Fatalf("workflow completion = %+v", workflow)
+	}
+	var jobs []protocol.WorkflowRecord
+	parseText(t, client.call(t, 4, "job_inspect", map[string]any{
+		"list": "workflows", "session_id": workflow.SessionID, "status": protocol.Succeeded, "offset": 0, "limit": 1,
+	}), &jobs)
+	if len(jobs) != 1 || jobs[0].WorkflowID != id {
+		t.Fatalf("workflow list = %+v", jobs)
+	}
+	parseText(t, client.call(t, 5, "job_inspect", map[string]any{"workflow_id": id}), &workflow)
+
+	req["async"], req["mode"] = false, protocol.WorkflowRelay
+	parseText(t, client.call(t, 6, "run_agent_workflow", req), &workflow)
+	if workflow.Status != protocol.Succeeded || workflow.Mode != protocol.WorkflowRelay {
+		t.Fatalf("synchronous workflow = %+v", workflow)
+	}
+	req["async"] = true
+	parseText(t, client.call(t, 7, "run_agent_workflow", req), &workflow)
+	parseText(t, client.call(t, 8, "job_inspect", map[string]any{"workflow_id": workflow.WorkflowID, "cancel": true}), &workflow)
+	if workflow.Status != protocol.Cancelled {
+		t.Fatalf("workflow cancellation = %+v", workflow)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var job protocol.JobRecord
+	parseText(t, client.call(t, 9, "run_command", map[string]any{
+		"command": exe, "args": []string{"-test.run=^TestGatewayCommandHelper$"}, "async": true,
+		"env": map[string]string{"BANYAN_GATEWAY_CMD": "error-loop", "BANYAN_GATEWAY_GATE": filepath.Join(t.TempDir(), "hold")},
+	}), &job)
+	var ready protocol.JobResult
+	parseText(t, client.call(t, 10, "job_inspect", map[string]any{
+		"job_id": job.JobID, "wait_for_log": "retrying connection",
+	}), &ready)
+	if ready.Ready == nil || !*ready.Ready {
+		t.Fatalf("fixture did not emit live stderr: %+v", ready)
+	}
+	var status protocol.WatchdogStatus
+	parseText(t, client.call(t, 11, "watchdog_inspect", map[string]bool{"scan": true}), &status)
+	if status.ScanCount != 1 || len(status.Alerts) != 1 || status.Alerts[0].JobID != job.JobID || status.Alerts[0].Kind != protocol.WatchdogErrorLoop {
+		t.Fatalf("watchdog scan = %+v", status)
+	}
+	var alert protocol.WatchdogAlert
+	parseText(t, client.call(t, 12, "watchdog_inspect", map[string]string{
+		"ack_alert_id": status.Alerts[0].AlertID, "action": "cancel",
+	}), &alert)
+	parseText(t, client.call(t, 13, "watchdog_inspect", nil), &status)
+	if !alert.Acknowledged || alert.ActionTaken != "cancel" || len(status.Alerts) != 1 || !status.Alerts[0].Acknowledged {
+		t.Fatalf("watchdog intervention = %+v, status %+v", alert, status)
+	}
+}
+
+func TestGatewayRouterControl(t *testing.T) {
+	_, endpoint, cfg := fixtureMesh(t)
+	gateway, err := New(endpoint.URL, cfg.Token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := connect(t, gateway)
+	client.send(t, 1, "initialize", map[string]string{"protocolVersion": protocol.MCPVersion})
+	if reply := client.receive(t, 1); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	var status protocol.RouterStatus
+	parseText(t, client.call(t, 2, "router_control", map[string]string{"action": "status"}), &status)
+	if !status.Enabled || status.Stats.TotalTriggers != 0 {
+		t.Fatalf("initial router status = %+v", status)
+	}
+	event := protocol.TriggerEvent{
+		Source: protocol.TriggerCustom, EventType: "review", ThreadRef: "repo/issue?label=ci&number=42#review",
+		RepoPath: gatewayRepo(t), Agent: "codex", BypassFilter: true, DedupeKey: "mcp-review",
+		Subject: "mock Codex change", Body: "Details for Codex",
+	}
+	var record protocol.TriggerRecord
+	parseText(t, client.call(t, 3, "router_control", map[string]any{"action": "emit", "event": event}), &record)
+	if record.Decision != protocol.DecisionDispatched || record.JobID == "" || record.Event.ThreadRef != event.ThreadRef {
+		t.Fatalf("router emit = %+v", record)
+	}
+	var job protocol.JobRecord
+	parseText(t, client.call(t, 4, "job_inspect", map[string]any{"job_id": record.JobID, "wait_sec": 30}), &job)
+	if job.Status != protocol.Succeeded || job.ArtifactID == "" {
+		t.Fatalf("router job = %+v", job)
+	}
+	var thread protocol.ThreadDetail
+	parseText(t, client.call(t, 5, "router_control", map[string]string{"action": "thread", "thread_ref": event.ThreadRef}), &thread)
+	if thread.ThreadRef != event.ThreadRef || thread.Session == nil || thread.Session.SessionID != record.SessionID ||
+		len(thread.Session.Jobs) != 1 || thread.Session.Jobs[0].JobID != record.JobID ||
+		len(thread.Triggers) != 1 || thread.Triggers[0].TriggerID != record.TriggerID {
+		t.Fatalf("router recall = %+v", thread)
+	}
+	var threads []protocol.ThreadSubscription
+	parseText(t, client.call(t, 6, "router_control", map[string]string{"action": "threads", "status": "active"}), &threads)
+	if len(threads) != 1 || threads[0].ThreadRef != event.ThreadRef {
+		t.Fatalf("active threads = %+v", threads)
+	}
+	var paused protocol.ThreadSubscription
+	parseText(t, client.call(t, 7, "router_control", map[string]string{
+		"action": "set_thread_state", "thread_ref": event.ThreadRef, "status": "paused",
+	}), &paused)
+	if paused.Status != protocol.ThreadPaused {
+		t.Fatalf("paused thread = %+v", paused)
+	}
+	event.DedupeKey = "follow-up"
+	var blocked protocol.TriggerRecord
+	parseText(t, client.call(t, 8, "router_control", map[string]any{"action": "emit", "event": event}), &blocked)
+	if blocked.Decision != protocol.DecisionPaused {
+		t.Fatalf("paused emit = %+v", blocked)
+	}
+	var triggers []protocol.TriggerRecord
+	parseText(t, client.call(t, 9, "router_control", map[string]any{
+		"action": "triggers", "thread_ref": event.ThreadRef, "source": protocol.TriggerCustom,
+		"decision": protocol.DecisionDispatched, "limit": 1,
+	}), &triggers)
+	if len(triggers) != 1 || triggers[0].TriggerID != record.TriggerID {
+		t.Fatalf("filtered router triggers = %+v", triggers)
+	}
+	if missing := client.call(t, 10, "router_control", map[string]string{"action": "emit"}); !missing.IsError {
+		t.Fatalf("missing event response = %+v", missing)
+	}
+}
+
+func TestRunWorkflowCancelsWhenContextEnds(t *testing.T) {
+	gateway, err := New("http://hub.invalid", "token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const id = "1234567890abcdef1234567890abcdef"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var calls []string
+	gateway.client.Transport = jobWaitTransport(func(r *http.Request) (*http.Response, error) {
+		calls = append(calls, r.Method+" "+r.URL.RequestURI())
+		switch r.URL.Path {
+		case "/api/workflows/" + id + "/wait":
+			cancel()
+			return nil, r.Context().Err()
+		case "/api/workflows/" + id + "/cancel":
+			if err := r.Context().Err(); err != nil {
+				t.Errorf("cancel request inherited the canceled context: %v", err)
+			}
+		}
+		return &http.Response{
+			StatusCode: http.StatusAccepted,
+			Body:       io.NopCloser(strings.NewReader(`{"workflow_id":"` + id + `","status":"dispatched"}`)),
+		}, nil
+	})
+	if _, err := gateway.runWorkflow(ctx, protocol.WorkflowRequest{}, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("workflow wait error = %v", err)
+	}
+	want := []string{"POST /api/workflows", "GET /api/workflows/" + id + "/wait?timeout_sec=30", "POST /api/workflows/" + id + "/cancel"}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("workflow requests = %v, want %v", calls, want)
 	}
 }
 
@@ -1021,7 +1236,7 @@ func TestInspectListAndSessionValidation(t *testing.T) {
 		return nil, nil
 	})
 	for _, tc := range []struct{ input, want string }{
-		{`{"list":"unknown"}`, "list must be jobs or sessions"},
+		{`{"list":"unknown"}`, "list must be jobs, sessions or workflows"},
 		{`{"list":"sessions","session_id":""}`, "session_id cannot be combined"},
 		{`{"list":"jobs","session_id":"../invalid"}`, "invalid session_id"},
 		{`{"list":"jobs","cancel":false}`, "list cannot be combined"},
@@ -1433,12 +1648,18 @@ func parseContent(t *testing.T, result toolResult, destination any) {
 
 func fixtureMesh(t *testing.T, options ...worker.Option) (*hub.Hub, *httptest.Server, config.Config) {
 	t.Helper()
+	return fixtureMeshWithWatchdog(t, config.WatchdogConfig{}, options...)
+}
+
+func fixtureMeshWithWatchdog(t *testing.T, watchdog config.WatchdogConfig, options ...worker.Option) (*hub.Hub, *httptest.Server, config.Config) {
+	t.Helper()
 	cfg := config.Defaults()
 	cfg.Token, cfg.NodeID, cfg.NodeName = "mcp-fixture-token", "local-runner", "Fixture workstation"
 	cfg.DataDir, cfg.WorkspaceRoot, cfg.HeartbeatIntervalMS = t.TempDir(), t.TempDir(), 50
 	cfg.MaxImageBytes = 64
 	hubCfg := cfg
 	hubCfg.DataDir = t.TempDir()
+	hubCfg.Watchdog = watchdog
 	mesh, err := hub.New(hubCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -1576,9 +1797,12 @@ func TestGatewayCommandHelper(t *testing.T) {
 			t.Fatal(err)
 		}
 		fmt.Println("stdin bytes:", count)
-	case "gated", "live":
+	case "gated", "live", "error-loop":
 		if os.Getenv("BANYAN_GATEWAY_CMD") == "live" {
 			fmt.Println("live log marker")
+		}
+		if os.Getenv("BANYAN_GATEWAY_CMD") == "error-loop" {
+			fmt.Print("error: retrying connection\nerror: retrying connection\nerror: retrying connection\n")
 		}
 		for {
 			if _, err := os.Stat(os.Getenv("BANYAN_GATEWAY_GATE")); err == nil {
@@ -1599,6 +1823,7 @@ func TestMain(m *testing.M) {
 			"mock sandbox override":                {"exec", "--sandbox=danger-full-access", prompt},
 			"mock remote agent":                    {"exec", "-s", "workspace-write", "-m", "fixture-model", prompt},
 			"mock continued agent":                 {"exec", "-s", "workspace-write", prompt},
+			"[custom review]\nSubject: mock Codex change\nSender: \nURL: \n\nDetails for Codex": {"exec", "-s", "workspace-write", prompt},
 		}
 		if !slices.Equal(os.Args[1:], want[prompt]) {
 			fmt.Fprintln(os.Stderr, "unexpected mock Codex arguments", os.Args[1:])

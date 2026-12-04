@@ -77,6 +77,10 @@ type Hub struct {
 	closedCh        chan struct{}
 	gcDone          chan struct{}
 	workflows       *workflowStore
+	router          *residentRouter
+	watchdog        *watchdogState
+	watchdogDone    chan struct{}
+	nodeOfflineAt   map[string]time.Time
 }
 
 var _ transport.Conn = (*ws.Conn)(nil)
@@ -100,6 +104,7 @@ type authAttempt struct {
 }
 
 type Status struct {
+	HubName      string              `json:"hub_name,omitempty"`
 	GlobalPaused bool                `json:"global_paused"`
 	Nodes        []protocol.NodeInfo `json:"nodes"`
 	Stats        JobStats            `json:"stats"`
@@ -122,6 +127,22 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	if cfg.JobRetentionDays < 0 || cfg.MaxStoredJobs < 0 {
 		return nil, errors.New("job_retention_days and max_stored_jobs must be non-negative")
 	}
+	watchdog, err := newWatchdog(cfg.Watchdog)
+	if err != nil {
+		return nil, err
+	}
+	started := false
+	router, err := openRouter(cfg.DataDir, cfg.Router)
+	if err != nil {
+		watchdog.cancel()
+		return nil, fmt.Errorf("initialize router: %w", err)
+	}
+	defer func() {
+		if !started {
+			watchdog.cancel()
+			router.close()
+		}
+	}()
 	adminDigest := sha256.Sum256([]byte(cfg.Token))
 	tokens, err := openTokenStore(cfg.DataDir, cfg.WorkerTokens, adminDigest)
 	if err != nil {
@@ -136,7 +157,7 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 		return nil, err
 	}
 	hub := &Hub{
-		token: adminDigest, store: store, tokens: tokens, workflows: workflows,
+		token: adminDigest, store: store, tokens: tokens, workflows: workflows, router: router,
 		rawToken: cfg.Token, hubName: pairHubName(cfg),
 		authAttempts: make(map[string]authAttempt),
 		nodes:        make(map[string]protocol.NodeInfo), workers: make(map[string]*peer),
@@ -151,14 +172,16 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 		logger: log.New(io.Discard, "", 0), workerTimeout: workerTimeout,
 		now:        time.Now,
 		fetchWrite: make(chan struct{}, 1),
+		watchdog:   watchdog, watchdogDone: make(chan struct{}), nodeOfflineAt: make(map[string]time.Time),
+	}
+	for _, option := range options {
+		option(hub)
 	}
 	for _, job := range store.List() {
 		if !job.Terminal() {
 			hub.trackInflight(job)
+			hub.nodeOfflineAt[job.NodeID] = hub.now().UTC()
 		}
-	}
-	for _, option := range options {
-		option(hub)
 	}
 	maxAge := config.RetentionAge(cmp.Or(cfg.JobRetentionDays, 30))
 	maxTerminal := cmp.Or(cfg.MaxStoredJobs, 1000)
@@ -176,6 +199,16 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	api.HandleFunc("GET /api/status", hub.serveStatus)
 	hub.registerSSHHostRoutes(api)
 	api.HandleFunc("GET /api/events", hub.serveEvents)
+	api.HandleFunc("GET /api/router", hub.serveRouterStatus)
+	api.HandleFunc("GET /api/router/threads", hub.serveRouterThreads)
+	api.HandleFunc("GET /api/router/thread", hub.serveRouterThread)
+	api.HandleFunc("POST /api/router/thread/state", hub.serveRouterThreadState)
+	api.HandleFunc("GET /api/triggers", hub.serveTriggers)
+	api.HandleFunc("POST /api/triggers", hub.serveTrigger)
+	mux.HandleFunc("POST /api/triggers/github", hub.authenticateWebhook(
+		cfg.Router.GitHubWebhookSecret, "X-Hub-Signature-256", hub.serveGitHubTrigger))
+	mux.HandleFunc("POST /api/triggers/im", hub.authenticateWebhook(
+		cfg.Router.IMWebhookSecret, "X-Banyan-Signature-256", hub.serveIMTrigger))
 	api.HandleFunc("POST /api/nodes/{id}/refresh", hub.serveRefreshNode)
 	api.HandleFunc("GET /api/jobs", hub.serveJobs)
 	api.HandleFunc("GET /api/jobs/{id}", hub.serveJob)
@@ -196,6 +229,9 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	api.HandleFunc("GET /api/workflows/{id}", hub.serveWorkflow)
 	api.HandleFunc("GET /api/workflows/{id}/wait", hub.serveWorkflowWait)
 	api.HandleFunc("POST /api/workflows/{id}/cancel", hub.serveWorkflowCancel)
+	api.HandleFunc("GET /api/watchdog", hub.serveWatchdog)
+	api.HandleFunc("POST /api/watchdog/scan", hub.serveWatchdogScan)
+	api.HandleFunc("POST /api/watchdog/alerts/{id}/ack", hub.serveWatchdogAck)
 	api.HandleFunc("POST /api/plugins/discover", hub.servePluginDiscover)
 	api.HandleFunc("POST /api/plugins/call", hub.servePluginCall)
 	api.HandleFunc("GET /api/artifacts/{nodeID}/{artifactID}", hub.serveArtifact)
@@ -218,7 +254,16 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	mux.HandleFunc("/api/", hub.authAdmin(api.ServeHTTP))
 	hub.handler = mux
 	go hub.runJobGC(maxAge, maxTerminal)
+	if watchdog.status.Enabled {
+		go hub.runWatchdog()
+	} else {
+		close(hub.watchdogDone)
+	}
+	started = true
 	hub.sshHosts.Start()
+	if router.enabled && len(router.schedules) > 0 {
+		router.runs.Go(hub.runRouterSchedules)
+	}
 	return hub, nil
 }
 
@@ -259,6 +304,10 @@ func (hub *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Close releases worker connections, which are outside http.Server shutdown.
 func (hub *Hub) Close() {
+	if hub.router != nil {
+		hub.router.close()
+	}
+	hub.stopWatchdog()
 	if hub.workflows != nil {
 		hub.workflows.close()
 	}
@@ -301,11 +350,15 @@ func (hub *Hub) notifyJobLocked(id string) {
 }
 
 func (hub *Hub) waitJob(ctx context.Context, id string) (protocol.JobRecord, bool, error) {
+	return hub.waitJobTransition(ctx, id, false)
+}
+
+func (hub *Hub) waitJobTransition(ctx context.Context, id string, followRetry bool) (protocol.JobRecord, bool, error) {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	for {
 		job, ok := hub.store.Get(id)
-		if !ok || job.Terminal() || hub.closed {
+		if !ok || job.Terminal() || hub.closed || (followRetry && hub.watchdogReplacementLocked(id) != "") {
 			return hub.withJobTelemetryLocked(job), ok, nil
 		}
 		if err := ctx.Err(); err != nil {
@@ -400,17 +453,17 @@ func (hub *Hub) serveWorker(w http.ResponseWriter, r *http.Request, credential w
 	if err != nil {
 		return
 	}
-	_ = hub.serveWorkerConn(r.Context(), conn, r.RemoteAddr, credential)
+	_ = hub.serveWorkerConn(r.Context(), conn, r.RemoteAddr, pairClientIP(r.RemoteAddr), credential)
 }
 
 // AttachTrustedWorker serves a connection authenticated outside the Hub and
 // takes ownership of it. The worker must register with the exact expected ID.
-func (hub *Hub) AttachTrustedWorker(ctx context.Context, conn transport.Conn, expectedNodeID string) error {
+func (hub *Hub) AttachTrustedWorker(ctx context.Context, conn transport.Conn, expectedNodeID, remoteAddr string) error {
 	if strings.TrimSpace(expectedNodeID) == "" {
 		_ = conn.Close()
 		return errors.New("expected worker node ID is required")
 	}
-	err := hub.serveWorkerConn(ctx, conn, "trusted worker "+expectedNodeID, workerCredential{
+	err := hub.serveWorkerConn(ctx, conn, "trusted worker "+expectedNodeID, pairClientIP(remoteAddr), workerCredential{
 		nodeID: expectedNodeID, trusted: true,
 	})
 	if ctx.Err() != nil {
@@ -427,7 +480,7 @@ func (hub *Hub) AttachTrustedWorker(ctx context.Context, conn transport.Conn, ex
 	}
 }
 
-func (hub *Hub) serveWorkerConn(ctx context.Context, conn transport.Conn, remoteLabel string, credential workerCredential) error {
+func (hub *Hub) serveWorkerConn(ctx context.Context, conn transport.Conn, remoteLabel, remoteAddr string, credential workerCredential) error {
 	defer conn.Close()
 	if err := ctx.Err(); err != nil {
 		return err
@@ -468,6 +521,7 @@ func (hub *Hub) serveWorkerConn(ctx context.Context, conn transport.Conn, remote
 	default:
 		return fmt.Errorf("invalid worker role %q", node.Role)
 	}
+	node.RemoteAddr = remoteAddr
 	worker := hub.register(conn, node, credential)
 	if worker == nil {
 		return errors.New("worker registration rejected")
@@ -528,6 +582,7 @@ func (hub *Hub) register(conn transport.Conn, node protocol.NodeInfo, credential
 	_ = conn.SetReadDeadline(node.LastSeen.Add(hub.workerTimeout))
 	node.Paused = hub.nodes[node.NodeID].Paused
 	hub.nodes[node.NodeID], hub.workers[node.NodeID] = node, worker
+	delete(hub.nodeOfflineAt, node.NodeID)
 	hub.publishEventLocked(protocol.ClusterEvent{Type: "node.online", NodeID: node.NodeID, CapabilityRev: node.CapabilityRev})
 	state := protocol.PauseState{GlobalPaused: hub.globalPaused, NodePaused: node.Paused}
 	for _, job := range resume {
@@ -624,6 +679,9 @@ func (hub *Hub) removeWorkerLocked(id string, worker *peer) {
 		node := hub.nodes[id]
 		node.Online = false
 		hub.nodes[id] = node
+		if hub.nodeOfflineAt != nil {
+			hub.nodeOfflineAt[id] = hub.now().UTC()
+		}
 		hub.publishEventLocked(protocol.ClusterEvent{Type: "node.offline", NodeID: id, CapabilityRev: node.CapabilityRev})
 	}
 }
@@ -842,7 +900,7 @@ func (hub *Hub) Status() Status {
 	for i := range nodes {
 		nodes[i].Paused = nodes[i].Paused || hub.globalPaused
 	}
-	return Status{GlobalPaused: hub.globalPaused, Nodes: nodes, Stats: hub.store.Stats()}
+	return Status{HubName: hub.hubName, GlobalPaused: hub.globalPaused, Nodes: nodes, Stats: hub.store.Stats()}
 }
 
 // OnlineNodeCount returns the current number of connected workers.
@@ -904,6 +962,10 @@ var (
 )
 
 func (hub *Hub) dispatch(request protocol.JobRequest, fixedNode string, session sessionInput) (protocol.JobRecord, int, error) {
+	return hub.dispatchWithRetry(request, fixedNode, session, retrySpec{})
+}
+
+func (hub *Hub) dispatchWithRetry(request protocol.JobRequest, fixedNode string, session sessionInput, retry retrySpec) (protocol.JobRecord, int, error) {
 	if request.Kind == "" {
 		request.Kind = protocol.Command
 	}
@@ -949,7 +1011,9 @@ func (hub *Hub) dispatch(request protocol.JobRequest, fixedNode string, session 
 	now := hub.now().UTC()
 	session.ThreadRef = cmp.Or(session.ThreadRef, protocol.CleanSessionText(request.ThreadRef, 128))
 	request.ThreadRef = session.ThreadRef
-	session = hub.assignSessionLocked(id, now, session)
+	if retry.lineageRetries == 0 {
+		session = hub.assignSessionLocked(id, now, session)
+	}
 	job := protocol.JobRecord{
 		JobResult: protocol.JobResult{JobID: id, Status: protocol.Dispatched},
 		NodeID:    node.NodeID, Request: request, CreatedAt: now, UpdatedAt: now,
@@ -974,6 +1038,7 @@ func (hub *Hub) dispatch(request protocol.JobRequest, fixedNode string, session 
 		hub.untrackInflight(job)
 		return protocol.JobRecord{}, http.StatusInternalServerError, err
 	}
+	hub.rememberRetryLocked(job, session, retry)
 	hub.jobChangedLocked(job)
 	if worker := hub.workers[node.NodeID]; worker != nil && !hub.closed {
 		envelope.Timestamp = time.Now().UTC()

@@ -100,8 +100,8 @@ var tools = []protocol.MCPTool{
 			`,"steps":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"},"timeout_sec":{"type":"integer"},`+shellCommandFields+`},"required":["command"]}}`, `"steps"`),
 	tool("run_remote_codex", "Run Codex on an isolated branch and return its diff.",
 		`"repo_path":{"type":"string"},"prompt":{"type":"string"},"target_node":{"type":"string"},"timeout_sec":{"type":"integer"},"sandbox":{"enum":["workspace-write","read-only","danger-full-access"],"default":"workspace-write"},"extra_args":{"type":"array","items":{"type":"string"}},`+jobModeFields, `"repo_path","prompt"`),
-	tool("job_inspect", "List, inspect, or cancel jobs and sessions. Wait for completion or readiness, or read live logs and artifacts.",
-		`"job_id":{"type":"string"},"session_id":{"type":"string"},"list":{"enum":["jobs","sessions"]},"status":{"type":"string"},"cancel":{"type":"boolean"},"wait_sec":{"type":"integer"},"wait_for_log":{"type":"string"},"wait_for_port":{"type":"integer"},"artifact_id":{"type":"string"},"node_id":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"grep":{"type":"string"},"tail":{"type":"boolean"},"raw":{"type":"boolean"}`, ""),
+	tool("job_inspect", "List, inspect, or cancel jobs, sessions, and workflows. Wait for completion or readiness, or read job logs and artifacts.",
+		`"job_id":{"type":"string"},"session_id":{"type":"string"},"workflow_id":{"type":"string"},"list":{"enum":["jobs","sessions","workflows"]},"status":{"type":"string"},"cancel":{"type":"boolean"},"wait_sec":{"type":"integer"},"wait_for_log":{"type":"string"},"wait_for_port":{"type":"integer"},"artifact_id":{"type":"string"},"node_id":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"grep":{"type":"string"},"tail":{"type":"boolean"},"raw":{"type":"boolean"}`, ""),
 	tool("transfer_files", "Send Hub files, inline files, or a unified patch to an allowed Worker directory. Use dry_run to preflight.",
 		`"target_dir":{"type":"string"},"source_dir":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"git_dirty":{"type":"boolean"},`+
 			`"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"data":{"type":"string"},"encoding":{"enum":["","utf8","base64"]},"sha256":{"type":"string"},"executable":{"type":"boolean"},"delete":{"type":"boolean"}},"required":["path"]}},`+
@@ -115,27 +115,39 @@ var tools = []protocol.MCPTool{
 			`"sandbox":{"enum":["workspace-write","read-only","danger-full-access"],"default":"workspace-write"},"include_overlay":{"type":"boolean"},`+
 			`"continue_job_id":{"type":"string"},"base_branch":{"type":"string"},"timeout_sec":{"type":"integer"},"extra_args":{"type":"array","items":{"type":"string"}},`+
 			`"parent_job_id":{"type":"string"},"thread_ref":{"type":"string"},`+jobRoutingFields, `"agent","repo_path","prompt"`),
+	tool("run_agent_workflow", "Run sequential agent handoffs or compare parallel branches from the same snapshot.",
+		`"mode":{"enum":["relay","fanout"]},"repo_path":{"type":"string"},"prompt":{"type":"string"},"include_overlay":{"type":"boolean"},`+
+			`"stop_on_failure":{"type":"boolean"},"pass_summary":{"type":"boolean"},"max_parallel":{"type":"integer"},`+
+			`"stages":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"agent":{"type":"string"},"prompt":{"type":"string"},"model":{"type":"string"},`+
+			`"sandbox":{"enum":["workspace-write","read-only","danger-full-access"]},"timeout_sec":{"type":"integer"},"extra_args":{"type":"array","items":{"type":"string"}},`+
+			nodeRoutingFields+`,"strategy":{"type":"string"}},"required":["agent"]}},`+
+			`"async":{"type":"boolean"},"session_id":{"type":"string"},"session_title":{"type":"string"},"thread_ref":{"type":"string"}`, `"mode","repo_path","stages"`),
+	tool("watchdog_inspect", "Read watchdog health and alerts, trigger a scan, or acknowledge an alert with optional intervention.",
+		`"scan":{"type":"boolean"},"ack_alert_id":{"type":"string"},"action":{"enum":["ack","cancel","retry"]}`, ""),
+	tool("router_control", "Inspect router status, recall thread context, list triggers, emit a trigger event, or pause/resume/close a thread.",
+		`"action":{"enum":["status","threads","thread","triggers","emit","set_thread_state"]},"thread_ref":{"type":"string"},"status":{"type":"string"},`+
+			`"source":{"type":"string"},"decision":{"type":"string"},"limit":{"type":"integer"},"event":{"type":"object"}`, `"action"`),
 }
 
 const instructions = `# Banyan
 
-Find workers and agents with cluster_status. Use cluster_status(refresh: true) to rescan, or add node_id to refresh one. Use discover_plugins for schemas and call_plugin_tool with timeout_sec for call deadlines.
+Find workers and agents with cluster_status(refresh: true). Add node_id to refresh one. Use discover_plugins for schemas and call_plugin_tool with timeout_sec for deadlines.
 
-In run_command or a pipeline step, use shell (e.g. auto) for scripts and stdin for up to 1 MiB of input.
+Commands and pipeline steps accept shell for scripts and stdin up to 1 MiB.
 
-Run run_remote_agent with agent, repo_path, and prompt on an isolated branch. For long jobs, set async: true and timeout_sec (1..86400), then poll job_inspect with job_id and wait_sec (1..120).
+Use run_remote_agent for isolated edits. For long jobs, use async: true and timeout_sec (1..86400), then job_inspect with job_id and wait_sec (1..120).
 
 On the first Banyan call in a conversation or task, pass a stable session_id (prefer the current conversation ID when known) and a short session_title summarizing the user's goal in their language. Reuse that session_id on later calls to keep concurrent conversations sharing one MCP process separate in Banyan. Later calls with the same ID can omit session_title and inherit it. Without session_id, the Hub groups calls by MCP connection, workspace, and idle window.
 
-Use job_inspect to list jobs or sessions and inspect or cancel by job_id or session_id.
+Use run_agent_workflow for relay handoffs or fanout comparisons. Use job_inspect to list, inspect or cancel jobs, sessions and workflows. Use watchdog_inspect to scan, review or act on alerts.
 
-For background services, start with async: true, then use job_inspect with job_id and wait_for_log (line pattern) or wait_for_port (Worker loopback TCP). The default wait is 30 seconds.
+Use router_control to recall thread history, inspect or emit triggers, and pause or resume delivery.
 
-Read live or saved logs using job_id and tail or page with offset, limit, and next_offset. Use grep to search. For a saved diff or image, use artifact_id with job_id or node_id and raw: true for the full file.
+For background services, use async: true, then job_inspect with wait_for_log or wait_for_port (Worker loopback TCP).
 
-Use transfer_files with source_dir and git_dirty or paths, files for inline content, or patch for a unified diff. The Worker checks allowed_transfer_roots and SHA-256. Use dry_run to preflight.
+Read logs with job_id and tail, offset, limit or grep. Read a saved diff or image with artifact_id, job_id or node_id, and raw: true.
 
-Use fetch_files to list an allowed Worker directory, read with slicing or raw, or pull into a Hub dest_dir. Use dry_run to preview a pull.`
+Use transfer_files to send files or a patch, and fetch_files to list, read or pull Worker files to a Hub dest_dir. Use dry_run to preflight.`
 
 const (
 	jobModeFields = `"strategy":{"type":"string"},"async":{"type":"boolean"},` +
@@ -377,12 +389,15 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 	fail := func(err error) toolResult {
 		return toolResult{IsError: true, Content: []protocol.MCPContent{{Type: "text", Text: err.Error()}}}
 	}
-	handle := func(method, path string, params any) toolResult {
+	handleQuery := func(method, path string, query url.Values, params any) toolResult {
 		var result json.RawMessage
-		if err := server.do(ctx, method, path, nil, params, &result); err != nil {
+		if err := server.do(ctx, method, path, query, params, &result); err != nil {
 			return fail(err)
 		}
 		return toolResult{Content: []protocol.MCPContent{{Type: "text", Text: string(result)}}}
+	}
+	handle := func(method, path string, params any) toolResult {
+		return handleQuery(method, path, nil, params)
 	}
 	run := func(path string, params any, args routedArgs) toolResult {
 		if args.SessionID != "" && !protocol.ValidSessionID(args.SessionID) {
@@ -475,6 +490,88 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 		}
 		args.RemoteAgentRequest.Selector = args.selector()
 		return run("api/jobs/agent", args.submission, args.routedArgs)
+	case "run_agent_workflow":
+		var args struct {
+			protocol.WorkflowRequest
+			Async  bool `json:"async"`
+			Stages []struct {
+				protocol.WorkflowStageSpec
+				routedArgs
+			} `json:"stages"`
+		}
+		if err := decodeArgs(in.Arguments, &args); err != nil {
+			return fail(err)
+		}
+		for _, stage := range args.Stages {
+			stage.WorkflowStageSpec.Selector = stage.selector()
+			args.WorkflowRequest.Stages = append(args.WorkflowRequest.Stages, stage.WorkflowStageSpec)
+		}
+		workflow, err := server.runWorkflow(ctx, args.WorkflowRequest, args.Async)
+		if err != nil {
+			return fail(err)
+		}
+		data, err := json.Marshal(workflow)
+		if err != nil {
+			return fail(err)
+		}
+		return toolResult{Content: []protocol.MCPContent{{Type: "text", Text: string(data)}}}
+	case "watchdog_inspect":
+		var args struct {
+			Scan    bool   `json:"scan"`
+			AlertID string `json:"ack_alert_id"`
+			Action  string `json:"action,omitempty"`
+		}
+		if err := decodeArgs(in.Arguments, &args); err != nil {
+			return fail(err)
+		}
+		if args.AlertID != "" {
+			if !protocol.ValidJobID(args.AlertID) {
+				return fail(errors.New("invalid ack_alert_id"))
+			}
+			return handle(http.MethodPost, "api/watchdog/alerts/"+args.AlertID+"/ack", map[string]string{"action": args.Action})
+		}
+		if args.Scan {
+			return handle(http.MethodPost, "api/watchdog/scan", nil)
+		}
+		return handle(http.MethodGet, "api/watchdog", nil)
+	case "router_control":
+		var args struct {
+			Action    string                 `json:"action"`
+			ThreadRef string                 `json:"thread_ref"`
+			Status    string                 `json:"status"`
+			Source    string                 `json:"source"`
+			Decision  string                 `json:"decision"`
+			Limit     *int                   `json:"limit"`
+			Event     *protocol.TriggerEvent `json:"event"`
+		}
+		if err := decodeArgs(in.Arguments, &args); err != nil {
+			return fail(err)
+		}
+		switch args.Action {
+		case "status":
+			return handle(http.MethodGet, "api/router", nil)
+		case "threads":
+			return handleQuery(http.MethodGet, "api/router/threads", url.Values{"status": {args.Status}}, nil)
+		case "thread":
+			return handleQuery(http.MethodGet, "api/router/thread", url.Values{"ref": {args.ThreadRef}}, nil)
+		case "triggers":
+			query := url.Values{"thread_ref": {args.ThreadRef}, "source": {args.Source}, "decision": {args.Decision}}
+			if args.Limit != nil {
+				query.Set("limit", strconv.Itoa(*args.Limit))
+			}
+			return handleQuery(http.MethodGet, "api/triggers", query, nil)
+		case "emit":
+			if args.Event == nil {
+				return fail(errors.New("event is required for emit"))
+			}
+			return handle(http.MethodPost, "api/triggers", args.Event)
+		case "set_thread_state":
+			return handle(http.MethodPost, "api/router/thread/state", map[string]string{
+				"thread_ref": args.ThreadRef, "status": args.Status,
+			})
+		default:
+			return fail(errors.New("invalid router_control action"))
+		}
 	case "transfer_files":
 		var args struct {
 			protocol.TransferRequest
@@ -552,6 +649,7 @@ func (server *Server) refreshNodes(ctx context.Context, nodeID string) error {
 func (server *Server) inspect(ctx context.Context, input json.RawMessage) (toolResult, error) {
 	var args struct {
 		JobID       string `json:"job_id"`
+		WorkflowID  string `json:"workflow_id"`
 		SessionID   string `json:"session_id"`
 		List        string `json:"list"`
 		Status      string `json:"status"`
@@ -601,11 +699,11 @@ func (server *Server) inspect(ctx context.Context, input json.RawMessage) (toolR
 		}
 	}
 	if args.List != "" {
-		if hasAny("job_id", "artifact_id", "cancel", "wait_sec", "grep", "tail", "raw") {
+		if hasAny("job_id", "workflow_id", "artifact_id", "cancel", "wait_sec", "grep", "tail", "raw") {
 			return toolResult{}, errors.New("list cannot be combined with job_id, artifact_id, cancel, wait_sec, grep, tail, or raw")
 		}
-		if args.List != "jobs" && args.List != "sessions" {
-			return toolResult{}, errors.New("list must be jobs or sessions")
+		if args.List != "jobs" && args.List != "sessions" && args.List != "workflows" {
+			return toolResult{}, errors.New("list must be jobs, sessions or workflows")
 		}
 		query := url.Values{}
 		if hasAny("session_id") {
@@ -617,7 +715,7 @@ func (server *Server) inspect(ctx context.Context, input json.RawMessage) (toolR
 			}
 			query.Set("session_id", args.SessionID)
 		}
-		if hasAny("node_id") {
+		if args.List != "workflows" && hasAny("node_id") {
 			query.Set("node_id", args.NodeID)
 		}
 		if hasAny("status") {
@@ -633,6 +731,25 @@ func (server *Server) inspect(ctx context.Context, input json.RawMessage) (toolR
 	}
 	if hasAny("status") {
 		return toolResult{}, errors.New("status requires list")
+	}
+	if hasAny("workflow_id") {
+		if !protocol.ValidJobID(args.WorkflowID) {
+			return toolResult{}, errors.New("valid workflow_id is required")
+		}
+		if hasAny("job_id", "session_id", "artifact_id", "wait_for_log", "wait_for_port", "node_id", "offset", "limit", "grep", "tail", "raw") {
+			return toolResult{}, errors.New("workflow_id cannot be combined with job or session inspection fields")
+		}
+		path := "api/workflows/" + args.WorkflowID
+		if args.Cancel {
+			return server.inspectJSON(ctx, http.MethodPost, path+"/cancel", nil)
+		}
+		if hasAny("wait_sec") {
+			if args.WaitSec < 1 || args.WaitSec > 120 {
+				return toolResult{}, errors.New("wait_sec must be between 1 and 120")
+			}
+			return server.inspectJSON(ctx, http.MethodGet, path+"/wait", url.Values{"timeout_sec": {strconv.Itoa(args.WaitSec)}})
+		}
+		return server.inspectJSON(ctx, http.MethodGet, path, nil)
 	}
 	if args.SessionID != "" && args.JobID == "" && args.ArtifactID == "" {
 		if hasAny("wait_sec", "offset", "limit", "grep", "tail", "raw", "node_id") {
@@ -756,6 +873,33 @@ func (server *Server) inspectJSON(ctx context.Context, method, path string, quer
 		return toolResult{}, err
 	}
 	return toolResult{Content: []protocol.MCPContent{{Type: "text", Text: string(result)}}}, nil
+}
+
+func (server *Server) runWorkflow(ctx context.Context, input protocol.WorkflowRequest, async bool) (workflow protocol.WorkflowRecord, err error) {
+	if err := server.do(ctx, http.MethodPost, "api/workflows", nil, input, &workflow); err != nil {
+		return workflow, err
+	}
+	if !protocol.ValidJobID(workflow.WorkflowID) {
+		return workflow, errors.New("hub did not return a valid workflow ID")
+	}
+	if async {
+		return workflow, nil
+	}
+	path := "api/workflows/" + workflow.WorkflowID
+	defer func() {
+		if ctx.Err() != nil && !workflow.Terminal() {
+			cancelCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer stop()
+			_ = server.do(cancelCtx, http.MethodPost, path+"/cancel", nil, nil, nil)
+		}
+	}()
+	query := url.Values{"timeout_sec": {"30"}}
+	for !workflow.Terminal() {
+		if err := server.do(ctx, http.MethodGet, path+"/wait", query, nil, &workflow); err != nil {
+			return workflow, err
+		}
+	}
+	return workflow, nil
 }
 
 func (server *Server) runJob(ctx context.Context, path string, params any, async bool) (job protocol.JobRecord, err error) {

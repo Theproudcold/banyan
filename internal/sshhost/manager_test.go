@@ -413,7 +413,7 @@ type directBridge struct {
 	issued, revoked int
 }
 
-func (*directBridge) AttachTrustedWorker(context.Context, transport.Conn, string) error {
+func (*directBridge) AttachTrustedWorker(context.Context, transport.Conn, string, string) error {
 	return errors.New("unexpected stdio attach")
 }
 func (b *directBridge) IssueWorkerToken(string) (string, error) {

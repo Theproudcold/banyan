@@ -86,8 +86,15 @@ func prepareTerminalJob(job protocol.JobRecord, now time.Time, live jobTelemetry
 }
 
 func (hub *Hub) finishTerminalJobLocked(job protocol.JobRecord) {
+	if hub.watchdog != nil {
+		if retry, ok := hub.watchdog.retries[job.JobID]; ok {
+			retry.terminalAt = job.UpdatedAt
+			hub.watchdog.retries[job.JobID] = retry
+		}
+	}
 	delete(hub.jobTelemetry, job.JobID)
 	hub.untrackInflight(job)
+	hub.onJobTerminalLocked(job)
 	hub.jobChangedLocked(job)
 }
 
@@ -712,7 +719,7 @@ func (hub *Hub) serveAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	input.Snapshot = snapshot
-	job, status, err := hub.dispatchAgentJob(input.RemoteAgentRequest, nodeID, parentID, input.ThreadRef, session)
+	job, status, err := hub.dispatchAgentJob(input.RemoteAgentRequest, nodeID, parentID, input.ThreadRef, session, retrySpec{})
 	if err != nil {
 		writeError(w, status, err.Error())
 		return
@@ -739,16 +746,17 @@ func agentSelector(agent string, selector protocol.ScheduleSelector) protocol.Sc
 	return selector
 }
 
-func (hub *Hub) dispatchAgentJob(input protocol.RemoteAgentRequest, nodeID, parentID, threadRef string, session sessionInput) (protocol.JobRecord, int, error) {
+func (hub *Hub) dispatchAgentJob(input protocol.RemoteAgentRequest, nodeID, parentID, threadRef string, session sessionInput, retry retrySpec) (protocol.JobRecord, int, error) {
+	retry.agent = new(input)
 	input.RepoPath = ""
 	payload, err := json.Marshal(input)
 	if err != nil {
 		return protocol.JobRecord{}, http.StatusInternalServerError, err
 	}
-	return hub.dispatch(protocol.JobRequest{
+	return hub.dispatchWithRetry(protocol.JobRequest{
 		Kind: protocol.RemoteAgent, Selector: input.Selector, Payload: payload,
 		ParentJobID: parentID, ThreadRef: threadRef,
-	}, nodeID, session)
+	}, nodeID, session, retry)
 }
 
 func (hub *Hub) serveRefreshNode(w http.ResponseWriter, r *http.Request) {
