@@ -65,9 +65,41 @@ func TestLazyDiscoveryAndDisabledIsolation(t *testing.T) {
 		t.Fatalf("discovery: %+v %v", discovery, err)
 	}
 	tool := discovery.Tools[0]
-	if len(tool.Description) > 180 || strings.Contains(string(tool.InputSchema), "verbose schema sample") ||
-		!strings.Contains(string(tool.InputSchema), `"description":{"type":"string"}`) {
-		t.Fatalf("schema compaction removed a field or retained annotations: %+v", tool)
+	if len(tool.Description) > 180 {
+		t.Fatalf("tool description exceeds 180 bytes: %q", tool.Description)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	properties, _ := schema["properties"].(map[string]any)
+	field, _ := properties["description"].(map[string]any)
+	description, _ := field["description"].(string)
+	wantDescription := logclean.Limit("Parameter "+strings.Repeat("界", 45), 120)
+	if field["type"] != "string" || description != wantDescription || len(description) > 120 {
+		t.Fatalf("expected a compact description for the description property: %s", tool.InputSchema)
+	}
+	for _, key := range []string{"title", "examples", "$comment", "description"} {
+		if _, ok := schema[key]; ok {
+			t.Errorf("root schema retained %q: %s", key, tool.InputSchema)
+		}
+		if _, ok := field[key]; ok && key != "description" {
+			t.Errorf("property schema retained %q: %s", key, tool.InputSchema)
+		}
+	}
+	for _, fragment := range []string{
+		`"blank":{"type":"number"}`,
+		`"numeric":{"type":"boolean"}`,
+		`"$defs":{"title":{"description":"definition help"}}`,
+		`"definitions":{"examples":{"description":"legacy help"}}`,
+		`"items":{"description":"item help"}`,
+		`"allOf":[{"description":"required help"}]`,
+		`"anyOf":[{"description":"alternative help"}]`,
+		`"oneOf":[{"description":"choice help"}]`,
+	} {
+		if !bytes.Contains(tool.InputSchema, []byte(fragment)) {
+			t.Errorf("schema missing %s: %s", fragment, tool.InputSchema)
+		}
 	}
 	reply, err := host.Call(t.Context(), protocol.PluginCallRequest{
 		Plugin: "mock", Tool: "echo", Arguments: json.RawMessage(`{"message":"hello fixture"}`),
@@ -77,6 +109,71 @@ func TestLazyDiscoveryAndDisabledIsolation(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(marker); err != nil || bytes.Count(raw, []byte("\n")) != 1 {
 		t.Fatalf("expected one reused plugin process, got %q (%v)", raw, err)
+	}
+}
+
+func TestCompactSchemaSizeFallback(t *testing.T) {
+	const compact = `{"properties":{"description":{"type":"string"}},"type":"object","x-padding":"%s"}`
+	const annotated = `{"properties":{"description":{"type":"string","description":"parameter help"}},"type":"object","x-padding":"%s"}`
+	padding := strings.Repeat("x", (32<<10)-len(fmt.Sprintf(compact, "")))
+	result, err := compactSchema(json.RawMessage(fmt.Sprintf(annotated, padding)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := fmt.Sprintf(compact, padding); string(result) != want {
+		t.Fatalf("fallback returned %d bytes, expected %d bytes without description annotations", len(result), len(want))
+	}
+	if _, err := compactSchema(json.RawMessage(fmt.Sprintf(annotated, padding+"x"))); err == nil ||
+		err.Error() != "schema exceeds 32 KiB" {
+		t.Fatalf("oversized schema after fallback: %v", err)
+	}
+}
+
+func TestRPCErrorKeepsRunningPlugin(t *testing.T) {
+	host, dir := newFixture(t, nil, nil)
+	if _, err := host.Discover(t.Context(), "mock"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := host.Call(t.Context(), protocol.PluginCallRequest{Plugin: "mock", Tool: "invalid"}, "invalid", false)
+	var rpcErr *rpcCallError
+	if !errors.As(err, &rpcErr) || err.Error() != "plugin tools/call failed (-32602): invalid arguments" {
+		t.Fatalf("expected typed invalid-arguments error, got %v", err)
+	}
+	reply, err := host.Call(t.Context(), protocol.PluginCallRequest{
+		Plugin: "mock", Tool: "echo", Arguments: json.RawMessage(`{"message":"after error"}`),
+	}, "echo", false)
+	if err != nil || reply.Summary != "after error" {
+		t.Fatalf("echo after RPC error: %+v (%v)", reply, err)
+	}
+	if raw, err := os.ReadFile(filepath.Join(dir, "started")); err != nil || bytes.Count(raw, []byte("\n")) != 1 {
+		t.Fatalf("expected one reused plugin process, got %q (%v)", raw, err)
+	}
+}
+
+func TestPluginCallTimeoutOverride(t *testing.T) {
+	host, dir := newFixture(t, func(cfg *config.PluginConfig) { cfg.TimeoutSec = 30 }, nil)
+	request := protocol.PluginCallRequest{Plugin: "mock", Tool: "hang"}
+	for _, invalid := range []int{-1, 86401} {
+		request.TimeoutSec = invalid
+		if _, err := host.Call(t.Context(), request, "hang", false); err == nil ||
+			err.Error() != "timeout_sec must be between 0 and 86400" {
+			t.Fatalf("timeout_sec=%d: expected validation error, got %v", invalid, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "started")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid timeout started a plugin: %v", err)
+	}
+	if _, err := host.Discover(t.Context(), "mock"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	request.TimeoutSec = 1
+	if _, err := host.Call(ctx, request, "hang", false); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		t.Fatalf("expected the per-call deadline before the parent deadline, got %v (parent: %v)", err, ctx.Err())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "hang-active")); err != nil {
+		t.Fatalf("helper did not start the timed call: %v", err)
 	}
 }
 
@@ -372,7 +469,20 @@ func TestHelperMCPPlugin(t *testing.T) {
 			}
 			result = map[string]any{"tools": []protocol.MCPTool{{
 				Name: name, Description: strings.Repeat("echo description ", 30),
-				InputSchema: json.RawMessage(`{"type":"object","description":"verbose schema sample","properties":{"description":{"type":"string","description":"verbose schema sample"}}}`),
+				InputSchema: json.RawMessage(fmt.Sprintf(`{
+					"type":"object","description":"root help","title":"root title","examples":[{}],"$comment":"root comment",
+					"properties":{
+						"description":{"type":"string","description":%q,"title":"field title","examples":["value"],"$comment":"field comment"},
+						"blank":{"type":"number","description":" \t "},
+						"numeric":{"type":"boolean","description":42}
+					},
+					"$defs":{"title":{"description":" definition  help "}},
+					"definitions":{"examples":{"description":"legacy help"}},
+					"items":{"description":"item help"},
+					"allOf":[{"description":"required help"}],
+					"anyOf":[{"description":"alternative help"}],
+					"oneOf":[{"description":"choice help"}]
+				}`, " \tParameter\n  "+strings.Repeat("界", 45)+"  ")),
 			}}}
 		case "tools/call":
 			var params struct {
@@ -388,6 +498,13 @@ func TestHelperMCPPlugin(t *testing.T) {
 			switch params.Name {
 			case "echo":
 				content = append(content, protocol.MCPContent{Type: "text", Text: params.Args.Message})
+			case "invalid":
+				if err := encoder.Encode(protocol.RPCMessage{
+					JSONRPC: "2.0", ID: frame.ID, Error: &protocol.RPCError{Code: -32602, Message: "invalid arguments"},
+				}); err != nil {
+					os.Exit(9)
+				}
+				continue
 			case "big":
 				content = append(content, protocol.MCPContent{Type: "text", Text: "\x1b[31mHEAD\x1b[0m " + strings.Repeat("large data ", 1000) + "TAIL"})
 			case "image":

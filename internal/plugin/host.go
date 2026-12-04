@@ -26,6 +26,7 @@ import (
 
 const (
 	maxMessage = 32 << 20
+	maxSchema  = 32 << 10
 	maxTools   = 128
 )
 
@@ -164,7 +165,7 @@ func (host *Host) DiscoverWithRefresh(ctx context.Context, name string, refresh 
 	if !refresh && cached != nil {
 		return cloneDiscovery(*cached), nil
 	}
-	err := host.withProcess(ctx, name, true, false, func(ctx context.Context, proc *process) error {
+	err := host.withProcess(ctx, name, true, false, 0, func(ctx context.Context, proc *process) error {
 		if err := discoverTools(ctx, proc, &result); err != nil {
 			return err
 		}
@@ -244,6 +245,9 @@ func (host *Host) Call(ctx context.Context, request protocol.PluginCallRequest, 
 	if !logclean.ValidArtifactID(artifactID) || strings.TrimSpace(request.Tool) == "" {
 		return CallResult{}, errors.New("valid artifact ID and tool name are required")
 	}
+	if request.TimeoutSec < 0 || request.TimeoutSec > 86400 {
+		return CallResult{}, errors.New("timeout_sec must be between 0 and 86400")
+	}
 	args := bytes.TrimSpace(request.Arguments)
 	if len(args) == 0 {
 		args = []byte("{}")
@@ -252,7 +256,7 @@ func (host *Host) Call(ctx context.Context, request protocol.PluginCallRequest, 
 		return CallResult{}, errors.New("tool arguments must be a JSON object")
 	}
 	var reply toolReply
-	err := host.withProcess(ctx, request.Plugin, false, guiRequired, func(ctx context.Context, proc *process) error {
+	err := host.withProcess(ctx, request.Plugin, false, guiRequired, request.TimeoutSec, func(ctx context.Context, proc *process) error {
 		return proc.call(ctx, "tools/call", struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
@@ -352,12 +356,12 @@ func (host *Host) guard(request protocol.PluginCallRequest, id string, reply too
 	return result, nil
 }
 
-func (host *Host) withProcess(ctx context.Context, name string, discovery, gui bool, use func(context.Context, *process) error) error {
+func (host *Host) withProcess(ctx context.Context, name string, discovery, gui bool, timeoutSec int, use func(context.Context, *process) error) error {
 	item := host.plugins[name]
 	if item == nil {
 		return fmt.Errorf("plugin %q is not enabled", name)
 	}
-	seconds := item.cfg.TimeoutSec
+	seconds := cmp.Or(timeoutSec, item.cfg.TimeoutSec)
 	if seconds <= 0 {
 		seconds = 120
 	}
@@ -453,6 +457,17 @@ func (host *Host) withProcess(ctx context.Context, name string, discovery, gui b
 		err = errors.Join(err, ctxErr)
 	}
 	if err != nil {
+		var rpcErr *rpcCallError
+		if !fresh && ctx.Err() == nil && (discovery || !host.paused.Load()) && errors.As(err, &rpcErr) {
+			// readDone publishes readErr and also signals a clean EOF.
+			select {
+			case <-proc.readDone:
+			case <-proc.done:
+			case <-proc.stopped:
+			default:
+				return proc.diagnostic(err, false)
+			}
+		}
 		proc.stop()
 		<-proc.done
 		<-proc.readDone
@@ -474,34 +489,49 @@ func compactSchema(raw json.RawMessage) (json.RawMessage, error) {
 	if err := json.Unmarshal(raw, &object); err != nil || object == nil {
 		return nil, errors.New("expected an object")
 	}
-	stripSchemaAnnotations(object)
+	delete(object, "description")
+	stripSchemaAnnotations(object, false)
 	result, err := json.Marshal(object)
-	if len(result) > 32<<10 {
+	if len(result) > maxSchema {
+		stripSchemaAnnotations(object, true)
+		result, err = json.Marshal(object)
+	}
+	if len(result) > maxSchema {
 		return nil, errors.New("schema exceeds 32 KiB")
 	}
 	return result, err
 }
 
-func stripSchemaAnnotations(schema any) {
+func stripSchemaAnnotations(schema any, stripDescriptions bool) {
 	switch value := schema.(type) {
 	case map[string]any:
 		for key, child := range value {
 			switch key {
-			case "description", "title", "examples", "$comment":
+			case "title", "examples", "$comment":
 				delete(value, key)
-			case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas":
+			case "description":
+				description, _ := child.(string)
+				description = logclean.Limit(strings.Join(strings.Fields(description), " "), 120)
+				if stripDescriptions || description == "" {
+					delete(value, key)
+				} else {
+					value[key] = description
+				}
+			case "properties", "$defs", "definitions", "patternProperties", "dependentSchemas", "dependencies":
 				if fields, ok := child.(map[string]any); ok {
 					for _, subschema := range fields {
-						stripSchemaAnnotations(subschema)
+						stripSchemaAnnotations(subschema, stripDescriptions)
 					}
 				}
-			case "items", "prefixItems", "additionalProperties", "allOf", "anyOf", "oneOf", "not", "if", "then", "else", "contains":
-				stripSchemaAnnotations(child)
+			case "items", "prefixItems", "additionalItems", "unevaluatedItems",
+				"additionalProperties", "unevaluatedProperties", "propertyNames",
+				"allOf", "anyOf", "oneOf", "not", "if", "then", "else", "contains", "contentSchema":
+				stripSchemaAnnotations(child, stripDescriptions)
 			}
 		}
 	case []any:
 		for _, child := range value {
-			stripSchemaAnnotations(child)
+			stripSchemaAnnotations(child, stripDescriptions)
 		}
 	}
 }
@@ -652,6 +682,16 @@ func (proc *process) initialize(ctx context.Context) error {
 	return proc.write(ctx, protocol.RPCMessage{JSONRPC: "2.0", Method: "notifications/initialized"})
 }
 
+type rpcCallError struct {
+	method  string
+	code    int
+	message string
+}
+
+func (err *rpcCallError) Error() string {
+	return fmt.Sprintf("plugin %s failed (%d): %s", err.method, err.code, err.message)
+}
+
 func (proc *process) call(ctx context.Context, method string, params, result any) error {
 	proc.nextID++
 	id := json.RawMessage(fmt.Sprintf("%d", proc.nextID))
@@ -688,7 +728,7 @@ func (proc *process) call(ctx context.Context, method string, params, result any
 				}
 			} else if reply.Method == "" && bytes.Equal(reply.ID, id) {
 				if reply.Error != nil {
-					return fmt.Errorf("plugin %s failed (%d): %s", method, reply.Error.Code, logclean.Limit(reply.Error.Message, 1000))
+					return &rpcCallError{method: method, code: reply.Error.Code, message: logclean.Limit(reply.Error.Message, 1000)}
 				}
 				return json.Unmarshal(reply.Result, result)
 			}

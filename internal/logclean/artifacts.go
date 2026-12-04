@@ -213,7 +213,7 @@ func (store *ArtifactStore) ReadSlice(id string, offsetLine, limitLines int, gre
 }
 
 func (store *ArtifactStore) ReadSliceContext(ctx context.Context, id string, offsetLine, limitLines int, grepPattern string) (protocol.ReadArtifactResponse, error) {
-	return store.readText(ctx, id, max(offsetLine, 1), limitLines, grepPattern, false)
+	return store.readText(ctx, id, offsetLine, limitLines, grepPattern, false)
 }
 
 func (store *ArtifactStore) ReadTailContext(ctx context.Context, id string, limitLines int, grepPattern string) (protocol.ReadArtifactResponse, error) {
@@ -221,22 +221,33 @@ func (store *ArtifactStore) ReadTailContext(ctx context.Context, id string, limi
 }
 
 func (store *ArtifactStore) readText(ctx context.Context, id string, offsetLine, limitLines int, grepPattern string, tail bool) (protocol.ReadArtifactResponse, error) {
-	result := protocol.ReadArtifactResponse{ArtifactID: id, Lines: []string{}}
+	file, err := store.OpenText(id)
+	if err != nil {
+		return protocol.ReadArtifactResponse{ArtifactID: id, Lines: []string{}}, err
+	}
+	defer file.Close()
+	result, err := ReadTextReader(ctx, file, offsetLine, limitLines, MaxSliceLines, grepPattern, tail)
+	result.ArtifactID = id
+	return result, err
+}
+
+// ReadTextReader consumes a text stream and returns a slice with 1-based line offsets.
+func ReadTextReader(ctx context.Context, r io.Reader, offsetLine, limitLines, maxLines int, grepPattern string, tail bool) (protocol.ReadArtifactResponse, error) {
+	result := protocol.ReadArtifactResponse{Lines: []string{}}
+	offsetLine = max(offsetLine, 1)
+	if tail {
+		offsetLine = 1
+	}
 	if limitLines <= 0 {
 		limitLines = defaultSliceLines
 	}
-	limitLines = min(limitLines, MaxSliceLines)
-	file, err := store.OpenText(id)
-	if err != nil {
-		return result, err
-	}
-	defer file.Close()
+	limitLines = min(limitLines, max(1, maxLines))
 	pattern, _ := regexp.Compile(grepPattern)
 	lineLimit := maxSliceLineBytes
 	if grepPattern != "" {
 		lineLimit = maxGrepLineBytes
 	}
-	reader := bufio.NewReaderSize(file, 64<<10)
+	reader := bufio.NewReaderSize(r, 64<<10)
 	var lineBuffer []byte
 	var tailOffsets []int
 	if tail {

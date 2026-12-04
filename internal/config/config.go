@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"banyan/internal/protocol"
@@ -21,10 +22,12 @@ type Config struct {
 	DataDir      string `json:"data_dir"`
 	GlobalPaused bool   `json:"global_paused"`
 
-	WorkerTokens map[string]string `json:"worker_tokens,omitempty"`
-	TLSCert      string            `json:"tls_cert,omitempty"`
-	TLSKey       string            `json:"tls_key,omitempty"`
-	TLSCA        string            `json:"tls_ca,omitempty"`
+	WorkerTokens       map[string]string `json:"worker_tokens,omitempty"`
+	SSHBinaryMirrorURL string            `json:"ssh_binary_mirror_url,omitempty"`
+	SSHHosts           []SSHHostConfig   `json:"ssh_hosts,omitempty"`
+	TLSCert            string            `json:"tls_cert,omitempty"`
+	TLSKey             string            `json:"tls_key,omitempty"`
+	TLSCA              string            `json:"tls_ca,omitempty"`
 
 	JobRetentionDays      int   `json:"job_retention_days,omitempty"`
 	MaxStoredJobs         int   `json:"max_stored_jobs,omitempty"`
@@ -33,25 +36,125 @@ type Config struct {
 	BranchRetentionDays   int   `json:"branch_retention_days,omitempty"`
 	MaxBranchesPerRepo    int   `json:"max_branches_per_repo,omitempty"`
 
-	HubURL                  string            `json:"hub_url"`
-	NodeID                  string            `json:"node_id"`
-	NodeName                string            `json:"node_name"`
-	Role                    string            `json:"role"`
-	Labels                  map[string]string `json:"labels"`
-	Capabilities            []string          `json:"capabilities"`
-	WorkstationMaxCPU       float64           `json:"workstation_max_cpu"`
-	WorkstationMinFreeMemMB uint64            `json:"workstation_min_free_mem_mb"`
-	HeartbeatIntervalMS     int               `json:"heartbeat_interval_ms"`
-	MaxConcurrentJobs       int               `json:"max_concurrent_jobs,omitempty"`
-	MaxWorktreesPerRepo     int               `json:"max_worktrees_per_repo,omitempty"`
-	WorkspaceRoot           string            `json:"workspace_root"`
-	AllowedTransferRoots    []string          `json:"allowed_transfer_roots,omitempty"`
-	Plugins                 []PluginConfig    `json:"plugins"`
-	MaxOutputBytes          int               `json:"max_output_bytes"`
-	MaxImageBytes           int               `json:"max_image_bytes"`
-	UseRTK                  bool              `json:"use_rtk"`
-	CodexBin                string            `json:"codex_bin"`
-	CodexArgs               []string          `json:"codex_args,omitempty"`
+	HubURL                         string                 `json:"hub_url"`
+	NodeID                         string                 `json:"node_id"`
+	NodeName                       string                 `json:"node_name"`
+	Role                           string                 `json:"role"`
+	Labels                         map[string]string      `json:"labels"`
+	Capabilities                   []string               `json:"capabilities"`
+	WorkstationMaxCPU              float64                `json:"workstation_max_cpu"`
+	WorkstationMinFreeMemMB        uint64                 `json:"workstation_min_free_mem_mb"`
+	HeartbeatIntervalMS            int                    `json:"heartbeat_interval_ms"`
+	MaxConcurrentJobs              int                    `json:"max_concurrent_jobs,omitempty"`
+	MaxWorktreesPerRepo            int                    `json:"max_worktrees_per_repo,omitempty"`
+	WorkspaceRoot                  string                 `json:"workspace_root"`
+	AllowedTransferRoots           []string               `json:"allowed_transfer_roots,omitempty"`
+	Plugins                        []PluginConfig         `json:"plugins"`
+	MaxOutputBytes                 int                    `json:"max_output_bytes"`
+	MaxImageBytes                  int                    `json:"max_image_bytes"`
+	UseRTK                         bool                   `json:"use_rtk"`
+	CodexBin                       string                 `json:"codex_bin"`
+	CodexArgs                      []string               `json:"codex_args,omitempty"`
+	Agents                         map[string]AgentConfig `json:"agents,omitempty"`
+	CapabilityScanIntervalSec      int                    `json:"capability_scan_interval_sec,omitempty"`
+	CapabilityDeepProbeIntervalSec int                    `json:"capability_deep_probe_interval_sec,omitempty"`
+}
+
+type SSHHostConfig struct {
+	ID                   string            `json:"id"`
+	Name                 string            `json:"name,omitempty"`
+	SSHConfigAlias       string            `json:"ssh_config_alias,omitempty"`
+	Host                 string            `json:"host,omitempty"`
+	Port                 int               `json:"port,omitempty"`
+	User                 string            `json:"user,omitempty"`
+	AuthType             string            `json:"auth_type,omitempty"`
+	KeyPath              string            `json:"key_path,omitempty"`
+	SecretRef            string            `json:"secret_ref,omitempty"`
+	PasswordEnv          string            `json:"password_env,omitempty"`
+	PassphraseEnv        string            `json:"passphrase_env,omitempty"`
+	ProxyJump            string            `json:"proxy_jump,omitempty"`
+	HostKeyFingerprint   string            `json:"host_key_fingerprint,omitempty"`
+	Mode                 string            `json:"mode,omitempty"`
+	DirectHubURL         string            `json:"direct_hub_url,omitempty"`
+	DirectTLSCA          string            `json:"direct_tls_ca,omitempty"`
+	AutoConnect          bool              `json:"auto_connect,omitempty"`
+	WorkspaceRoot        string            `json:"workspace_root,omitempty"`
+	AllowedTransferRoots []string          `json:"allowed_transfer_roots,omitempty"`
+	RemoteBinaryPath     string            `json:"remote_binary_path,omitempty"`
+	BinaryMirrorURL      string            `json:"binary_mirror_url,omitempty"`
+	LocalBinaryPath      string            `json:"local_binary_path,omitempty"`
+	CodexBin             string            `json:"codex_bin,omitempty"`
+	Capabilities         []string          `json:"capabilities,omitempty"`
+	Labels               map[string]string `json:"labels,omitempty"`
+	Plugins              []string          `json:"plugins,omitempty"`
+}
+
+func (cfg *SSHHostConfig) UnmarshalJSON(data []byte) error {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return err
+	}
+	for key := range keys {
+		if strings.EqualFold(key, "password") || strings.EqualFold(key, "passphrase") {
+			return fmt.Errorf("plaintext SSH credentials are forbidden; use password_env, passphrase_env or secret_ref")
+		}
+	}
+	type fields SSHHostConfig
+	if err := json.Unmarshal(data, (*fields)(cfg)); err != nil {
+		return err
+	}
+	if cfg.Mode == "" {
+		cfg.Mode = "stdio"
+	}
+	return nil
+}
+
+type AgentConfig struct {
+	Enabled     *bool               `json:"enabled,omitempty"`
+	Adapter     string              `json:"adapter,omitempty"`
+	Bin         string              `json:"bin,omitempty"`
+	Args        []string            `json:"args,omitempty"`
+	Env         map[string]string   `json:"env,omitempty"`
+	ModelFlag   string              `json:"model_flag,omitempty"`
+	PromptMode  string              `json:"prompt_mode,omitempty"`
+	SandboxArgs map[string][]string `json:"sandbox_args,omitempty"`
+	HealthArgs  []string            `json:"health_args,omitempty"`
+}
+
+func (cfg AgentConfig) MarshalJSON() ([]byte, error) {
+	type fields AgentConfig
+	// An empty array explicitly clears inherited Codex arguments.
+	var args *[]string
+	if cfg.Args != nil {
+		args = &cfg.Args
+	}
+	return json.Marshal(struct {
+		fields
+		Args *[]string `json:"args,omitempty"`
+	}{fields(cfg), args})
+}
+
+// EffectiveAgents fills in built-in adapters and inherits unset legacy Codex settings.
+func (cfg Config) EffectiveAgents() map[string]AgentConfig {
+	agents := make(map[string]AgentConfig, len(cfg.Agents)+7)
+	for _, name := range []string{"codex", "claude", "gemini", "opencode", "aider", "qwen", "kimi"} {
+		agents[name] = AgentConfig{Adapter: name}
+	}
+	for name, settings := range cfg.Agents {
+		if settings.Adapter == "" {
+			settings.Adapter = name
+		}
+		agents[name] = settings
+	}
+	codex := agents["codex"]
+	if codex.Bin == "" {
+		codex.Bin = cfg.CodexBin
+	}
+	if codex.Args == nil {
+		codex.Args = cfg.CodexArgs
+	}
+	agents["codex"] = codex
+	return agents
 }
 
 // RetentionAge converts a validated day count to a duration without overflow.
@@ -85,7 +188,7 @@ func Defaults() Config {
 		ListenAddr: "0.0.0.0:7788", DataDir: ".banyan",
 		HubURL: "http://127.0.0.1:7788", NodeID: hostname, NodeName: hostname,
 		Role: protocol.Workstation, Labels: map[string]string{"gui": "protected"},
-		Capabilities: []string{"shell", "codex"}, WorkstationMaxCPU: 55,
+		Capabilities: []string{"shell"}, WorkstationMaxCPU: 55,
 		WorkstationMinFreeMemMB: 4096, HeartbeatIntervalMS: 2000,
 		WorkspaceRoot: ".", Plugins: []PluginConfig{},
 		MaxOutputBytes: 4096, MaxImageBytes: 153600, CodexBin: "codex",

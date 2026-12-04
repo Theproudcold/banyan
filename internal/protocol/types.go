@@ -13,26 +13,47 @@ import (
 type MessageType string
 
 const (
-	Register         MessageType = "register"
-	RegisterAck      MessageType = "register_ack"
-	Heartbeat        MessageType = "heartbeat"
-	DispatchJob      MessageType = "dispatch_job"
-	JobAckMessage    MessageType = "job_ack"
-	JobLogChunk      MessageType = "job_log"
-	JobResultMessage MessageType = "job_result"
-	CancelJob        MessageType = "cancel_job"
-	KillSwitch       MessageType = "kill_switch"
-	PluginDiscover   MessageType = "plugin_discover"
-	PluginCall       MessageType = "plugin_call"
-	PluginResult     MessageType = "plugin_result"
-	ReadArtifact     MessageType = "read_artifact"
-	ArtifactResult   MessageType = "artifact_result"
-	SyncRepo         MessageType = "sync_repo"
-	SyncResult       MessageType = "sync_result"
-	Error            MessageType = "error"
+	Register          MessageType = "register"
+	RegisterAck       MessageType = "register_ack"
+	Heartbeat         MessageType = "heartbeat"
+	NodeUpdate        MessageType = "node_update"
+	RefreshNode       MessageType = "refresh_node"
+	RefreshNodeResult MessageType = "refresh_node_result"
+	DispatchJob       MessageType = "dispatch_job"
+	JobAckMessage     MessageType = "job_ack"
+	JobLogChunk       MessageType = "job_log"
+	JobResultMessage  MessageType = "job_result"
+	CancelJob         MessageType = "cancel_job"
+	KillSwitch        MessageType = "kill_switch"
+	PluginDiscover    MessageType = "plugin_discover"
+	PluginCall        MessageType = "plugin_call"
+	PluginResult      MessageType = "plugin_result"
+	ReadArtifact      MessageType = "read_artifact"
+	ArtifactResult    MessageType = "artifact_result"
+	FetchFiles        MessageType = "fetch_files"
+	FetchFilesResult  MessageType = "fetch_files_result"
+	ProbeReady        MessageType = "probe_ready"
+	ProbeReadyResult  MessageType = "probe_ready_result"
+	SyncRepo          MessageType = "sync_repo"
+	SyncResult        MessageType = "sync_result"
+	Error             MessageType = "error"
 )
 
 const MaxJobLogChunkBytes = 16 << 10
+
+type ProbeReadyRequest struct {
+	JobID      string `json:"job_id"`
+	Port       int    `json:"port"`
+	TimeoutSec int    `json:"timeout_sec"`
+}
+
+type ProbeReadyResponse struct {
+	JobID        string `json:"job_id"`
+	Ready        bool   `json:"ready"`
+	ReadyAddress string `json:"ready_address,omitempty"`
+	JobEnded     bool   `json:"job_ended,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
 
 type JobLogPayload struct {
 	JobID  string `json:"job_id"`
@@ -78,15 +99,83 @@ type NodeInfo struct {
 	MaxConcurrentJobs       int               `json:"max_concurrent_jobs,omitempty"`
 	KnownJobs               *[]string         `json:"known_jobs,omitempty"`
 	Env                     *NodeEnvironment  `json:"env,omitempty"`
+	Agents                  []AgentStatus     `json:"agents,omitempty"`
+	CapabilityRev           uint64            `json:"capability_rev,omitempty"`
 }
 
 type NodeEnvironment struct {
-	WorkspaceRoot        string   `json:"workspace_root,omitempty"`
-	AllowedTransferRoots []string `json:"allowed_transfer_roots,omitempty"`
-	DefaultShell         string   `json:"default_shell,omitempty"`
-	Shells               []string `json:"shells,omitempty"`
-	Tools                []string `json:"tools,omitempty"`
-	Hostname             string   `json:"hostname,omitempty"`
+	WorkspaceRoot        string              `json:"workspace_root,omitempty"`
+	AllowedTransferRoots []string            `json:"allowed_transfer_roots,omitempty"`
+	DefaultShell         string              `json:"default_shell,omitempty"`
+	Shells               []string            `json:"shells,omitempty"`
+	Tools                []string            `json:"tools,omitempty"`
+	Hostname             string              `json:"hostname,omitempty"`
+	Devices              *DeviceCapabilities `json:"devices,omitempty"`
+}
+
+const (
+	AgentReady       = "ready"
+	AgentDegraded    = "degraded"
+	AgentUnavailable = "unavailable"
+
+	AuthAuthenticated   = "authenticated"
+	AuthUnauthenticated = "unauthenticated"
+	AuthUnknown         = "unknown"
+)
+
+type AgentStatus struct {
+	Name       string    `json:"name"`
+	Adapter    string    `json:"adapter"`
+	Enabled    bool      `json:"enabled"`
+	Status     string    `json:"status"`
+	AuthStatus string    `json:"auth_status"`
+	Version    string    `json:"version,omitempty"`
+	BinPath    string    `json:"bin_path,omitempty"`
+	Models     []string  `json:"models,omitempty"`
+	Detail     string    `json:"detail,omitempty"`
+	CheckedAt  time.Time `json:"checked_at,omitzero"`
+}
+
+type DeviceCapabilities struct {
+	DockerReady     bool     `json:"docker_ready"`
+	DockerDetail    string   `json:"docker_detail,omitempty"`
+	ADBAuthorized   int      `json:"adb_authorized"`
+	ADBUnauthorized int      `json:"adb_unauthorized"`
+	GPUAvailable    bool     `json:"gpu_available"`
+	GPUs            []string `json:"gpus,omitempty"`
+}
+
+type NodeUpdatePayload struct {
+	Capabilities  []string         `json:"capabilities"`
+	Agents        []AgentStatus    `json:"agents,omitempty"`
+	Env           *NodeEnvironment `json:"env,omitempty"`
+	CapabilityRev uint64           `json:"capability_rev"`
+}
+
+type RefreshNodeRequest struct {
+	Deep bool `json:"deep,omitempty"`
+}
+
+type RefreshNodeResponse struct {
+	NodeID        string           `json:"node_id"`
+	Capabilities  []string         `json:"capabilities"`
+	Agents        []AgentStatus    `json:"agents,omitempty"`
+	Env           *NodeEnvironment `json:"env,omitempty"`
+	CapabilityRev uint64           `json:"capability_rev"`
+	Error         string           `json:"error,omitempty"`
+}
+
+type ClusterEvent struct {
+	Type          string          `json:"type"`
+	Timestamp     time.Time       `json:"timestamp"`
+	NodeID        string          `json:"node_id,omitempty"`
+	JobID         string          `json:"job_id,omitempty"`
+	WorkflowID    string          `json:"workflow_id,omitempty"`
+	SessionID     string          `json:"session_id,omitempty"`
+	CapabilityRev uint64          `json:"capability_rev,omitempty"`
+	Status        string          `json:"status,omitempty"`
+	Summary       string          `json:"summary,omitempty"`
+	Payload       json.RawMessage `json:"payload,omitempty"`
 }
 
 type PluginSummary struct {
@@ -135,6 +224,7 @@ const (
 	Command          = "command"
 	Pipeline         = "pipeline"
 	RemoteCodex      = "remote_codex"
+	RemoteAgent      = "remote_agent"
 	PluginJob        = "plugin_call"
 	SyncRepoJob      = "sync_repo"
 	TransferFilesJob = "transfer_files"
@@ -145,11 +235,12 @@ const (
 	Succeeded  = "succeeded"
 	Failed     = "failed"
 	Cancelled  = "cancelled"
+	Skipped    = "skipped"
 )
 
 // HasJobLog reports whether the worker writes a text artifact named by job ID.
 func HasJobLog(kind string) bool {
-	return kind == Command || kind == Pipeline || kind == RemoteCodex
+	return kind == Command || kind == Pipeline || kind == RemoteCodex || kind == RemoteAgent
 }
 
 const MaxStdinBytes = 1 << 20
@@ -199,6 +290,8 @@ type JobRequest struct {
 	Payload      json.RawMessage   `json:"payload,omitempty"`
 	SessionID    string            `json:"session_id,omitempty"`
 	SessionTitle string            `json:"session_title,omitempty"`
+	ParentJobID  string            `json:"parent_job_id,omitempty"`
+	ThreadRef    string            `json:"thread_ref,omitempty"`
 }
 
 type JobResult struct {
@@ -213,6 +306,7 @@ type JobResult struct {
 	Summary           string               `json:"summary,omitempty"`
 	ErrorHighlights   []string             `json:"error_highlights,omitempty"`
 	DiffPatch         string               `json:"diff_patch,omitempty"`
+	DiffBytes         int                  `json:"diff_bytes,omitempty"`
 	DiffPatchEncoding string               `json:"diff_patch_encoding,omitempty"`
 	DiffArtifactID    string               `json:"diff_artifact_id,omitempty"`
 	ChangedFiles      []string             `json:"changed_files,omitempty"`
@@ -220,6 +314,13 @@ type JobResult struct {
 	Plugin            *PluginOutput        `json:"plugin,omitempty"`
 	Sync              *SyncResponse        `json:"sync,omitempty"`
 	Transfer          *TransferResult      `json:"transfer,omitempty"`
+	Agent             string               `json:"agent,omitempty"`
+	Model             string               `json:"model,omitempty"`
+	// These fields are populated only on Hub wait responses.
+	Ready       *bool  `json:"ready,omitempty"`
+	ReadyPort   int    `json:"ready_port,omitempty"`
+	MatchedLine string `json:"matched_line,omitempty"`
+	LiveTail    string `json:"live_tail,omitempty"`
 }
 
 type TransferFile struct {
@@ -264,6 +365,66 @@ type TransferResult struct {
 	Files        []TransferFileResult `json:"files,omitempty"`
 	TotalBytes   uint64               `json:"total_bytes"`
 	Warnings     []string             `json:"warnings,omitempty"`
+}
+
+type FetchFilesRequest struct {
+	Mode      string           `json:"mode"`
+	SourceDir string           `json:"source_dir"`
+	Path      string           `json:"path,omitempty"`
+	Paths     []string         `json:"paths,omitempty"`
+	DestDir   string           `json:"dest_dir,omitempty"`
+	MaxDepth  int              `json:"max_depth,omitempty"`
+	Glob      string           `json:"glob,omitempty"`
+	Offset    int              `json:"offset,omitempty"`
+	Limit     int              `json:"limit,omitempty"`
+	Tail      bool             `json:"tail,omitempty"`
+	Grep      string           `json:"grep,omitempty"`
+	Raw       bool             `json:"raw,omitempty"`
+	DryRun    bool             `json:"dry_run,omitempty"`
+	Selector  ScheduleSelector `json:"selector,omitempty"`
+}
+
+type FetchEntry struct {
+	Path      string    `json:"path"`
+	Type      string    `json:"type"`
+	SizeBytes int64     `json:"size_bytes,omitempty"`
+	ModTime   time.Time `json:"mod_time,omitempty,omitzero"`
+}
+
+type FetchedFile struct {
+	Path       string `json:"path"`
+	Action     string `json:"action,omitempty"`
+	SizeBytes  int    `json:"size_bytes,omitempty"`
+	SHA256     string `json:"sha256,omitempty"`
+	Executable bool   `json:"executable,omitempty"`
+	MIMEType   string `json:"mime_type,omitempty"`
+	Data       string `json:"data,omitempty"`
+	Encoding   string `json:"encoding,omitempty"`
+}
+
+type FetchFilesResponse struct {
+	NodeID       string        `json:"node_id,omitempty"`
+	Mode         string        `json:"mode,omitempty"`
+	SourceDir    string        `json:"source_dir,omitempty"`
+	DestDir      string        `json:"dest_dir,omitempty"`
+	DryRun       bool          `json:"dry_run,omitempty"`
+	Entries      []FetchEntry  `json:"entries,omitempty"`
+	Path         string        `json:"path,omitempty"`
+	Lines        []string      `json:"lines,omitempty"`
+	TotalLines   int           `json:"total_lines,omitempty"`
+	StartOffset  int           `json:"start_offset,omitempty"`
+	NextOffset   int           `json:"next_offset,omitempty"`
+	LinesClipped bool          `json:"lines_clipped,omitempty"`
+	Truncated    bool          `json:"truncated,omitempty"`
+	SizeBytes    int64         `json:"size_bytes,omitempty"`
+	SHA256       string        `json:"sha256,omitempty"`
+	MIMEType     string        `json:"mime_type,omitempty"`
+	Encoding     string        `json:"encoding,omitempty"`
+	Data         string        `json:"data,omitempty"`
+	Files        []FetchedFile `json:"files,omitempty"`
+	TotalBytes   uint64        `json:"total_bytes,omitempty"`
+	Error        string        `json:"error,omitempty"`
+	NotFound     bool          `json:"not_found,omitempty"`
 }
 
 type SyncPayload struct {
@@ -346,11 +507,107 @@ type RemoteCodexRequest struct {
 }
 
 func (request RemoteCodexRequest) SandboxMode() (string, error) {
-	switch request.Sandbox {
+	return sandboxMode(request.Sandbox)
+}
+
+type RemoteAgentRequest struct {
+	Agent          string           `json:"agent"`
+	RepoPath       string           `json:"repo_path,omitempty"`
+	IncludeOverlay bool             `json:"include_overlay,omitempty"`
+	Prompt         string           `json:"prompt"`
+	Model          string           `json:"model,omitempty"`
+	TimeoutSec     int              `json:"timeout_sec,omitempty"`
+	Sandbox        string           `json:"sandbox,omitempty"`
+	ExtraArgs      []string         `json:"extra_args,omitempty"`
+	Selector       ScheduleSelector `json:"selector,omitempty"`
+	Snapshot       *SyncPayload     `json:"snapshot,omitempty"`
+	ContinueJobID  string           `json:"continue_job_id,omitempty"`
+	BaseBranch     string           `json:"base_branch,omitempty"`
+}
+
+func (request RemoteAgentRequest) SandboxMode() (string, error) {
+	return sandboxMode(request.Sandbox)
+}
+
+const (
+	WorkflowRelay  = "relay"
+	WorkflowFanout = "fanout"
+)
+
+type WorkflowStageSpec struct {
+	Name       string           `json:"name,omitempty"`
+	Agent      string           `json:"agent"`
+	Prompt     string           `json:"prompt,omitempty"`
+	Model      string           `json:"model,omitempty"`
+	Sandbox    string           `json:"sandbox,omitempty"`
+	TimeoutSec int              `json:"timeout_sec,omitempty"`
+	ExtraArgs  []string         `json:"extra_args,omitempty"`
+	Selector   ScheduleSelector `json:"selector,omitempty"`
+}
+
+type WorkflowRequest struct {
+	Mode           string              `json:"mode"`
+	RepoPath       string              `json:"repo_path"`
+	Prompt         string              `json:"prompt,omitempty"`
+	IncludeOverlay bool                `json:"include_overlay,omitempty"`
+	StopOnFailure  *bool               `json:"stop_on_failure,omitempty"`
+	PassSummary    *bool               `json:"pass_summary,omitempty"`
+	MaxParallel    int                 `json:"max_parallel,omitempty"`
+	Stages         []WorkflowStageSpec `json:"stages"`
+	SessionID      string              `json:"session_id,omitempty"`
+	SessionTitle   string              `json:"session_title,omitempty"`
+	ThreadRef      string              `json:"thread_ref,omitempty"`
+}
+
+type WorkflowStageResult struct {
+	Index             int      `json:"index"`
+	Name              string   `json:"name"`
+	Agent             string   `json:"agent"`
+	Model             string   `json:"model,omitempty"`
+	NodeID            string   `json:"node_id,omitempty"`
+	JobID             string   `json:"job_id,omitempty"`
+	Status            string   `json:"status"`
+	Branch            string   `json:"branch,omitempty"`
+	DurationMS        int64    `json:"duration_ms,omitempty"`
+	ChangedFiles      []string `json:"changed_files,omitempty"`
+	DiffBytes         int      `json:"diff_bytes,omitempty"`
+	DiffPatch         string   `json:"diff_patch,omitempty"`
+	DiffPatchEncoding string   `json:"diff_patch_encoding,omitempty"`
+	DiffArtifactID    string   `json:"diff_artifact_id,omitempty"`
+	Summary           string   `json:"summary,omitempty"`
+	ErrorHighlights   []string `json:"error_highlights,omitempty"`
+	Error             string   `json:"error,omitempty"`
+}
+
+type FileOverlap struct {
+	Path   string   `json:"path"`
+	Stages []string `json:"stages"`
+}
+
+type WorkflowRecord struct {
+	WorkflowID   string                `json:"workflow_id"`
+	Mode         string                `json:"mode"`
+	Status       string                `json:"status"`
+	SessionID    string                `json:"session_id,omitempty"`
+	ThreadRef    string                `json:"thread_ref,omitempty"`
+	RepoPath     string                `json:"repo_path,omitempty"`
+	Stages       []WorkflowStageResult `json:"stages"`
+	FileOverlaps []FileOverlap         `json:"file_overlaps,omitempty"`
+	Error        string                `json:"error,omitempty"`
+	CreatedAt    time.Time             `json:"created_at"`
+	UpdatedAt    time.Time             `json:"updated_at"`
+}
+
+func (w WorkflowRecord) Terminal() bool {
+	return w.Status == Succeeded || w.Status == Failed || w.Status == Cancelled
+}
+
+func sandboxMode(sandbox string) (string, error) {
+	switch sandbox {
 	case "":
 		return "workspace-write", nil
 	case "workspace-write", "read-only", "danger-full-access":
-		return request.Sandbox, nil
+		return sandbox, nil
 	default:
 		return "", errors.New("sandbox must be workspace-write, read-only or danger-full-access")
 	}
@@ -386,12 +643,14 @@ func (result JobResult) Terminal() bool {
 
 type JobRecord struct {
 	JobResult
-	NodeID    string      `json:"node_id"`
-	Request   JobRequest  `json:"request"`
-	CreatedAt time.Time   `json:"created_at"`
-	StartedAt time.Time   `json:"started_at,omitzero"`
-	UpdatedAt time.Time   `json:"updated_at"`
-	Session   *JobSession `json:"session,omitempty"`
+	NodeID       string      `json:"node_id"`
+	Request      JobRequest  `json:"request"`
+	CreatedAt    time.Time   `json:"created_at"`
+	StartedAt    time.Time   `json:"started_at,omitzero"`
+	UpdatedAt    time.Time   `json:"updated_at"`
+	Session      *JobSession `json:"session,omitempty"`
+	LastOutputAt time.Time   `json:"last_output_at,omitzero"`
+	OutputBytes  uint64      `json:"output_bytes,omitempty"`
 }
 
 type JobSession struct {
@@ -401,6 +660,7 @@ type JobSession struct {
 	ClientName string `json:"client_name,omitempty"`
 	Title      string `json:"title,omitempty"`
 	Workspace  string `json:"workspace,omitempty"`
+	ThreadRef  string `json:"thread_ref,omitempty"`
 }
 
 type SessionSummary struct {
@@ -410,6 +670,7 @@ type SessionSummary struct {
 	ClientName       string    `json:"client_name,omitempty"`
 	Title            string    `json:"title,omitempty"`
 	Workspace        string    `json:"workspace,omitempty"`
+	ThreadRef        string    `json:"thread_ref,omitempty"`
 	Status           string    `json:"status,omitempty"`
 	NodeIDs          []string  `json:"node_ids,omitempty"`
 	ActiveCount      int       `json:"active_count,omitempty"`

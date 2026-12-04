@@ -2,7 +2,6 @@
 package logclean
 
 import (
-	"bufio"
 	"bytes"
 	"fmt"
 	"io"
@@ -11,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -27,99 +27,159 @@ type CleanResult struct {
 }
 
 func CleanAndSummarize(command string, raw []byte, maxBytes int) CleanResult {
-	result, _ := CleanReader(command, bytes.NewReader(raw), maxBytes)
-	return result
+	cleaner := NewStreamCleaner(command, maxBytes)
+	_, _ = cleaner.Write(raw)
+	return cleaner.Finish()
 }
+
+var cleanReadBuffers = sync.Pool{New: func() any { return new([64 << 10]byte) }}
 
 // CleanReader scans the entire log with bounded memory, including during long runs.
 func CleanReader(command string, raw io.Reader, maxBytes int) (CleanResult, error) {
+	cleaner := NewStreamCleaner(command, maxBytes)
+	buffer := cleanReadBuffers.Get().(*[64 << 10]byte)
+	defer cleanReadBuffers.Put(buffer)
+
+	emptyReads := 0
+	for {
+		n, err := raw.Read(buffer[:])
+		if n > 0 {
+			_, _ = cleaner.Write(buffer[:n])
+			emptyReads = 0
+		} else {
+			emptyReads++
+		}
+		switch {
+		case err == io.EOF:
+			return cleaner.Finish(), nil
+		case err != nil:
+			return cleaner.Finish(), err
+		case emptyReads == 100:
+			return cleaner.Finish(), io.ErrNoProgress
+		}
+	}
+}
+
+// StreamCleaner incrementally condenses a log with bounded memory.
+// Calls to Write and Finish must be serialized.
+type StreamCleaner struct {
+	scanner        logScanner
+	maxBytes       int
+	tools          []string
+	result         CleanResult
+	full, head     strings.Builder
+	tail           []string
+	tailBytes      int
+	overflow       bool
+	last           string
+	count          int
+	highlightBytes int
+	finished       bool
+}
+
+// NewStreamCleaner starts a log summary with the given command and byte budget.
+func NewStreamCleaner(command string, maxBytes int) *StreamCleaner {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxOutputBytes
 	}
-	result := CleanResult{}
-	tools := strings.Fields(strings.ToLower(command))
-	detect := func(line string) bool { return diagnostic(tools, line) }
-	var full, head strings.Builder
-	var tail []string
-	var tailBytes int
-	overflow := false
-	var last string
-	var count int
-	var highlightBytes int
+	return &StreamCleaner{
+		scanner:  logScanner{lineLimit: max(8192, min(maxBytes, 1<<20))},
+		maxBytes: maxBytes,
+		tools:    strings.Fields(strings.ToLower(command)),
+	}
+}
 
-	emit := func(line string, repeat int) {
-		if repeat > 1 {
-			line += fmt.Sprintf(" (repeated %d times)", repeat)
-		}
-		if !overflow {
-			separator := ""
-			if full.Len() > 0 {
-				separator = "\n"
-			}
-			if full.Len()+len(separator)+len(line) > maxBytes {
-				overflow = true
-			} else {
-				full.WriteString(separator)
-				full.WriteString(line)
-			}
-		}
-		if head.Len() < maxBytes/3 {
-			if head.Len() > 0 {
-				head.WriteByte('\n')
-			}
-			head.WriteString(Limit(line, maxBytes/3-head.Len()))
-		}
-		if len(line) >= maxBytes {
-			tail, tailBytes = nil, 0
-			line = tailFor(line, maxBytes-1)
-		}
-		tail = append(tail, line)
-		tailBytes += len(line) + 1
-		for tailBytes > maxBytes {
-			tailBytes -= len(tail[0]) + 1
-			tail = tail[1:]
-		}
+// Write accepts the entire chunk. Writes after Finish are discarded.
+func (c *StreamCleaner) Write(p []byte) (int, error) {
+	if !c.finished {
+		c.scanner.write(p, c.onLine)
 	}
-	onLine := func(line string) {
-		result.TotalLines++
-		line = strings.TrimRight(line, " \t")
-		if len(result.ErrorHighlights) < 15 && detect(line) {
-			highlight := Limit(strings.TrimSpace(line), min(240, maxBytes/3-highlightBytes))
-			if highlight != "" && !slices.Contains(result.ErrorHighlights, highlight) {
-				result.ErrorHighlights = append(result.ErrorHighlights, highlight)
-				highlightBytes += len(highlight)
-			}
-		}
-		if count > 0 && line != last {
-			emit(last, count)
-			count = 0
-		}
-		last, count = line, count+1
-	}
+	return len(p), nil
+}
 
-	total, clipped, err := scanLog(raw, max(8192, min(maxBytes, 1<<20)), onLine)
-	if count > 0 {
-		emit(last, count)
+func (c *StreamCleaner) emit(line string, repeat int) {
+	maxBytes := c.maxBytes
+	if repeat > 1 {
+		line += fmt.Sprintf(" (repeated %d times)", repeat)
 	}
-	result.RawBytes = total
-	summaryBudget := maxBytes - highlightBytes
-	if !overflow && !clipped && full.Len() <= summaryBudget {
-		result.Summary = strings.TrimSpace(full.String())
+	if !c.overflow {
+		separator := ""
+		if c.full.Len() > 0 {
+			separator = "\n"
+		}
+		if c.full.Len()+len(separator)+len(line) > maxBytes {
+			c.overflow = true
+		} else {
+			c.full.WriteString(separator)
+			c.full.WriteString(line)
+		}
+	}
+	if c.head.Len() < maxBytes/3 {
+		if c.head.Len() > 0 {
+			c.head.WriteByte('\n')
+		}
+		c.head.WriteString(Limit(line, maxBytes/3-c.head.Len()))
+	}
+	if len(line) >= maxBytes {
+		c.tail, c.tailBytes = nil, 0
+		line = tailFor(line, maxBytes-1)
+	}
+	c.tail = append(c.tail, line)
+	c.tailBytes += len(line) + 1
+	for c.tailBytes > maxBytes {
+		c.tailBytes -= len(c.tail[0]) + 1
+		c.tail = c.tail[1:]
+	}
+}
+
+func (c *StreamCleaner) onLine(line string) {
+	c.result.TotalLines++
+	line = strings.TrimRight(line, " \t")
+	if len(c.result.ErrorHighlights) < 15 && diagnostic(c.tools, line) {
+		highlight := Limit(strings.TrimSpace(line), min(240, c.maxBytes/3-c.highlightBytes))
+		if highlight != "" && !slices.Contains(c.result.ErrorHighlights, highlight) {
+			c.result.ErrorHighlights = append(c.result.ErrorHighlights, highlight)
+			c.highlightBytes += len(highlight)
+		}
+	}
+	if c.count > 0 && line != c.last {
+		c.emit(c.last, c.count)
+		c.count = 0
+	}
+	c.last, c.count = line, c.count+1
+}
+
+// Finish flushes a pending line and returns the same result on subsequent calls.
+func (c *StreamCleaner) Finish() CleanResult {
+	if c.finished {
+		return c.result
+	}
+	c.scanner.finish(c.onLine)
+	if c.count > 0 {
+		c.emit(c.last, c.count)
+	}
+	c.finished = true
+
+	result := &c.result
+	result.RawBytes = c.scanner.bytesRead
+	summaryBudget := c.maxBytes - c.highlightBytes
+	if !c.overflow && !c.scanner.clipped && c.full.Len() <= summaryBudget {
+		result.Summary = strings.TrimSpace(c.full.String())
 	} else {
 		result.Truncated = true
 		const omission = "… log truncated …"
 		if summaryBudget < len(omission)+3 {
-			result.Summary = Limit(full.String(), summaryBudget)
+			result.Summary = Limit(c.full.String(), summaryBudget)
 			if result.Summary == "" {
-				result.Summary = Limit(strings.Join(tail, "\n"), summaryBudget)
+				result.Summary = Limit(strings.Join(c.tail, "\n"), summaryBudget)
 			}
 		} else {
 			contentBudget := summaryBudget - len(omission) - 3
 			highlights := strings.Join(result.ErrorHighlights, "\n")
 			errorsBudget := min(contentBudget/2, len(highlights))
-			headPart := Limit(head.String(), (contentBudget-errorsBudget)/2)
+			headPart := Limit(c.head.String(), (contentBudget-errorsBudget)/2)
 			errorsPart := Limit(highlights, errorsBudget)
-			tailPart := tailFor(strings.Join(tail, "\n"), contentBudget-len(headPart)-len(errorsPart))
+			tailPart := tailFor(strings.Join(c.tail, "\n"), contentBudget-len(headPart)-len(errorsPart))
 			var sections []string
 			if headPart != "" {
 				sections = append(sections, strings.TrimSpace(headPart))
@@ -134,9 +194,9 @@ func CleanReader(command string, raw io.Reader, maxBytes int) (CleanResult, erro
 			result.Summary = strings.Join(sections, "\n")
 		}
 	}
-	result.ReturnedBytes = uint64(len(result.Summary) + highlightBytes)
+	result.ReturnedBytes = uint64(len(result.Summary) + c.highlightBytes)
 	result.SavedBytes = result.RawBytes - min(result.RawBytes, result.ReturnedBytes)
-	return result, err
+	return *result
 }
 
 // Limit takes a byte-bounded UTF-8 prefix.
@@ -167,116 +227,124 @@ func tailFor(value string, limit int) string {
 	return value[start:]
 }
 
-func scanLog(raw io.Reader, lineLimit int, onLine func(string)) (uint64, bool, error) {
-	const (
-		text = iota
-		escape
-		csi
-		osc
-		oscEscape
-	)
-	reader := bufio.NewReaderSize(raw, 64<<10)
-	line := make([]byte, 0, min(lineLimit, 8192))
-	state := text
-	tailCursor, tailStart := 0, lineLimit/2
-	var bytesRead uint64
-	var carriageReturn, clipped, lineClipped bool
-	emit := func() {
-		preview := string(line)
-		if lineClipped {
-			preview = string(line[:tailStart]) + " … " + string(line[tailStart+tailCursor:]) + string(line[tailStart:tailStart+tailCursor])
+const (
+	scanText = iota
+	scanEscape
+	scanCSI
+	scanOSC
+	scanOSCEscape
+)
+
+type logScanner struct {
+	state          int
+	line           []byte
+	lineLimit      int
+	tailCursor     int
+	bytesRead      uint64
+	carriageReturn bool
+	lineClipped    bool
+	clipped        bool
+}
+
+func (s *logScanner) write(p []byte, onLine func(string)) {
+	s.bytesRead += uint64(len(p))
+	for len(p) > 0 {
+		newline := bytes.IndexByte(p, '\n')
+		if newline < 0 {
+			s.consume(p, onLine)
+			return
 		}
-		onLine(strings.ToValidUTF8(preview, ""))
-		clipped = clipped || lineClipped
-		line = line[:0]
-		tailCursor = 0
-		carriageReturn, lineClipped = false, false
+		body := p[:newline]
+		if s.state == scanText && !s.carriageReturn && len(s.line) == 0 && !s.lineClipped &&
+			len(body) <= s.lineLimit && bytes.IndexByte(body, 0x1b) < 0 && bytes.IndexByte(body, '\r') < 0 {
+			onLine(strings.ToValidUTF8(string(body), ""))
+		} else {
+			s.consume(p[:newline+1], onLine)
+		}
+		p = p[newline+1:]
 	}
-	consume := func(chunk []byte) {
-		for _, b := range chunk {
-			switch state {
-			case escape:
-				switch b {
-				case '[':
-					state = csi
-				case ']':
-					state = osc
-				default:
-					state = text
-				}
-				continue
-			case csi:
-				if b >= 0x40 && b <= 0x7e {
-					state = text
-				}
-				continue
-			case osc:
-				switch b {
-				case 0x07:
-					state = text
-				case 0x1b:
-					state = oscEscape
-				}
-				continue
-			case oscEscape:
-				if b == '\\' || b == 0x07 {
-					state = text
-				} else {
-					state = osc
-				}
-				continue
-			}
+}
+
+func (s *logScanner) consume(chunk []byte, onLine func(string)) {
+	tailStart := s.lineLimit / 2
+	for _, b := range chunk {
+		switch s.state {
+		case scanEscape:
 			switch b {
-			case 0x1b:
-				state = escape
-			case '\r':
-				carriageReturn = true
-			case '\n':
-				emit()
+			case '[':
+				s.state = scanCSI
+			case ']':
+				s.state = scanOSC
 			default:
-				if carriageReturn {
-					line = line[:0]
-					tailCursor = 0
-					carriageReturn, lineClipped = false, false
-				}
-				if len(line) < lineLimit {
-					line = append(line, b)
-				} else {
-					lineClipped = true
-					line[tailStart+tailCursor] = b
-					tailCursor = (tailCursor + 1) % (lineLimit - tailStart)
-				}
+				s.state = scanText
 			}
-		}
-	}
-	for {
-		chunk, err := reader.ReadSlice('\n')
-		bytesRead += uint64(len(chunk))
-		if state == text && !carriageReturn && len(line) == 0 && !lineClipped &&
-			len(chunk) > 0 && (err == nil || err == io.EOF) {
-			body := chunk
-			if err == nil {
-				body = chunk[:len(chunk)-1]
+			continue
+		case scanCSI:
+			if b >= 0x40 && b <= 0x7e {
+				s.state = scanText
 			}
-			if len(body) <= lineLimit && bytes.IndexByte(body, 0x1b) < 0 && bytes.IndexByte(body, '\r') < 0 {
-				onLine(strings.ToValidUTF8(string(body), ""))
-				if err == io.EOF {
-					return bytesRead, clipped, nil
-				}
-				continue
+			continue
+		case scanOSC:
+			switch b {
+			case 0x07:
+				s.state = scanText
+			case 0x1b:
+				s.state = scanOSCEscape
 			}
-		}
-		consume(chunk)
-		if err == nil || err == bufio.ErrBufferFull {
+			continue
+		case scanOSCEscape:
+			if b == '\\' || b == 0x07 {
+				s.state = scanText
+			} else {
+				s.state = scanOSC
+			}
 			continue
 		}
-		if len(line) != 0 || lineClipped {
-			emit()
+		switch b {
+		case 0x1b:
+			s.state = scanEscape
+		case '\r':
+			s.carriageReturn = true
+		case '\n':
+			s.emit(onLine)
+		default:
+			if s.carriageReturn {
+				s.resetLine()
+			}
+			if len(s.line) < s.lineLimit {
+				s.line = append(s.line, b)
+			} else {
+				s.lineClipped = true
+				s.line[tailStart+s.tailCursor] = b
+				s.tailCursor = (s.tailCursor + 1) % (s.lineLimit - tailStart)
+			}
 		}
-		if err == io.EOF {
-			err = nil
-		}
-		return bytesRead, clipped, err
+	}
+}
+
+func (s *logScanner) emit(onLine func(string)) {
+	var preview string
+	if s.lineClipped {
+		tailStart := s.lineLimit / 2
+		tailSplit := tailStart + s.tailCursor
+		preview = string(s.line[:tailStart]) + " … " + string(s.line[tailSplit:]) + string(s.line[tailStart:tailSplit])
+	} else {
+		preview = string(s.line)
+	}
+	onLine(strings.ToValidUTF8(preview, ""))
+	s.clipped = s.clipped || s.lineClipped
+	s.resetLine()
+}
+
+func (s *logScanner) resetLine() {
+	s.line = s.line[:0]
+	s.tailCursor = 0
+	s.carriageReturn, s.lineClipped = false, false
+}
+
+func (s *logScanner) finish(onLine func(string)) {
+	if len(s.line) != 0 {
+		s.emit(onLine)
 	}
 }
 

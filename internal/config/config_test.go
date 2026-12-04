@@ -7,10 +7,39 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"banyan/internal/protocol"
 )
+
+func TestSSHHostConfigFile(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "banyan.json")
+	const mirror = "https://mirror.example/banyan/{version}/banyan-{os}-{arch}"
+	raw := `{"ssh_binary_mirror_url":"` + mirror + `","ssh_hosts":[{"id":"cloud-1","ssh_config_alias":"cloud","auth_type":"password","password_env":"SSH_PASSWORD","secret_ref":"ssh-ref","mode":"direct","direct_hub_url":"https://hub.example","auto_connect":true,"plugins":["docker"]}]}`
+	if err := os.WriteFile(filename, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := SSHHostConfig{ID: "cloud-1", SSHConfigAlias: "cloud", AuthType: "password", PasswordEnv: "SSH_PASSWORD", SecretRef: "ssh-ref", Mode: "direct", DirectHubURL: "https://hub.example", AutoConnect: true, Plugins: []string{"docker"}}
+	if cfg.SSHBinaryMirrorURL != mirror || !reflect.DeepEqual(cfg.SSHHosts, []SSHHostConfig{want}) {
+		t.Fatalf("SSH config did not round-trip: %+v", cfg.SSHHosts)
+	}
+	for _, field := range []string{"password", "passphrase", "Password", "PASSPHRASE"} {
+		t.Run(field, func(t *testing.T) {
+			raw := `{"ssh_hosts":[{"id":"cloud-1","` + field + `":null}]}`
+			if err := os.WriteFile(filename, []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(filename); err == nil || !strings.Contains(err.Error(), "password_env, passphrase_env or secret_ref") {
+				t.Fatalf("plaintext credential field was not rejected: %v", err)
+			}
+		})
+	}
+}
 
 func TestPresets(t *testing.T) {
 	tests := []struct {
@@ -33,7 +62,7 @@ func TestPresets(t *testing.T) {
 				t.Fatal(err)
 			}
 			if cfg.Role != tt.role || !reflect.DeepEqual(cfg.Labels, tt.labels) ||
-				!slices.Equal(cfg.Capabilities, []string{"shell", "codex"}) ||
+				!slices.Equal(cfg.Capabilities, []string{"shell"}) ||
 				cfg.HubURL != "http://hub:7788" || cfg.Token != "secret" {
 				t.Fatalf("unexpected preset: %+v", cfg)
 			}
@@ -70,6 +99,55 @@ func TestPresets(t *testing.T) {
 				t.Errorf("enabled plugins = %v, want %v", enabled, tt.enabled)
 			}
 		})
+	}
+}
+
+func TestEffectiveAgents(t *testing.T) {
+	cfg := Defaults()
+	cfg.CodexBin = "legacy-codex"
+	cfg.CodexArgs = []string{"--legacy"}
+	for _, name := range []string{"codex", "claude", "gemini", "opencode", "aider", "qwen", "kimi"} {
+		if got := cfg.EffectiveAgents()[name]; got.Adapter != name || got.Enabled != nil {
+			t.Errorf("built-in %q: %+v", name, got)
+		}
+	}
+	cfg.Agents = map[string]AgentConfig{
+		"codex":  {Enabled: new(false), Bin: "alternative"},
+		"gemini": {Args: []string{"--quiet"}},
+		"local":  {Adapter: "custom", Bin: "local-cli"},
+	}
+	got := cfg.EffectiveAgents()
+	if codex := got["codex"]; codex.Bin != "alternative" || !slices.Equal(codex.Args, cfg.CodexArgs) || *codex.Enabled {
+		t.Errorf("merged Codex config: %+v", codex)
+	}
+	if got["gemini"].Adapter != "gemini" || got["local"].Adapter != "custom" || len(got) != 8 {
+		t.Errorf("merged adapters: %+v", got)
+	}
+	cfg.Agents["codex"] = AgentConfig{Args: []string{}}
+	if codex := cfg.EffectiveAgents()["codex"]; codex.Bin != "legacy-codex" || codex.Args == nil || len(codex.Args) != 0 {
+		t.Errorf("explicit empty args: %+v", codex)
+	}
+}
+
+func TestAgentsConfigRoundTrip(t *testing.T) {
+	cfg := Defaults()
+	cfg.CodexArgs = []string{"--legacy"}
+	cfg.CapabilityScanIntervalSec, cfg.CapabilityDeepProbeIntervalSec = 15, 40
+	cfg.Agents = map[string]AgentConfig{
+		"codex": {Args: []string{}},
+		"local": {
+			Enabled: new(true), Adapter: "custom", Bin: "local-cli", Args: []string{"--quiet"},
+			Env: map[string]string{"MODE": "test"}, ModelFlag: "--model", PromptMode: "stdin",
+			SandboxArgs: map[string][]string{"read-only": {"--plan"}}, HealthArgs: []string{"version"},
+		},
+	}
+	path := filepath.Join(t.TempDir(), "agents.json")
+	if err := cfg.SaveNew(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path)
+	if err != nil || !reflect.DeepEqual(got, cfg) {
+		t.Fatalf("round trip changed config: %+v, %v", got, err)
 	}
 }
 

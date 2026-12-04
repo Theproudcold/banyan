@@ -2,7 +2,6 @@
 package gitsync
 
 import (
-	"banyan/internal/procutil"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -25,7 +24,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	"banyan/internal/procutil"
 	"banyan/internal/protocol"
 )
 
@@ -72,6 +73,51 @@ func PrepareSnapshotContext(ctx context.Context, repoPath string, includeOverlay
 	}
 	payload.SnapshotHash, err = snapshotHash(payload)
 	return payload, err
+}
+
+// WithDiffOverlay returns a snapshot with a patch against its original HEAD.
+func WithDiffOverlay(base *SyncPayload, patch []byte) (*SyncPayload, error) {
+	snapshot := *base
+	snapshot.DiffPatch, snapshot.Untracked = patch, nil
+	var err error
+	snapshot.SnapshotHash, err = snapshotHash(&snapshot)
+	return &snapshot, err
+}
+
+// CombineDiffs folds consecutive branch diffs into one patch against head.
+// Both the index and newly written Git objects live outside the source repo.
+func CombineDiffs(ctx context.Context, repoPath, head string, patches [][]byte) ([]byte, error) {
+	dir, err := repositoryRoot(ctx, repoPath)
+	if err != nil {
+		return nil, err
+	}
+	objects, err := git(ctx, dir, nil, "", "rev-parse", "--path-format=absolute", "--git-path", "objects")
+	if err != nil {
+		return nil, err
+	}
+	temp, err := os.MkdirTemp("", "banyan-relay-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(temp)
+	objectDir := filepath.Join(temp, "objects")
+	if err := os.Mkdir(objectDir, 0o700); err != nil {
+		return nil, err
+	}
+	index := filepath.Join(temp, "index")
+	env := []string{
+		"GIT_OBJECT_DIRECTORY=" + objectDir,
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + strconv.Quote(filepath.ToSlash(strings.TrimRight(string(objects), "\r\n"))),
+	}
+	if _, err := gitWithEnv(ctx, dir, nil, index, env, "read-tree", head); err != nil {
+		return nil, err
+	}
+	for _, patch := range patches {
+		if _, err := gitWithEnv(ctx, dir, patch, index, env, "apply", "--cached", "--allow-empty", "--whitespace=nowarn"); err != nil {
+			return nil, err
+		}
+	}
+	return gitWithEnv(ctx, dir, nil, index, env, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", head, "--")
 }
 
 // AddBundle includes a compressed local history only when the worker needs it.
@@ -233,12 +279,13 @@ func NewManagerWithWorktrees(workspaceRoot string, maxWorktrees int) (*Manager, 
 }
 
 type Workspace struct {
-	Dir       string
-	Branch    string
-	Unchanged bool
-	gitDir    string
-	lease     *os.File
-	once      sync.Once
+	Dir        string
+	Branch     string
+	BaseCommit string
+	Unchanged  bool
+	gitDir     string
+	lease      *os.File
+	once       sync.Once
 }
 
 func (workspace *Workspace) Release() {
@@ -309,6 +356,33 @@ func (manager *Manager) Acquire(ctx context.Context, payload *SyncPayload, mode,
 	if mode == WriteBranch && (!safeName.MatchString(jobID) || len(payload.DiffPatch) != 0 || len(payload.Untracked) != 0) {
 		return nil, errors.New("write branch requires a valid job ID and a clean snapshot")
 	}
+	return manager.acquire(ctx, payload, func(workspace *Workspace) error {
+		return workspace.prepare(ctx, payload, mode, jobID)
+	})
+}
+
+type WriteBranchOptions struct {
+	BaseBranch   string
+	AllowOverlay bool
+}
+
+// AcquireWriteBranch creates a job branch from the snapshot or from a local branch.
+func (manager *Manager) AcquireWriteBranch(ctx context.Context, payload *SyncPayload, jobID string, opts WriteBranchOptions) (*Workspace, error) {
+	if payload == nil || !repoIDFormat.MatchString(payload.RepoID) || !commitFormat.MatchString(payload.HEAD) {
+		return nil, errors.New("invalid repository ID or commit")
+	}
+	if !protocol.ValidJobID(jobID) {
+		return nil, errors.New("write branch requires a valid job ID")
+	}
+	if !opts.AllowOverlay && (len(payload.DiffPatch) != 0 || len(payload.Untracked) != 0) {
+		return nil, errors.New("write branch requires a clean snapshot unless overlays are enabled")
+	}
+	return manager.acquire(ctx, payload, func(workspace *Workspace) error {
+		return workspace.prepareWriteBranch(ctx, payload, jobID, opts)
+	})
+}
+
+func (manager *Manager) acquire(ctx context.Context, payload *SyncPayload, prepare func(*Workspace) error) (*Workspace, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -332,10 +406,10 @@ func (manager *Manager) Acquire(ctx context.Context, payload *SyncPayload, mode,
 	if err != nil {
 		return nil, fmt.Errorf("lease for %s (%w)", payload.RepoID, err)
 	}
-	workspace := &Workspace{Dir: dir, lease: lease}
+	workspace := &Workspace{Dir: dir, BaseCommit: payload.HEAD, lease: lease}
 	workspace.gitDir, err = manager.prepareCheckout(ctx, primary, dir, payload)
 	if err == nil {
-		err = workspace.prepare(ctx, payload, mode, jobID)
+		err = prepare(workspace)
 	}
 	if err != nil {
 		workspace.Release()
@@ -564,28 +638,11 @@ func (workspace *Workspace) prepare(ctx context.Context, payload *SyncPayload, m
 		return err
 	}
 	defer root.Close()
-	if err := removeManaged(ctx, dir, root, state.ManagedPaths); err != nil {
-		return err
-	}
-	if err := resetTracked(ctx, dir, root, payload.HEAD); err != nil {
-		return err
-	}
-	if err := saveState(dir, workspaceState{}); err != nil {
+	if err := resetCheckout(ctx, dir, root, payload.HEAD, state.ManagedPaths); err != nil {
 		return err
 	}
 	if mode == WriteBranch {
-		files, err := untrackedPaths(ctx, dir)
-		if err != nil {
-			return err
-		}
-		for _, name := range files {
-			if !reservedWorkerFile(name) {
-				return fmt.Errorf("clean write branch requires moving unmanaged file %q out of the workspace", name)
-			}
-		}
-		workspace.Branch = "banyan/" + jobID
-		_, err = git(ctx, dir, nil, "", "switch", "-C", workspace.Branch, payload.HEAD)
-		return err
+		return workspace.switchWriteBranch(ctx, jobID, payload.HEAD)
 	}
 	if len(payload.DiffPatch) != 0 {
 		if _, err := git(ctx, dir, payload.DiffPatch, "", "apply", "--index", "--allow-empty", "--whitespace=nowarn"); err != nil {
@@ -601,6 +658,91 @@ func (workspace *Workspace) prepare(ctx context.Context, payload *SyncPayload, m
 		return err
 	}
 	return saveState(dir, state)
+}
+
+func (workspace *Workspace) prepareWriteBranch(ctx context.Context, payload *SyncPayload, jobID string, opts WriteBranchOptions) error {
+	dir := workspace.Dir
+	if opts.BaseBranch != "" {
+		base, err := resolveBaseBranch(ctx, dir, opts.BaseBranch)
+		if err != nil {
+			return err
+		}
+		workspace.BaseCommit = base
+	}
+	state, err := loadState(dir)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := resetCheckout(ctx, dir, root, workspace.BaseCommit, state.ManagedPaths); err != nil {
+		return err
+	}
+	if err := workspace.switchWriteBranch(ctx, jobID, workspace.BaseCommit); err != nil {
+		return err
+	}
+	if !opts.AllowOverlay {
+		return nil
+	}
+	if len(payload.DiffPatch) != 0 {
+		if _, err := git(ctx, dir, payload.DiffPatch, "", "apply", "--index", "--allow-empty", "--whitespace=nowarn"); err != nil {
+			return fmt.Errorf("apply snapshot overlay: %w", err)
+		}
+	}
+	return applyUntracked(dir, root, &workspaceState{}, payload.Untracked)
+}
+
+func resetCheckout(ctx context.Context, dir string, root *os.Root, base string, managed []string) error {
+	if err := removeManaged(ctx, dir, root, managed); err != nil {
+		return err
+	}
+	if err := resetTracked(ctx, dir, root, base); err != nil {
+		return err
+	}
+	return saveState(dir, workspaceState{})
+}
+
+func resolveBaseBranch(ctx context.Context, dir, branch string) (string, error) {
+	id, banyanBranch := strings.CutPrefix(branch, "banyan/")
+	if strings.HasPrefix(branch, "-") || strings.Contains(branch, "..") ||
+		strings.ContainsFunc(branch, unicode.IsControl) || (banyanBranch && !protocol.ValidJobID(id)) {
+		return "", fmt.Errorf("invalid base branch %q", branch)
+	}
+	ref := "refs/heads/" + branch
+	if _, err := git(ctx, dir, nil, "", "check-ref-format", ref); err != nil {
+		return "", fmt.Errorf("invalid base branch %q: %w", branch, err)
+	}
+	// Require the exact branch, since revision lookup can also find a similarly named tag.
+	if _, err := git(ctx, dir, nil, "", "show-ref", "--verify", "--quiet", "--", ref); err != nil {
+		return "", fmt.Errorf("could not resolve local base branch %q: %w", branch, err)
+	}
+	raw, err := git(ctx, dir, nil, "", "rev-parse", "--verify", "--end-of-options", ref)
+	if err != nil {
+		return "", fmt.Errorf("could not resolve local base branch %q: %w", branch, err)
+	}
+	base := strings.TrimSpace(string(raw))
+	if !commitFormat.MatchString(base) {
+		return "", fmt.Errorf("local base branch %q did not resolve to a commit", branch)
+	}
+	return base, nil
+}
+
+func (workspace *Workspace) switchWriteBranch(ctx context.Context, jobID, base string) error {
+	files, err := untrackedPaths(ctx, workspace.Dir)
+	if err != nil {
+		return err
+	}
+	for _, name := range files {
+		if !reservedWorkerFile(name) {
+			return fmt.Errorf("clean write branch requires moving unmanaged file %q out of the workspace", name)
+		}
+	}
+	workspace.Branch = "banyan/" + jobID
+	_, err = git(ctx, workspace.Dir, nil, "", "switch", "-C", workspace.Branch, base)
+	return err
 }
 
 func repoExists(dir string) (bool, error) {
@@ -1057,22 +1199,99 @@ func CollectBranchDiff(repoDir, baseHEAD string) (string, []string, error) {
 }
 
 func (workspace *Workspace) CollectBranchDiff(ctx context.Context, baseHEAD string) (string, []string, error) {
-	gitDir, err := resolveGitDir(workspace.Dir)
-	if err != nil {
+	if _, err := workspace.checkedGitDir(); err != nil {
 		return "", nil, err
 	}
-	if pathKey(gitDir) != pathKey(workspace.gitDir) {
-		return "", nil, errors.New("workspace Git directory changed during the job")
-	}
-	files, err := untrackedPaths(ctx, workspace.Dir)
-	if err != nil {
-		return "", nil, err
-	}
-	managed := slices.DeleteFunc(files, reservedWorkerFile)
-	if err := saveState(workspace.Dir, workspaceState{ManagedPaths: managed}); err != nil {
+	if err := workspace.saveManagedPaths(ctx); err != nil {
 		return "", nil, err
 	}
 	return collectBranchDiff(ctx, workspace.Dir, baseHEAD)
+}
+
+func (workspace *Workspace) saveManagedPaths(ctx context.Context) error {
+	files, err := untrackedPaths(ctx, workspace.Dir)
+	if err != nil {
+		return err
+	}
+	managed := slices.DeleteFunc(files, reservedWorkerFile)
+	return saveState(workspace.Dir, workspaceState{ManagedPaths: managed})
+}
+
+func (workspace *Workspace) checkedGitDir() (string, error) {
+	gitDir, err := resolveGitDir(workspace.Dir)
+	if err != nil {
+		return "", err
+	}
+	if pathKey(gitDir) != pathKey(workspace.gitDir) {
+		return "", errors.New("workspace Git directory changed during the job")
+	}
+	return gitDir, nil
+}
+
+// CommitBranchSnapshot saves the worktree to the job branch using a temporary index.
+// It returns the current branch tip if there are no changes to commit.
+func (workspace *Workspace) CommitBranchSnapshot(ctx context.Context) (string, error) {
+	jobID, ok := strings.CutPrefix(workspace.Branch, "banyan/")
+	if !ok || !protocol.ValidJobID(jobID) {
+		return "", errors.New("branch snapshot requires a valid job branch")
+	}
+	gitDir, err := workspace.checkedGitDir()
+	if err != nil {
+		return "", err
+	}
+	dir, ref := workspace.Dir, "refs/heads/"+workspace.Branch
+	actual, err := git(ctx, dir, nil, "", "symbolic-ref", "--quiet", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("read checked-out job branch: %w", err)
+	}
+	if strings.TrimSpace(string(actual)) != ref {
+		return "", fmt.Errorf("cannot snapshot: worktree is no longer on job branch %q", workspace.Branch)
+	}
+	raw, err := git(ctx, dir, nil, "", "rev-parse", "--verify", "--end-of-options", ref)
+	if err != nil {
+		return "", err
+	}
+	head := strings.TrimSpace(string(raw))
+	if err := workspace.saveManagedPaths(ctx); err != nil {
+		return "", err
+	}
+	index, cleanup, err := copyWorktreeIndex(gitDir)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	// Keep worker-only files at their committed state even if the agent staged them.
+	if _, err := git(ctx, dir, nil, index, "reset", "--quiet", "--no-refresh", head, "--", workerFilePathspec, workerDirPathspec); err != nil {
+		return "", err
+	}
+	if err := stageWorktree(ctx, dir, index); err != nil {
+		return "", err
+	}
+	tree, err := git(ctx, dir, nil, index, "write-tree")
+	if err != nil {
+		return "", err
+	}
+	parentTree, err := git(ctx, dir, nil, "", "rev-parse", "--verify", "--end-of-options", head+"^{tree}")
+	if err != nil {
+		return "", err
+	}
+	if bytes.Equal(bytes.TrimSpace(tree), bytes.TrimSpace(parentTree)) {
+		return head, nil
+	}
+	identity := []string{
+		"GIT_AUTHOR_NAME=Banyan", "GIT_COMMITTER_NAME=Banyan",
+		"GIT_AUTHOR_EMAIL=banyan@local", "GIT_COMMITTER_EMAIL=banyan@local",
+	}
+	commit, err := gitWithEnv(ctx, dir, nil, "", identity, "commit-tree", strings.TrimSpace(string(tree)),
+		"-p", head, "--no-gpg-sign", "-m", "Save Banyan agent worktree")
+	if err != nil {
+		return "", err
+	}
+	saved := strings.TrimSpace(string(commit))
+	if _, err := git(ctx, dir, nil, "", "update-ref", ref, saved, head); err != nil {
+		return "", err
+	}
+	return saved, nil
 }
 
 func collectBranchDiff(ctx context.Context, dir, base string) (string, []string, error) {
@@ -1083,20 +1302,12 @@ func collectBranchDiff(ctx context.Context, dir, base string) (string, []string,
 	if err != nil {
 		return "", nil, err
 	}
-	temp, err := os.MkdirTemp(gitDir, "banyan-index-")
+	index, cleanup, err := copyWorktreeIndex(gitDir)
 	if err != nil {
 		return "", nil, err
 	}
-	defer os.RemoveAll(temp)
-	index := filepath.Join(temp, "index")
-	original, err := readGitMetadata(gitDir, "index")
-	if err != nil {
-		return "", nil, err
-	}
-	if err := os.WriteFile(index, original, 0o600); err != nil {
-		return "", nil, err
-	}
-	if _, err := git(ctx, dir, nil, index, "add", "-A", "--", ".", ":(exclude,icase,glob)**/.env.worker", ":(exclude,icase,glob)**/.env.worker/**"); err != nil {
+	defer cleanup()
+	if err := stageWorktree(ctx, dir, index); err != nil {
 		return "", nil, err
 	}
 	diff, err := git(ctx, dir, nil, index, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", base, "--")
@@ -1105,6 +1316,35 @@ func collectBranchDiff(ctx context.Context, dir, base string) (string, []string,
 	}
 	names, err := git(ctx, dir, nil, index, "diff", "--cached", "--name-only", "--no-renames", "-z", base, "--")
 	return string(diff), gitPaths(names), err
+}
+
+func copyWorktreeIndex(gitDir string) (string, func(), error) {
+	original, err := readGitMetadata(gitDir, "index")
+	if err != nil {
+		return "", nil, err
+	}
+	temp, err := os.MkdirTemp(gitDir, "banyan-index-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(temp) }
+	index := filepath.Join(temp, "index")
+	if err := os.WriteFile(index, original, 0o600); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return index, cleanup, nil
+}
+
+const (
+	workerFilePathspec = ":(icase,glob)**/.env.worker"
+	workerDirPathspec  = ":(icase,glob)**/.env.worker/**"
+)
+
+func stageWorktree(ctx context.Context, dir, index string) error {
+	_, err := git(ctx, dir, nil, index, "add", "-A", "--", ".",
+		":(exclude,icase,glob)**/.env.worker", ":(exclude,icase,glob)**/.env.worker/**")
+	return err
 }
 
 func readGitMetadata(gitDir, name string) ([]byte, error) {
@@ -1148,6 +1388,10 @@ func pathKey(name string) string {
 }
 
 func git(ctx context.Context, dir string, input []byte, index string, args ...string) ([]byte, error) {
+	return gitWithEnv(ctx, dir, input, index, nil, args...)
+}
+
+func gitWithEnv(ctx context.Context, dir string, input []byte, index string, env []string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.quotePath=true", "-c", "core.hooksPath=" + os.DevNull}, args...)...)
 	procutil.HideConsole(cmd)
 	cmd.Dir = dir
@@ -1163,6 +1407,7 @@ func git(ctx context.Context, dir string, input []byte, index string, args ...st
 	if index != "" {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
 	}
+	cmd.Env = append(cmd.Env, env...)
 	if input != nil {
 		cmd.Stdin = bytes.NewReader(input)
 	}

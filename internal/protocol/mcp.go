@@ -57,10 +57,11 @@ type PluginDiscoverResponse struct {
 }
 
 type PluginCallRequest struct {
-	Plugin    string           `json:"plugin"`
-	Tool      string           `json:"tool"`
-	Arguments json.RawMessage  `json:"arguments,omitempty"`
-	Selector  ScheduleSelector `json:"selector,omitempty"`
+	Plugin     string           `json:"plugin"`
+	Tool       string           `json:"tool"`
+	Arguments  json.RawMessage  `json:"arguments,omitempty"`
+	Selector   ScheduleSelector `json:"selector,omitempty"`
+	TimeoutSec int              `json:"timeout_sec,omitempty"`
 }
 
 type PluginOutput struct {

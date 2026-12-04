@@ -487,6 +487,98 @@ func TestResetRefusesToReplaceIgnoredCache(t *testing.T) {
 	expectFile(t, workspace.Dir, "node_modules/keep.txt", []byte("original worker cache"))
 }
 
+func TestAcquireWriteBranchOverlayAndContinuation(t *testing.T) {
+	source := initRepository(t)
+	write(t, source, "tracked.txt", []byte("dirty source\n"))
+	write(t, source, "nested/source-only.txt", []byte("new source file\n"))
+	dirty, err := PrepareSnapshot(source, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := AddBundle(t.Context(), source, dirty); err != nil {
+		t.Fatal(err)
+	}
+	clean, err := PrepareSnapshot(source, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 32)
+	if ws, err := manager.AcquireWriteBranch(t.Context(), dirty, id, WriteBranchOptions{}); err == nil {
+		ws.Release()
+		t.Fatal("write branch accepted a dirty snapshot without opt-in")
+	}
+	if ws, err := manager.AcquireWriteBranch(t.Context(), dirty, "invalid-id", WriteBranchOptions{AllowOverlay: true}); err == nil {
+		ws.Release()
+		t.Fatal("write branch accepted an invalid job ID")
+	}
+	first, err := manager.AcquireWriteBranch(t.Context(), dirty, id, WriteBranchOptions{AllowOverlay: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Release()
+	if first.BaseCommit != dirty.HEAD {
+		t.Fatalf("base commit = %s, want %s", first.BaseCommit, dirty.HEAD)
+	}
+	expectFile(t, first.Dir, "tracked.txt", []byte("dirty source\n"))
+	expectFile(t, first.Dir, "nested/source-only.txt", []byte("new source file\n"))
+	if state, err := loadState(first.Dir); err != nil || !slices.Equal(state.ManagedPaths, []string{"nested/source-only.txt"}) {
+		t.Fatalf("managed overlay files = %+v (%v)", state, err)
+	}
+	write(t, first.Dir, "tracked.txt", []byte("first agent edit\n"))
+	write(t, first.Dir, "agent-file.txt", []byte("first agent file\n"))
+	write(t, first.Dir, ".env.worker", []byte("private worker data\n"))
+	commit, err := first.CommitBranchSnapshot(t.Context())
+	if err != nil || commit == dirty.HEAD {
+		t.Fatalf("snapshot commit = %q (%v)", commit, err)
+	}
+	if got := testGit(t, first.Dir, "log", "-1", "--format=%P%n%an <%ae>%n%cn <%ce>", commit); got != dirty.HEAD+"\nBanyan <banyan@local>\nBanyan <banyan@local>" {
+		t.Fatalf("snapshot parent or identity = %q", got)
+	}
+	if got := testGit(t, first.Dir, "ls-tree", "-r", "--name-only", commit); strings.Contains(got, ".env.worker") {
+		t.Fatalf("snapshot saved a worker-only file: %s", got)
+	}
+	if again, err := first.CommitBranchSnapshot(t.Context()); err != nil || again != commit {
+		t.Fatalf("unchanged snapshot revision = %q (%v), want %s", again, err, commit)
+	}
+	first.Release()
+
+	secondID := strings.Repeat("b", 32)
+	testGit(t, first.Dir, "tag", "refs/heads/tag-only", commit)
+	for _, branch := range []string{"-bad", "some..branch", "bad\nbranch", "banyan/job-1", "@{1}", "unknown", "tag-only"} {
+		ws, err := manager.AcquireWriteBranch(t.Context(), clean, secondID, WriteBranchOptions{BaseBranch: branch})
+		if err == nil {
+			ws.Release()
+			t.Fatalf("accepted invalid or missing base branch %q", branch)
+		}
+		if !strings.Contains(err.Error(), "base branch") {
+			t.Fatalf("base branch %q returned %v", branch, err)
+		}
+	}
+	testGit(t, first.Dir, "branch", "local/agent-base", commit)
+	second, err := manager.AcquireWriteBranch(t.Context(), clean, secondID, WriteBranchOptions{BaseBranch: "local/agent-base"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Release()
+	if second.BaseCommit != commit || second.Branch == first.Branch {
+		t.Fatalf("continuation branch %q starts from %q, want %s", second.Branch, second.BaseCommit, commit)
+	}
+	expectFile(t, second.Dir, "tracked.txt", []byte("first agent edit\n"))
+	expectFile(t, second.Dir, "agent-file.txt", []byte("first agent file\n"))
+	expectFile(t, second.Dir, "nested/source-only.txt", []byte("new source file\n"))
+	expectFile(t, second.Dir, ".env.worker", []byte("private worker data\n"))
+	write(t, second.Dir, "tracked.txt", []byte("second agent edit\n"))
+	diff, files, err := second.CollectBranchDiff(t.Context(), second.BaseCommit)
+	if err != nil || !slices.Equal(files, []string{"tracked.txt"}) ||
+		!strings.Contains(diff, "-first agent edit\n+second agent edit") || strings.Contains(diff, "+first agent file") {
+		t.Fatalf("continuation diff = %v (%v)\n%s", files, err, diff)
+	}
+}
+
 func initRepository(t *testing.T) string {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {

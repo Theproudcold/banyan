@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -29,13 +30,11 @@ func TestCleanerStripsEscapesCollapsesProgressAndFolds(t *testing.T) {
 	}
 }
 
-func TestScanLogMatchesBytewiseReference(t *testing.T) {
+func TestLogScannerMatchesBytewiseReference(t *testing.T) {
 	const bufferSize = 64 << 10
-	readErr := errors.New("build log interrupted")
 	for _, tc := range []struct {
 		name, input string
 		limit       int
-		readErr     error
 	}{
 		{name: "plain long log", input: strings.Repeat("compile package\n\nlink binary\n", 12000), limit: 8192},
 		{name: "ANSI and carriage returns", input: "10%\r\x1b[32m100%\x1b[0m\r\n\x1b]title\nignored\x07text\n\x1b]link\x1bXignored\x1b\\last\nold\r", limit: 8192},
@@ -46,21 +45,72 @@ func TestScanLogMatchesBytewiseReference(t *testing.T) {
 		{name: "no trailing newline and invalid UTF-8", input: "first\xff\n\nlast\xff\xfe界", limit: 8192},
 		{name: "clipped head and tail", input: "HEAD界" + strings.Repeat("0123456789", 20000) + "界TAIL\nfinal", limit: 8193},
 		{name: "clipped progress overwritten", input: strings.Repeat("x", bufferSize+1) + "\rfinished\n", limit: 8192},
-		{name: "read error with partial line", input: "first\n\x1b[32mpartial", limit: 8192, readErr: readErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var raw io.Reader = strings.NewReader(tc.input)
-			if tc.readErr != nil {
-				raw = io.MultiReader(raw, iotest.ErrReader(tc.readErr))
-			}
-			var got []string
-			count, clipped, err := scanLog(raw, tc.limit, func(line string) { got = append(got, line) })
 			want, wantClipped := scanLogBytewiseReference(tc.input, tc.limit)
-			if !slices.Equal(got, want) || count != uint64(len(tc.input)) || clipped != wantClipped || err != tc.readErr {
-				t.Fatalf("scan returned %d lines, %d bytes, clipped=%t, err=%v; want %d lines, %d bytes, clipped=%t, err=%v",
-					len(got), count, clipped, err, len(want), len(tc.input), wantClipped, tc.readErr)
+			input := []byte(tc.input)
+			for _, size := range []int{1, 7, bufferSize, len(input)} {
+				scanner := logScanner{lineLimit: tc.limit}
+				var got []string
+				onLine := func(line string) { got = append(got, line) }
+				for chunk := range slices.Chunk(input, size) {
+					scanner.write(chunk, onLine)
+				}
+				scanner.finish(onLine)
+				if !slices.Equal(got, want) || scanner.bytesRead != uint64(len(input)) || scanner.clipped != wantClipped {
+					t.Fatalf("chunk %d: scan returned %d lines, %d bytes, clipped=%t; want %d lines, %d bytes, clipped=%t",
+						size, len(got), scanner.bytesRead, scanner.clipped, len(want), len(input), wantClipped)
+				}
 			}
 		})
+	}
+}
+
+func TestStreamCleanerChunkEquivalence(t *testing.T) {
+	const command = "go test ./..."
+	raw := []byte("plain line\n\nrepeat  \nrepeat\t\nrepeat\n" +
+		"\x1b[32mcolor\x1b[0m\r\n\x1b]hidden title\nstill hidden\x07visible\n" +
+		"\x1b]8;;url\x1b\\link\x1b]8;;\x1b\\\n" +
+		"progress 1%\r\x1b[2Kprogress 100%\r\n" +
+		"./main.go:4:2: undefined: missing\n中文🙂\xff\xfe尾\n" +
+		"LONG HEAD " + strings.Repeat("界🙂", 11000) + " LONG TAIL\n" +
+		"successful cleanup\n尾部🙂\n尾部🙂")
+
+	for _, budget := range []int{0, 32, 4096, 128 << 10} {
+		t.Run(fmt.Sprintf("budget_%d", budget), func(t *testing.T) {
+			want, err := CleanReader(command, iotest.DataErrReader(bytes.NewReader(raw)), budget)
+			if err != nil || want.RawBytes != uint64(len(raw)) {
+				t.Fatalf("CleanReader returned %d bytes, err=%v", want.RawBytes, err)
+			}
+			if got := CleanAndSummarize(command, raw, budget); !reflect.DeepEqual(got, want) {
+				t.Fatalf("CleanAndSummarize differs from CleanReader: got %+v, want %+v", got, want)
+			}
+			for _, size := range []int{1, 3, 7, 64, 4 << 10, 64 << 10, len(raw)} {
+				t.Run(fmt.Sprintf("chunk_%d", size), func(t *testing.T) {
+					cleaner := NewStreamCleaner(command, budget)
+					for chunk := range slices.Chunk(raw, size) {
+						if n, err := cleaner.Write(chunk); n != len(chunk) || err != nil {
+							t.Fatalf("Write returned %d, %v for %d bytes", n, err, len(chunk))
+						}
+					}
+					for range 2 {
+						if got := cleaner.Finish(); !reflect.DeepEqual(got, want) {
+							t.Fatalf("Finish differs from CleanReader: got %+v, want %+v", got, want)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestCleanReaderFinishesAfterReadError(t *testing.T) {
+	const raw = "first\n\x1b[32mpartial"
+	readErr := errors.New("build log interrupted")
+	reader := io.MultiReader(strings.NewReader(raw), iotest.ErrReader(readErr))
+	got, err := CleanReader("go test", reader, 0)
+	if want := CleanAndSummarize("go test", []byte(raw), 0); err != readErr || !reflect.DeepEqual(got, want) {
+		t.Fatalf("CleanReader returned %+v, %v; want %+v, %v", got, err, want, readErr)
 	}
 }
 
