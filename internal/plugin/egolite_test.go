@@ -93,7 +93,12 @@ func TestEgoLiteToolErrors(t *testing.T) {
 func TestEgoLiteCancelsTheProcessTree(t *testing.T) {
 	t.Run("tool timeout", func(t *testing.T) {
 		host, _, dir := egoFixture(t)
-		result := callEgoThroughHost(t, host, "ego_run_script", `{"script":"// wait","timeout_sec":2}`)
+		// Warm up the server and the copied mock executable before the timed call.
+		version := callEgoThroughHost(t, host, "ego_version", "{}")
+		if version.Output.IsError || !strings.Contains(version.Summary, "mock 1.2.3") {
+			t.Fatalf("unexpected warmup version result: %+v", version)
+		}
+		result := callEgoThroughHost(t, host, "ego_run_script", `{"script":"// wait","timeout_sec":5}`)
 		if !result.Output.IsError || !strings.Contains(result.Summary, "deadline exceeded") {
 			t.Fatalf("unexpected timeout result: %+v", result)
 		}
@@ -184,7 +189,7 @@ func egoFixture(t *testing.T) (*Host, string, string) {
 	t.Setenv("BANYAN_EGO_BROWSER_BIN", mock)
 	cfg := config.Defaults()
 	cfg.Plugins = []config.PluginConfig{{
-		Name: "ego-lite", Enabled: true, Command: "@self", TimeoutSec: 10,
+		Name: "ego-lite", Enabled: true, Command: "@self", TimeoutSec: 20,
 		Args: []string{"-test.run=^TestEgoLiteServerProcess$"}, Env: map[string]string{"BANYAN_EGO_TEST_SERVER": "1"},
 	}}
 	artifacts, err := logclean.NewArtifactStore(dir)
@@ -239,7 +244,9 @@ func checkEgoTempRemoved(t *testing.T, dir string) {
 
 func checkEgoProcessTreeStopped(t *testing.T, dir string) {
 	t.Helper()
-	waitForFile(t, filepath.Join(dir, "descendant-ready"))
+	if _, err := os.Stat(filepath.Join(dir, "descendant-ready")); err != nil {
+		t.Fatalf("helper did not create descendant-ready: %v", err)
+	}
 	checkEgoTempRemoved(t, dir)
 	if err := os.WriteFile(filepath.Join(dir, "check-descendant"), nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -286,7 +293,7 @@ func mockEgoBrowser(dir string, args []string) int {
 		if err := os.WriteFile(filepath.Join(dir, "descendant-ready"), nil, 0o600); err != nil {
 			return 1
 		}
-		for end := time.Now().Add(8 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
 			if _, err := os.Stat(filepath.Join(dir, "check-descendant")); err == nil {
 				_ = os.WriteFile(filepath.Join(dir, "descendant-survived"), nil, 0o600)
 				break

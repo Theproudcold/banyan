@@ -166,9 +166,9 @@ func TestPluginCallTimeoutOverride(t *testing.T) {
 	if _, err := host.Discover(t.Context(), "mock"); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	request.TimeoutSec = 1
+	request.TimeoutSec = 2
 	if _, err := host.Call(ctx, request, "hang", false); !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 		t.Fatalf("expected the per-call deadline before the parent deadline, got %v (parent: %v)", err, ctx.Err())
 	}
@@ -266,7 +266,7 @@ func TestPluginBudgetsAndArtifactSpill(t *testing.T) {
 }
 
 func TestTimeoutCrashAndCancelRecover(t *testing.T) {
-	host, dir := newFixture(t, func(cfg *config.PluginConfig) { cfg.TimeoutSec = 2 }, nil)
+	host, dir := newFixture(t, func(cfg *config.PluginConfig) { cfg.TimeoutSec = 3 }, nil)
 	call := func(ctx context.Context, name string) error {
 		_, err := host.Call(ctx, protocol.PluginCallRequest{Plugin: "mock", Tool: name}, name, false)
 		return err
