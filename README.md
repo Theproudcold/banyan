@@ -8,21 +8,85 @@
   <p>徽标、配色与命名见<a href="docs/brand-guidelines.md">品牌设计规范</a>。</p>
 </div>
 
-Banyan 是面向局域网的轻量 Go 调度内核，支持 Windows、macOS 和 Linux，提供零外部依赖的命令行内核和独立桌面客户端。Hub 按节点负载和能力分配任务，Worker 主动通过 WebSocket 连接 Hub。你可以把构建、测试和 Codex 写任务分发到备用电脑或服务器，把浏览器、桌面和手机自动化留给专用节点。插件按需启动，通过 MCP stdio 接入。Go 1.26、标准库和 Git 足以构建并运行核心功能。
+Banyan 把局域网里的 Windows、Linux 和 macOS 设备组成一个任务集群，分发构建、测试、远程 Agent 和图形自动化任务。Hub 按负载和能力调度，Worker 主动连接。可通过桌面端或 MCP 客户端提交任务，并在 Web 面板查看设备、跟踪日志和取回产物。
 
-## 桌面客户端
+**快速导航**
 
-首次打开 Banyan 时选择本机角色。
+[核心特性](#核心特性) · [获取与构建](#获取与构建) · [快速上手](#快速上手) · [接入 AI 客户端](#接入-ai-客户端) · [CLI 命令与运维管理](#cli-命令与运维管理) · [安全加固、TLS 与配置参考](#安全加固tls-与配置参考) · [Windows 图形节点建议](#windows-图形节点建议) · [许可证](#许可证)
 
-- **作为主机**在这台电脑调度任务，也可启用本机执行。
-- **作为副机**加入已有主机，在这台电脑接单。局域网查找主机使用 UDP 7789，扫描不到时可检查防火墙或手动输入 Hub 地址。
-- **仅连接控制**查看节点和任务、远程提交任务。
+## 核心特性
 
-在主机的「节点 → 添加设备」生成一次性 6 位配对码，在另一台电脑输入地址和配对码。「插件与接入」可检查本机运行环境，备份并写入 Antigravity 或 Codex 配置，再测试连通性。「设置」可开启登录启动、关闭到托盘和导出脱敏诊断。关闭到托盘后，本机服务继续运行，可从托盘打开窗口或退出 Banyan。
+### 调度与容错（Phase 1）
 
-桌面可执行文件也可带 `--mcp` 直接作为 MCP stdio 入口运行。该模式跳过单实例锁，可与桌面窗口并行运行。
+- 按 CPU、可用内存、运行任务数和节点能力调度。工作站保护限制图形任务，并在有合适的 Runner 或 Server 时避开超出 CPU 或内存阈值的工作站。
+- GUI 任务优先分流到 `GUIBusy` 为假的节点。Hub 派单即乐观计入并发数，`max_concurrent_jobs` 限制每节点并发。
+- Worker 重启后，Hub 对账并回收遗留的运行中或取消中任务。`/api/jobs/{id}/wait` 由任务状态变更唤醒，支持长轮询。
+- 自动清理已结束的任务、Worker 产物和闲置的任务分支。任务清理后仍保留累计节省字节统计。
 
-桌面端是独立的 Go 子模块，使用 Go 1.27.4 工具链。以下命令在仓库根目录运行。
+### 高效同步与并发执行（Phase 2）
+
+- Git Bundle 按 Worker 已有提交增量同步。主工作区保留已忽略的构建缓存，同仓并发执行通过 `git worktree` 隔离，默认另有 4 个槽位。
+- 命令、流水线、远程 Agent 和远程 Codex 支持任务级 `timeout_sec`，流水线可为每步设置超时。长任务通过 `async` 提交。
+- Worker 定期探测 Agent、GPU、Docker 和已授权的 ADB 设备。桌面端和 Web 面板的「刷新能力」可立即重查单台在线设备。
+- MCP 插件按需拉起，按 `idle_timeout_sec` 回收空闲进程。工具清单有缓存，可用 `refresh: true` 强制重新发现。
+- `transfer_files` 将文件或补丁投递到 Worker 的允许目录，Hub 和 Worker 两端校验 SHA-256。
+
+### 实时可观测与 Web 面板
+
+- `GET /api/jobs/{id}/stream` 以 SSE 推送实时日志和状态。面板支持单任务取消，详情包含摘要、错误高亮、执行步骤和 Diff。
+- 文本产物支持分页与 Grep。超过内联限制的图片可取回原图并预览，单个原始产物上限 16 MiB。
+- `GET /api/jobs` 支持分页和筛选。Web 面板通过 `GET /api/events` 接收节点、能力和任务状态变更，也可暂停单节点或全局调度。
+
+### 跨平台与安全运维（Phase 3）
+
+- Go 标准库内核可在 Windows、Linux 和 macOS 上以零 CGO 运行，采集原生 CPU、内存指标。macOS 可检测 Aqua 桌面会话。
+- Admin Token 与单节点 Worker Token 分层鉴权。动态签发的 Token 仅以 SHA-256 哈希落盘，支持轮换、吊销即时断连和认证失败限流。
+- Hub 原生支持 HTTPS/WSS，CLI 支持自定义 CA。`version`、`doctor` 和 `service` 用于版本检查、诊断和后台服务管理。
+- 桌面客户端提供跨平台构建脚本，命令行内核由 GitHub Actions 跨平台打包并发布校验和。
+
+## 获取与构建
+
+### 预编译发布包
+
+命令行内核的发布目标为 `windows/amd64`、`linux/amd64`、`linux/arm64`、`darwin/amd64` 和 `darwin/arm64`，随包提供 `SHA256SUMS.txt`。下载入口见 [GitHub Releases](https://github.com/Theproudcold/banyan/releases)。
+
+### 源码构建命令行内核
+
+在仓库根目录执行。构建需 Go 1.26 或更新版本，仓库同步功能还需 Git。
+
+```powershell
+go build -o bin/banyan.exe ./cmd/banyan
+```
+
+在 Linux 或 macOS 上构建当前平台时使用 `go build ./cmd/banyan`。跨平台构建可在 Bash 中为单条命令设置环境变量。
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/banyan-linux-amd64 ./cmd/banyan
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o bin/banyan-darwin-arm64 ./cmd/banyan
+```
+
+PowerShell 用 `$env:` 设置同名变量。下面以单独的 PowerShell 进程交叉编译 macOS 为例，变量随进程退出。
+
+```powershell
+$env:CGO_ENABLED = '0'
+$env:GOOS = 'darwin'
+$env:GOARCH = 'arm64'
+go build -o bin/banyan-darwin-arm64 ./cmd/banyan
+```
+
+### 桌面客户端（独立子模块）
+
+| 首次启动角色 | 本机用途 |
+| --- | --- |
+| 作为主机 | 托管 Hub，可启用本机 Worker。 |
+| 作为副机 | 加入已有 Hub，在本机执行任务。 |
+| 仅连接控制 | 查看节点和任务，远程提交任务。 |
+
+- 主机通过 UDP 7789 响应局域网发现。在「节点 → 添加设备」生成 6 位一次性配对码，也可手动输入 Hub 地址。
+- 「插件与接入」可检查运行环境、备份并写入 Antigravity 或 Codex 配置及测试连接。「设置」支持登录启动、关闭到托盘和导出脱敏诊断。托盘驻留期间，托管的 Hub 和 Worker 继续运行。
+- 桌面可执行文件支持 `--mcp` 模式，可用 `--config` 指定内核配置路径。stdio 模式跳过窗口、托盘和单实例锁，可与桌面窗口并行。
+
+桌面端使用 Go 1.27.4 工具链。从仓库根目录运行 [PowerShell 构建脚本](scripts/build-desktop.ps1) 或 [Bash 构建脚本](scripts/build-desktop.sh)。
 
 ```powershell
 .\scripts\build-desktop.ps1 -Target windows
@@ -33,58 +97,97 @@ bash scripts/build-desktop.sh darwin
 bash scripts/build-desktop.sh linux
 ```
 
-两个脚本都接受 `all`、`windows`、`darwin`、`linux` 或具体目标（如 `darwin/arm64`）。产物位于 `bin/`，Windows 为 `banyan-desktop.exe`，macOS 和 Linux 的文件名带操作系统及架构。详见[桌面客户端设计](docs/client-design.md#8-构建与验收)。
+两个脚本都接受 `all`、`windows`、`darwin`、`linux` 或具体架构。输出到 `bin/`，支持 Windows amd64、Linux amd64 和 macOS amd64/arm64。详见 [桌面客户端构建与验收](docs/client-design.md#8-构建与验收)。
 
-## 获取命令行内核
+## 快速上手
 
-在仓库根目录运行 `go build ./cmd/banyan` 可构建当前平台的二进制。也可从 [GitHub Releases](https://github.com/Theproudcold/banyan/releases) 获取 `windows/amd64`、`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64` 的预编译二进制和 `SHA256SUMS.txt`。下文 Windows 示例使用 `banyan.exe` 作为文件名。
+以下示例在放置可执行文件的目录运行。将 `192.168.1.50` 换成主电脑的局域网地址。
 
-## 双 Windows 快速上手
+### 1. 启动主电脑 Hub
 
-1. 在主电脑上放置 `banyan.exe`。将下例 IP 改成主电脑的局域网地址，在 PowerShell 执行。
-
-   ```powershell
-   .\banyan.exe init --preset workstation --hub-url http://192.168.1.50:7788
-   .\banyan.exe hub
-   ```
-
-   `banyan.json` 的 `token` 由 `init` 随机生成。打开 `http://192.168.1.50:7788/`，用该 Token 解锁面板。主电脑也可在另一个终端运行 `.\banyan.exe worker`，作为普通命令的备用节点。
-
-2. 在副电脑上放置同版本的 `banyan.exe`，填入同一个 Token。只选择需要的插件。
-
-   ```powershell
-   .\banyan.exe init --preset win-runner --plugins playwright,windows-gui --node-id win-runner-02 --node-name '副电脑' --hub-url http://192.168.1.50:7788 --token '替换为主电脑Token'
-   .\banyan.exe worker
-   ```
-
-   `playwright` 和 `mobile-adb` 需要 Node.js 的 `npx`，`windows-gui` 需要 `uvx`。要接入手机，在 `--plugins` 中加入 `mobile-adb`，提前完成设备的 ADB 授权。要使用 Ego Lite，在 `--plugins` 中加入 `ego-lite`，并确保 Worker 能从 `PATH` 找到 `ego-browser`，或用 `BANYAN_EGO_BROWSER_BIN` 指定可执行文件。多个 Worker 的 `node_id` 必须不同。面板可查看负载、暂停节点和筛选原始日志。
-
-   Hub 与 Worker 将监听地址、节点注册、连接失败和重试信息写到标准错误。首次发现插件可能需要下载依赖，默认最多等待两分钟。启动失败时会附上插件最近的错误输出。
-
-## 扩展到 Linux 或 GPU 服务器
-
-在 Linux 或 Bash 环境下构建。Windows PowerShell 可将同名变量设置为 `$env:CGO_ENABLED`、`$env:GOOS` 和 `$env:GOARCH` 后运行相同的 `go build` 命令。
-
-```bash
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/banyan-linux ./cmd/banyan
+```powershell
+.\banyan.exe init --preset workstation --hub-url http://192.168.1.50:7788
+.\banyan.exe hub
 ```
 
-将二进制复制到服务器，在服务器执行。
+打开 `http://192.168.1.50:7788/`，使用 `banyan.json` 中由 `init` 随机生成的 Admin Token 解锁面板。主电脑也可在另一个终端运行 `.\banyan.exe worker`，作为普通任务的备用节点。
 
-```bash
-./banyan-linux init --preset linux-server --hub-url http://192.168.1.50:7788 --token '替换为主电脑Token'
-./banyan-linux worker
+### 2. 接入副电脑（Windows 图形节点）
+
+只选择需要的插件。给每个 Worker 设置唯一的 `node_id`，并用对应的 Worker Token 接入，或在初次连通测试时使用主机 Admin Token。
+
+```powershell
+.\banyan.exe init --preset win-runner --plugins playwright,windows-gui,mobile-adb,ego-lite --node-id win-runner-02 --node-name '副电脑' --hub-url http://192.168.1.50:7788 --token '替换为节点Token'
+.\banyan.exe worker
 ```
 
-需要 Docker MCP 网关时加 `--plugins docker`，并确保服务器的 Docker CLI 支持 `docker mcp gateway run`。GPU 节点可在 `capabilities` 添加 `gpu`，提交时用 `require_caps` 定向筛选。跨网段可使用 Tailscale，或自建 Headscale 控制面，再用 Hub 的组网 IP 连接。配置 `workspace_root` 可将持久仓库与构建缓存放到数据盘。远程 Codex 使用 Worker 上已配置登录的 `codex`，也可用 `codex_bin` 指定可执行文件。
+### 3. 接入 Linux、macOS 或 GPU 服务器
 
-## 接入 Antigravity 和 Codex
+将对应平台的可执行文件放在当前目录并命名为 `banyan`。不需要 Docker MCP Gateway 时可省略 `--plugins docker`。
 
-客户端机器需要能运行 `banyan` 并访问 Hub。示例使用 Windows 绝对路径。也可在桌面客户端的「插件与接入」直接备份并写入配置。带 Token 的配置保存在本机，避免提交到 Git。命令行的 `worker`、`status` 和 `mcp` 优先使用命令行参数，其次使用 `BANYAN_HUB_URL`、`BANYAN_TOKEN`、`BANYAN_TLS_CA`，最后使用 `banyan.json` 或 `--config` 指定文件中的值。
+```bash
+./banyan init --preset linux-server --plugins docker --hub-url http://192.168.1.50:7788 --token '替换为节点Token'
+./banyan worker
+```
 
-### Antigravity 的 `mcp_config.json`
+- 探测到 GPU 后会发布 `gpu` 能力，也可在 `capabilities` 中显式配置。任务可用 `require_caps` 定向调度。
+- 用 `workspace_root` 把持久仓库和构建缓存放到数据盘。请在 Worker 安装并配置需要的 Agent CLI，可在桌面端「设置 → 高级执行设置 → 多 Agent 配置」指定路径和默认参数。
+- 跨网段可用 Tailscale 或自建 Headscale 控制面组网，再使用 Hub 的组网地址。
 
-在 Antigravity 的 MCP 设置中打开配置，将 `banyan` 条目合并到现有 `mcpServers`。
+### 接入 SSH 云主机
+
+在桌面端打开「设备 → 添加设备 → SSH 云主机」，或在 Web 面板选择「添加 SSH 云主机」。Hub 通过 SSH 探测远端环境并部署 Banyan Worker。先测试连接，首次遇到未知主机密钥时，请从可信渠道核对 SHA-256 指纹，再确认信任。
+
+- **SSH 穿透（`stdio`，默认）**：Hub 通过 SSH 会话的标准输入输出与 Worker 通信，远端无需访问 Hub 的 HTTP 端口。
+- **直连 Hub（`direct`）**：Hub 通过 SSH 部署 Worker 并签发节点 Token。远端 Worker 主动连接可从远端访问的 `direct_hub_url`，可指定 Hub 本机的 `direct_tls_ca` PEM 路径。支持 systemd 用户服务时使用该服务，否则使用后台进程。
+- **认证与跳板**：支持 SSH Agent、私钥文件（可带口令）和账号密码。SSH Agent、私钥和 `~/.ssh/config` 均由运行 Hub 的账号访问。可导入 Host 别名并使用 `ProxyJump`。保存的密码和口令由 Hub 的 SecretStore 管理，配置中只保存引用。桌面端可查看当前凭据后端。
+- **下载镜像**：Hub 下载并校验远端平台对应的 `banyan`，镜像需在二进制同目录提供 `SHA256SUMS.txt`。配置优先级为单机 `binary_mirror_url`、桌面端或 Web 面板保存的全局覆盖、Hub `banyan.json` 中的 `ssh_binary_mirror_url`、内置 GitHub Releases。镜像接受基础 URL 或含 `{version}`、`{os}`、`{arch}` 的 URL 模板。恢复默认会清除全局覆盖。
+- **声明式配置**：在 Hub 的 `banyan.json` 中设置 `ssh_hosts`，例如 `{"ssh_hosts":[{"id":"cloud-build","ssh_config_alias":"cloud-build","auth_type":"agent","mode":"stdio","auto_connect":true}]}`。此类主机从配置文件维护，可在界面中连接、断开和查看状态。密码与私钥口令可通过 `password_env`、`passphrase_env` 或 `secret_ref` 引用。
+
+CLI 使用 Hub Admin Token，可通过 `--hub-url`、`--token` 或相应的 `BANYAN_HUB_URL`、`BANYAN_TOKEN` 环境变量连接 Hub。
+
+```bash
+banyan ssh ssh-config
+banyan ssh test --alias cloud-build --auth agent
+banyan ssh add --id cloud-build --alias cloud-build --auth agent --trust-host-key --host-key-fingerprint 'SHA256:替换为已核对的指纹'
+banyan ssh list
+banyan ssh settings --default-mirror 'https://mirror.example.com/banyan'
+banyan ssh settings --clear-mirror
+```
+
+核对测试输出的指纹后再传入 `--trust-host-key`。已有主机可用 `banyan ssh update`、`connect`、`disconnect`、`redeploy` 或 `remove` 加节点 ID 管理。需要同时清理远端托管文件时，在 `remove` 后加 `--cleanup-remote`。
+
+### 内置插件前置依赖
+
+| 插件 | 适用 preset | 依赖与说明 |
+| --- | --- | --- |
+| `playwright` | `win-runner` | Node.js 的 `npx`、Microsoft Edge。预设使用 Edge 执行浏览器自动化。 |
+| `windows-gui` | `win-runner` | `uvx`、已登录且解锁的 Windows 桌面。 |
+| `mobile-adb` | `win-runner` | Node.js 的 `npx`、ADB 和已授权的 Android 设备。 |
+| `ego-lite` | `win-runner` | 已安装 Ego Lite。Worker 从 `PATH` 查找 `ego-browser`，也可通过 `BANYAN_EGO_BROWSER_BIN` 指定路径。 |
+| `docker` | `linux-server` | 支持 MCP Gateway 的 Docker CLI 及可用的 Docker 环境。 |
+
+通过 `discover_plugins` 查看 `ego-lite` 的工具清单。`ego_run_script` 运行 Ego Lite 浏览器脚本，`ego_version` 检查路径和版本，`ego_skill` 读取已安装的使用指南，`ego_import_list` 列出可导入的浏览器配置。首次发现外部插件可能需要下载依赖，默认超时 120 秒。
+
+<a name="接入-antigravity-和-codex"></a>
+
+## 接入 AI 客户端
+
+CLI 的 `worker`、`status`、`mcp`、`doctor` 连接配置优先级为 **命令行参数 > 环境变量（`BANYAN_HUB_URL` / `BANYAN_TOKEN` / `BANYAN_TLS_CA`）> `banyan.json`（可用 `--config` 指定）**。
+
+### MCP 客户端配置
+
+桌面端「插件与接入」可一键备份并写入配置。Web 面板的「添加设备 / 接入」可复制对应的配置片段。
+
+| 客户端 | 用户配置路径 |
+| --- | --- |
+| Antigravity | `~/.gemini/antigravity/mcp_config.json` |
+| Codex | `~/.codex/config.toml` |
+| Claude Code | `~/.claude.json` |
+| Gemini CLI | `~/.gemini/settings.json` |
+| Cursor | `~/.cursor/mcp.json` |
+
+手动配置 Antigravity、Claude Code、Gemini CLI 或 Cursor 时，将 `banyan` 条目合并到现有的 `mcpServers`。
 
 ```json
 {
@@ -94,14 +197,14 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/banyan-linux ./cmd/banyan
       "args": ["mcp"],
       "env": {
         "BANYAN_HUB_URL": "http://192.168.1.50:7788",
-        "BANYAN_TOKEN": "替换为主电脑Token"
+        "BANYAN_TOKEN": "替换为主机AdminToken"
       }
     }
   }
 }
 ```
 
-### Codex 的 `config.toml`
+在 Codex 的 `config.toml` 中添加以下内容。
 
 ```toml
 [mcp_servers.banyan]
@@ -111,38 +214,174 @@ tool_timeout_sec = 900
 
 [mcp_servers.banyan.env]
 BANYAN_HUB_URL = "http://192.168.1.50:7788"
-BANYAN_TOKEN = "替换为主电脑Token"
+BANYAN_TOKEN = "替换为主机AdminToken"
+# BANYAN_TLS_CA = 'C:\Banyan\tls\ca.pem'
 ```
 
-客户端加载 8 个固定工具。`cluster_status` 查看节点，`discover_plugins` 获取插件的工具参数，`call_plugin_tool` 调用插件。`run_command` 运行命令，`run_pipeline` 执行构建或测试步骤，`run_remote_codex` 在独立分支运行 Codex 并返回 diff，`transfer_files` 投递文件或补丁，`job_inspect` 查询任务和读取产物。`repo_path` 填写 Hub 本机可访问的仓库路径。源仓库通过局域网 Git bundle 同步，工作区测试保留已忽略的构建缓存。
+连接使用私有 CA 的 HTTPS Hub 时，改用 `https://`，并在相应的 `env` 表设置 `BANYAN_TLS_CA`。令牌配置仅保存在本机。
 
-### 长任务与日志
+### MCP 工具
 
-`run_command`、`run_pipeline` 和 `run_remote_codex` 支持 `timeout_sec`（1 到 86400 秒）和 `async`。预计运行超过 60 秒时，同时设置 `async: true` 和 `timeout_sec`，拿到 `job_id` 后反复调用 `job_inspect`，每次设置 `wait_sec: 30` 到 `120`，直到任务结束。卡住的任务可传 `cancel: true` 取消。
+| 工具 | 用途 |
+| --- | --- |
+| `cluster_status` | 查看节点、Agent 和设备能力，以及工作目录、传输白名单、可用 Shell 与工具链。用 `refresh: true` 刷新在线节点，可加 `node_id` 指定一台。 |
+| `discover_plugins` | 使用 `plugin` 查询该插件的工具与参数，支持 `target_node` 和 `refresh`。 |
+| `call_plugin_tool` | 在符合条件的节点上调用插件工具，可传 `arguments`，用 `timeout_sec` 设置调用超时。 |
+| `run_command` | 运行命令。用 `shell` 执行脚本，用 `stdin` 传入标准输入，用 `gui_exclusive` 独占图形会话。 |
+| `run_pipeline` | 按顺序执行 `steps`，遇到失败即停止，可先同步仓库。每步支持 `shell` 和 `stdin`，整条流水线支持 `gui_exclusive`。 |
+| `run_remote_agent` | 用 `agent` 指定执行工具，在隔离分支执行 `prompt` 并返回 Diff。 |
+| `run_remote_codex` | 在 `repo_path` 对应的隔离分支执行 `prompt`，返回变更 Diff。 |
+| `job_inspect` | 列出、查看或取消任务与会话，读取运行中日志和产物，等待任务结束或后台服务就绪。 |
+| `transfer_files` | 向 Worker 的 `target_dir` 投递 Hub 文件、内联文件或补丁，可预检。 |
+| `fetch_files` | 浏览 Worker 目录（`list`）、读取文件（`read`，图片可原样返回）或拉取到 Hub 主机（`pull`）。 |
 
-超时或出现 `… log truncated …` 时，用 `job_inspect` 配合 `job_id`、`tail: true` 和 `limit: 120` 读取日志尾部。分页用 `offset` 和 `limit`，按返回的 `next_offset` 续读。`grep` 可配合尾部或分页搜索，`start_offset` 表示首条结果在原日志中的行号。若要读取指定产物，传 `artifact_id` 和 `job_id` 或 `node_id`，完整 diff 和图片可加 `raw: true`（最大 16 MiB）。
+插件会话按需启动并在多次调用间复用，空闲达到 `idle_timeout_sec` 后回收。
 
-### 文件与补丁投递
+### 长任务、会话与日志/图片产物
 
-`transfer_files` 必填 `target_dir`，相对路径以 Worker 的 `workspace_root` 为基准。默认只允许写入该工作目录。可在 Worker 的 `banyan.json` 中设置 `"allowed_transfer_roots": ["D:/delivery", "D:/shared/project"]`，使允许写入的范围以这份列表为准。可用 `target_node` 指定接收节点。
+- `run_command`、`run_pipeline`、`run_remote_agent` 和 `run_remote_codex` 支持 `timeout_sec`（1–86400 秒）。长任务可设置 `async: true`，取得 `job_id` 后用 `job_inspect` 和 `wait_sec`（1–120 秒）等待任务结束。任务仍在运行且已有日志时，返回 `live_tail`。
+- 相关调用可通过 `session_id`、`session_title` 归组，省略时由 Hub 自动归组。`job_inspect` 支持 `list: "jobs"` 或 `list: "sessions"`。按 `job_id` 或 `session_id` 查看详情，附加 `cancel: true` 可取消。
+- 运行中即可用 `tail: true` 和 `limit` 读取日志尾部。分页用 `offset` 和 `limit`，按 `next_offset` 续读。`grep` 可用于尾部或分页搜索。
+- 后台服务可通过 `async: true` 交给 Worker 运行，再用 `job_inspect` 传入 `job_id` 和 `wait_for_log` 或 `wait_for_port`（二选一）。前者按行匹配日志，支持正则，无效正则按原文搜索。后者探测 Worker 本机的 TCP 端口。默认等待 30 秒，就绪时返回 `ready: true` 及匹配行或端口，任务先结束或等到超时时返回 `ready: false`。
+- 指定产物时传 `artifact_id`，并提供 `job_id` 或 `node_id`。加 `raw: true` 取回完整 Diff 或图片，单个原始产物最大 16 MiB。
 
-- Hub 文件使用 `source_dir` 配合 `paths` 或 `git_dirty: true`。路径相对于 `source_dir`，未提交的新增、修改、删除和重命名可一并传输。
-- 内联文件使用 `files`，每项提供 `path` 和 `data`，二进制内容设置 `encoding: "base64"`。删除文件时只需 `path` 和 `delete: true`。
-- 补丁使用 `patch` 传入 unified diff，可设置 `patch_encoding: "base64"`。补丁与文件分开提交，Git 仓库和普通目录均可接收补丁。
+### 远程 Agent 参数与沙箱
 
-Hub 为文件和补丁计算 SHA-256，Worker 在写入前复核。调用方也可以提供 `sha256` 或 `patch_sha256` 供 Hub 校验。文件单项最大 5 MiB，原始内容合计最大 32 MiB，补丁最大 16 MiB，HTTP 请求体最大 32 MiB。使用 `dry_run: true` 可在已存在的目标目录中预检，查看将写入、删除或打补丁的文件。文件投递的正式执行可创建白名单下的新子目录。
+- 先用 `cluster_status` 查看在线 Worker 上可用的 Agent。内置适配器包括 `codex`、`claude`、`gemini`、`opencode`、`aider`、`qwen`、`kimi`。Hub 按 `agent:<名称>` 能力分派。
+- `run_remote_agent` 需要 `agent`、`repo_path` 和 `prompt`。可传 `model` 指定模型，或用 `include_overlay: true` 带上未提交改动。认证由 Worker 上的 Agent CLI 提供。
 
-`run_remote_codex` 默认使用 `codex exec -s workspace-write`。可用 `sandbox` 选择 `workspace-write`、`read-only` 或 `danger-full-access`。在 Worker 的配置文件中设置 `codex_args` 可提供默认参数，单次任务使用 `extra_args`。参数中已有 `-s`、`--sandbox`、`--approve-for-me` 或 `--dangerously-bypass-approvals-and-sandbox` 时，Worker 保留显式设置。
+- `repo_path` 是 Hub 本机可访问的 Git 仓库路径。Worker 在独立分支执行，同仓并发时可使用额外的 worktree。沙箱默认为 `workspace-write`，也可选 `read-only` 或 `danger-full-access`，由所选适配器映射为 CLI 参数。
+- 原有 `run_remote_codex`、`codex_bin` 和 `codex_args` 仍可使用。
 
-## 诊断、后台服务与安全运维
+### 文件与补丁投递（`transfer_files`）
 
-- `banyan version` 显示版本及构建信息，支持 `--json`。`banyan doctor` 检查运行环境、配置、交互桌面、Git、Codex、已启用插件的命令和 Hub 连通性，自动脱敏输出中的 Token。支持 `--config`、`--hub-url`、`--token`、`--tls-ca` 和 `--json`。
-- `banyan service <render|install|uninstall>` 支持 Linux systemd 用户服务、Windows 登录计划任务和 macOS LaunchAgent。`render` 和 `install` 需要 `--role hub|worker`，可用 `--config`、`--name` 和 `--binary` 指定配置、服务名和可执行文件。`uninstall` 用 `--name` 或 `--role` 定位服务。`render` 可用 `--os linux|windows|darwin` 指定目标平台，安装和卸载可用 `--dry-run` 预览。
-- Hub 同时指定 `--tls-cert` 和 `--tls-key`，或在配置中设置 `tls_cert` 和 `tls_key`，即可启用 HTTPS/WSS。命令行的 `worker`、`status`、`mcp` 和 `doctor` 可通过 `--tls-ca`、`BANYAN_TLS_CA` 或 `tls_ca` 指定自定义 CA 的 PEM 文件，优先级依次降低。
-- Hub 可在 `banyan.json` 的 `worker_tokens` 中按 `node_id` 配置独立 Worker Token。也可通过管理员接口 `POST /api/tokens` 动态签发，通过 `DELETE /api/tokens/{nodeID}` 吊销动态 Token。Worker 使用自己的 Token 接入，避免共享管理员 Token。当前配对码兑换的是 Hub 管理员 Token。
-- Hub 用 `job_retention_days`、`max_stored_jobs` 控制已结束任务的保留期限和数量。Worker 用 `artifact_retention_days`、`artifact_max_bytes` 控制产物保留，用 `branch_retention_days`、`max_branches_per_repo` 控制分支保留，并通过 `max_concurrent_jobs`、`max_worktrees_per_repo` 限制并发任务数和单仓库 worktree 数。
+必填 `target_dir`。相对路径以 Worker 的 `workspace_root` 为基准。默认只允许写入该工作目录，配置非空的 `allowed_transfer_roots` 后以该列表为准。可用 `target_node` 指定接收节点。
 
-## Windows 图形节点
+| 来源 | 参数与行为 |
+| --- | --- |
+| Hub 文件 | `source_dir` 配合 `paths` 或 `git_dirty: true`。路径相对于 `source_dir`，Git 工作区模式涵盖新增、修改、删除与重命名。 |
+| 内联文件 | `files` 项使用 `path`、`data`，二进制内容设置 `encoding: "base64"`。删除项使用 `path` 和 `delete: true`。 |
+| 补丁 | `patch` 接收 unified diff，可用 `patch_encoding: "base64"`。补丁单独提交，可应用到 Git 仓库或普通目录。 |
+
+Hub 计算文件和补丁的 SHA-256，Worker 写入前复核。调用方可用 `sha256` 或 `patch_sha256` 提供预期值。单文件上限 5 MiB，文件内容合计上限 32 MiB，补丁上限 16 MiB，HTTP 请求体上限 32 MiB。
+
+`dry_run: true` 在已存在的目标目录预检将写入、删除或打补丁的路径。正式的文件投递可在允许的根目录下创建子目录。
+
+## CLI 命令与运维管理
+
+| 子命令 | 用途 |
+| --- | --- |
+| `init` | 从 `--preset` 生成配置。`--out` 默认是 `banyan.json`，已有文件会保留。 |
+| `hub` | 启动调度、HTTP API 和 Web 面板。 |
+| `worker` | 连接 Hub，注册能力并执行任务。 |
+| `status` | 使用 Admin Token 读取集群状态。 |
+| `mcp` | 启动连接 Hub 的 MCP stdio 服务。 |
+| `version` | 显示版本及构建信息。 |
+| `doctor` | 检查配置、运行环境与 Hub 连通性。 |
+| `service` | 生成、安装或卸载后台服务定义。 |
+| `ssh` | 测试、添加和管理 SSH 云主机及默认下载镜像。 |
+| `plugin ego-lite` | 启动内置 Ego Lite MCP stdio 插件，由 Worker 按需调用。 |
+
+运行 `.\bin\banyan.exe --help` 查看入口，运行 `.\bin\banyan.exe worker --help` 等命令查看参数。插件入口由 `.\bin\banyan.exe plugin --help` 列出。
+
+### 版本查看与环境自检
+
+在仓库根目录执行。
+
+```powershell
+.\bin\banyan.exe version
+.\bin\banyan.exe version --json
+.\bin\banyan.exe doctor
+.\bin\banyan.exe doctor --json
+```
+
+`doctor` 检查运行时、配置、交互桌面、Git、Codex、已启用插件的命令和 Hub 连通性，输出会脱敏 Token。它接受 `--config`、`--hub-url`、`--token` 和 `--tls-ca`；Hub 连通性检查使用 Admin Token。
+
+### 后台服务与开机自启
+
+`service render` 可用 `--os` 选择 Windows 登录计划任务（`windows`）、Linux systemd 用户服务（`linux`）或 macOS LaunchAgent（`darwin`）。
+
+```powershell
+.\bin\banyan.exe service render --role worker --os windows
+.\bin\banyan.exe service render --role hub --os linux
+.\bin\banyan.exe service render --role worker --os darwin
+.\bin\banyan.exe service install --role worker --dry-run
+.\bin\banyan.exe service uninstall --role worker --dry-run
+```
+
+生成和安装时用 `--role` 选择 `hub` 或 `worker`。可用 `--binary`、`--config` 和 `--name` 指定路径和服务名，卸载可用 `--name` 或 `--role` 定位。跨系统生成时请填目标系统使用的路径。Windows 默认生成 `-LogonType Interactive` 的登录任务，在交互式会话运行，避免落入 Session 0。
+
+## 安全加固、TLS 与配置参考
+
+### 原生 HTTPS/WSS 与自定义 CA
+
+Hub 同时提供证书和私钥即启用 HTTPS/WSS。替换下例主机地址和 PEM 路径，并在各命令使用的配置中填入相应 Token。
+
+```powershell
+.\bin\banyan.exe hub --tls-cert C:\Banyan\tls\hub.pem --tls-key C:\Banyan\tls\hub-key.pem
+.\bin\banyan.exe worker --hub-url https://192.168.1.50:7788 --tls-ca C:\Banyan\tls\ca.pem
+.\bin\banyan.exe status --hub-url https://192.168.1.50:7788 --tls-ca C:\Banyan\tls\ca.pem
+.\bin\banyan.exe mcp --hub-url https://192.168.1.50:7788 --tls-ca C:\Banyan\tls\ca.pem
+.\bin\banyan.exe doctor --hub-url https://192.168.1.50:7788 --tls-ca C:\Banyan\tls\ca.pem
+```
+
+证书需覆盖连接所用的主机名或 IP。Worker 使用 HTTPS 地址时会以 WSS 连接 `/ws/worker`。
+
+### 分层鉴权与单节点 Worker Token
+
+- **Admin Token** 可访问 `/api/*`，包括 Web 面板、MCP、任务及令牌管理，也可接入 `/ws/worker`。配对兑换是 API 鉴权的例外，可用一次性配对码访问 `POST /api/pair/claim`，当前兑换的是 Hub Admin Token。
+- **Worker Token** 仅用于 `/ws/worker`，注册时校验绑定的 `node_id`。静态 Token 在 Hub 的 `worker_tokens` 中按 `node_id` 配置，例如 `{"worker_tokens":{"win-runner-02":"替换为节点Token"}}`。Worker 将自己的 Token 配入 `token`。
+- **动态签发**仅在 Hub 的 `data_dir/tokens.json` 落盘 SHA-256 哈希及节点、时间元数据，明文仅在签发响应中返回。吊销或轮换即时断开使用旧 Token 的连接。静态 Token 由配置文件管理。
+- Bearer 鉴权按来源 IP 计数，累计 20 次失败后锁定 60 秒并返回 `429`，成功鉴权会清零。配对码另有限流。
+
+管理接口使用 `Authorization: Bearer <Admin Token>`。
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/tokens` | 列出节点 Token 的来源和可用元数据。 |
+| `POST /api/tokens` | 提交 `{"node_id":"win-runner-02"}` 签发或轮换动态 Token，`201` 返回该次明文。静态配置已有同名节点时返回 `409`。 |
+| `DELETE /api/tokens/{nodeID}` | 吊销动态 Token 并断开连接，成功返回 `204`。 |
+
+### `banyan.json` 常用配置
+
+| 范围 | 配置项 | 默认值与含义 |
+| --- | --- | --- |
+| Hub 任务 GC | `job_retention_days` | 30 天，已结束任务保留时长。 |
+| Hub 任务 GC | `max_stored_jobs` | 1000，保留的已结束任务数上限。 |
+| Worker 产物 GC | `artifact_retention_days` | 14 天，产物保留时长。 |
+| Worker 产物 GC | `artifact_max_bytes` | 512 MiB（536870912 字节），产物总量预算。 |
+| Worker 分支 GC | `branch_retention_days` | 14 天，任务分支保留时长。 |
+| Worker 分支 GC | `max_branches_per_repo` | 20，每仓库保留的任务分支数上限。 |
+| 调度与并发 | `max_concurrent_jobs` | `0`，节点并发数不设上限。 |
+| 调度与并发 | `max_worktrees_per_repo` | 4，每仓库在主工作区之外的并发槽位数。 |
+| 工作站保护 | `workstation_max_cpu` | 55%，工作站 CPU 使用率阈值。 |
+| 工作站保护 | `workstation_min_free_mem_mb` | 4096 MiB，工作站最低可用内存。 |
+| 安全 | `tls_cert`、`tls_key` | 均为空，Hub 的证书与私钥 PEM 路径，成对设置。 |
+| 安全 | `tls_ca` | 空，CLI 连接使用系统信任的 CA，可提供自定义 CA PEM。 |
+| 安全 | `worker_tokens` | 空，Hub 静态 `node_id` 到 Worker Token 的映射。 |
+| 传输 | `allowed_transfer_roots` | 空列表时仅允许 `workspace_root`，非空时使用所配置的目录。 |
+| 插件 | `plugins[].timeout_sec` | 120 秒，单次插件发现或调用的超时。 |
+| 插件 | `plugins[].idle_timeout_sec` | 600 秒，插件进程空闲回收时间。 |
+
+<details>
+<summary>核心 HTTP API 速查</summary>
+
+下表均需 Admin Token。
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `GET /api/status` | 读取节点、暂停状态和累计任务统计。 |
+| `GET /api/jobs` | 按 `node_id`、`status`、`session_id` 筛选。`offset` 从 0 起，`limit` 为 1–500，响应头 `X-Total-Count` 给出筛选后的总数。 |
+| `GET /api/jobs/{id}/wait` | 事件驱动等待终态。`timeout_sec` 默认 30 秒，可设 1–120 秒。终态返回 `200`，等待超时返回 `202` 和当前记录。 |
+| `GET /api/jobs/{id}/stream` | SSE 实时流，包含 `status`、`log`、`done` 事件。 |
+| `POST /api/jobs/{id}/cancel` | 取消指定任务。 |
+| `GET /api/artifacts/{nodeID}/{artifactID}` | 文本分页，`offset` 从 1 起，`limit` 最多 200 行，可用 `tail` 或 `grep`。 |
+| `GET /api/artifacts/{nodeID}/{artifactID}/raw` | 获取原始文本或图片，最大 16 MiB。 |
+| `GET /api/tokens`、`POST /api/tokens`、`DELETE /api/tokens/{nodeID}` | 列出、签发或轮换、吊销 Worker Token。 |
+
+</details>
+
+## Windows 图形节点建议
 
 - 在专用 Runner 的已登录、已解锁桌面会话启动 `banyan worker`。Windows 服务的 Session 0、锁屏或断开的会话会显示桌面不可用。先看面板中的桌面状态，再提交 GUI 任务。
 - 无头副机可用 HDMI dummy plug 保持显示器识别和分辨率。Windows 会话仍需解锁。
