@@ -1,0 +1,154 @@
+package hub
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"lanmesh/internal/protocol"
+)
+
+// SelectNode applies placement constraints before comparing load.
+func SelectNode(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector) (protocol.NodeInfo, error) {
+	return selectNode(nodes, selector, requiresGUI(nodes, selector))
+}
+
+func requiresGUI(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector) bool {
+	if protocol.RequiresGUI(selector.RequireCaps) {
+		return true
+	}
+	if selector.RequirePlugin != "" {
+		for _, node := range nodes {
+			for _, plugin := range node.Plugins {
+				if plugin.Name == selector.RequirePlugin && (plugin.GUIExclusive || protocol.RequiresGUI(plugin.Capabilities)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func selectNode(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector, gui bool) (protocol.NodeInfo, error) {
+	switch selector.Strategy {
+	case "", protocol.Auto, protocol.LeastLoaded, protocol.PreferNonWorkstation:
+	default:
+		return protocol.NodeInfo{}, fmt.Errorf("unknown scheduling strategy %q", selector.Strategy)
+	}
+	if target := selector.TargetNode; target != "" && target != protocol.Auto {
+		var matches []protocol.NodeInfo
+		for _, node := range nodes {
+			if node.NodeID == target {
+				matches = []protocol.NodeInfo{node}
+				break
+			}
+			if node.Name == target {
+				matches = append(matches, node)
+			}
+		}
+		if len(matches) != 1 {
+			return protocol.NodeInfo{}, fmt.Errorf("target node %q is missing or ambiguous", target)
+		}
+		if reason := ineligible(matches[0], selector, gui); reason != "" {
+			return protocol.NodeInfo{}, fmt.Errorf("target node %q is ineligible (%s)", target, reason)
+		}
+		return matches[0], nil
+	}
+
+	var eligible []protocol.NodeInfo
+	var rejected []string
+	hasRunner := false
+	for _, node := range nodes {
+		if reason := ineligible(node, selector, gui); reason != "" {
+			rejected = append(rejected, node.NodeID+": "+reason)
+			continue
+		}
+		eligible = append(eligible, node)
+		hasRunner = hasRunner || node.Role == protocol.Runner || node.Role == protocol.Server
+	}
+	var best protocol.NodeInfo
+	var bestScore float64
+	found := false
+	for _, node := range eligible {
+		var penalty float64
+		if node.Role == protocol.Workstation {
+			if hasRunner && workstationOverLimit(node) {
+				continue
+			}
+			switch selector.Strategy {
+			case protocol.LeastLoaded:
+			case protocol.PreferNonWorkstation:
+				if hasRunner {
+					continue
+				}
+			default:
+				penalty = 100
+			}
+		}
+		score := loadScore(node.Metrics) + penalty
+		if !found || score < bestScore || (score == bestScore && node.NodeID < best.NodeID) {
+			best, bestScore, found = node, score, true
+		}
+	}
+	if found {
+		return best, nil
+	}
+	message := "no eligible node"
+	if gui {
+		message = "no eligible GUI node. GUI jobs require an unprotected runner or server with an interactive desktop"
+	}
+	if len(rejected) != 0 {
+		slices.Sort(rejected)
+		message += " (" + strings.Join(rejected, ", ") + ")"
+	}
+	return protocol.NodeInfo{}, fmt.Errorf("%s", message)
+}
+
+func ineligible(node protocol.NodeInfo, selector protocol.ScheduleSelector, gui bool) string {
+	switch {
+	case !node.Online:
+		return "node is offline"
+	case node.Paused:
+		return "node is paused"
+	case gui && (node.Role == protocol.Workstation || node.Labels["gui"] == "protected"):
+		return "GUI jobs are blocked by workstation desktop protection"
+	case gui && !node.Metrics.InteractiveDesktopOK:
+		if node.Metrics.DesktopWarning != "" {
+			return "no interactive desktop: " + node.Metrics.DesktopWarning
+		}
+		return "no interactive desktop"
+	case selector.OS != "" && selector.OS != node.OS:
+		return "OS does not match " + selector.OS
+	}
+	for _, capability := range selector.RequireCaps {
+		if !slices.Contains(node.Capabilities, capability) {
+			return "missing capability " + capability
+		}
+	}
+	if selector.RequirePlugin != "" && !slices.ContainsFunc(node.Plugins, func(plugin protocol.PluginSummary) bool {
+		return plugin.Name == selector.RequirePlugin
+	}) {
+		return "missing plugin " + selector.RequirePlugin
+	}
+	return ""
+}
+
+func workstationOverLimit(node protocol.NodeInfo) bool {
+	maxCPU := node.WorkstationMaxCPU
+	if maxCPU == 0 {
+		maxCPU = 55
+	}
+	minFree := node.WorkstationMinFreeMemMB
+	if minFree == 0 {
+		minFree = 4096
+	}
+	return node.Metrics.CPUPercent > maxCPU || node.Metrics.MemFreeMB < minFree
+}
+
+func loadScore(metrics protocol.NodeMetrics) float64 {
+	score := metrics.CPUPercent + float64(metrics.ActiveJobs)*15
+	if metrics.MemTotalMB != 0 {
+		score += 100 * float64(metrics.MemUsedMB) / float64(metrics.MemTotalMB)
+	}
+	return score
+}

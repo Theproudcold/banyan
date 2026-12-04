@@ -1,0 +1,336 @@
+package worker
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"lanmesh/internal/config"
+	"lanmesh/internal/gitsync"
+	"lanmesh/internal/hub"
+	"lanmesh/internal/protocol"
+)
+
+func TestSyncPipelineStopsOnFailureAndReadsArtifactOverWS(t *testing.T) {
+	source := integrationRepo(t)
+	writeFixture(t, source, "base.txt", "dirty source\n")
+	writeFixture(t, source, "overlay.txt", "untracked input\n")
+	cfg := integrationConfig(t)
+	cfg.Capabilities = []string{"shell", "shell", "codex"}
+	cfg.Plugins = []config.PluginConfig{
+		{Name: "playwright", Enabled: true, Capabilities: []string{"browser", "shell", "browser"}, GUIExclusive: true},
+		{Name: "extra", Enabled: true, Capabilities: []string{"browser"}},
+		{Name: "disabled", Capabilities: []string{"mobile"}},
+	}
+	server := startMesh(t, cfg)
+	snapshot, err := gitsync.PrepareSnapshot(source, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := filepath.Join(cfg.WorkspaceRoot, snapshot.RepoID)
+	writeFixture(t, workspace, "node_modules/keep.txt", "cached dependency")
+
+	var status hub.Status
+	request(t, server, cfg.Token, http.MethodGet, "/api/status", nil, http.StatusOK, &status)
+	if !slices.Equal(status.Nodes[0].Capabilities, []string{"shell", "codex", "browser"}) || len(status.Nodes[0].Plugins) != 2 {
+		t.Fatalf("capabilities or plugin list: %+v", status.Nodes[0])
+	}
+
+	input := protocol.SyncRequest{RepoPath: source, IncludeOverlay: true, Selector: protocol.ScheduleSelector{TargetNode: cfg.NodeID}}
+	var synced [2]protocol.JobRecord
+	for i := range synced {
+		request(t, server, cfg.Token, http.MethodPost, "/api/sync", input, http.StatusAccepted, &synced[i])
+		synced[i] = waitResult(t, server, cfg.Token, synced[i].JobID)
+		result := synced[i]
+		if result.Status != protocol.Succeeded || result.Sync == nil || result.Sync.HEAD != snapshot.HEAD ||
+			result.Sync.SnapshotHash != snapshot.SnapshotHash || result.Sync.Unchanged != (i == 1) {
+			t.Fatalf("unexpected sync result: %+v, sync %+v", result, result.Sync)
+		}
+	}
+
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	step := func(name, action string) protocol.PipelineStep {
+		return protocol.PipelineStep{
+			Name: name, Command: bin, Args: []string{"-test.run=^TestMilestoneTwoStepProcess$"},
+			Env: map[string]string{"LANMESH_M2_STEP": action},
+		}
+	}
+	var dispatched protocol.JobRecord
+	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/pipeline", protocol.PipelineRequest{
+		RepoPath: source, IncludeOverlay: true, Selector: protocol.ScheduleSelector{RequireCaps: []string{"browser"}},
+		Steps: []protocol.PipelineStep{step("verify overlay", "verify"), step("failing test", "fail"), step("must not run", "forbidden")},
+	}, http.StatusAccepted, &dispatched)
+	result := waitResult(t, server, cfg.Token, dispatched.JobID)
+	if result.Status != protocol.Failed || result.ExitCode != 7 || result.NodeID != cfg.NodeID || !result.Request.GUIExclusive ||
+		result.Sync == nil || !result.Sync.Unchanged ||
+		len(result.Steps) != 2 || result.Steps[0].Status != protocol.Succeeded || result.Steps[1].Status != protocol.Failed ||
+		!slices.Contains(result.ErrorHighlights, "error: pipeline fixture failed") ||
+		strings.Contains(result.Summary, "\x1b") || result.ReturnedBytes > 4096 || result.SavedBytes == 0 {
+		t.Fatalf("unexpected pipeline result: %+v", result)
+	}
+	if _, err := os.Stat(filepath.Join(workspace, "third-step.txt")); !os.IsNotExist(err) {
+		t.Fatalf("third step executed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(workspace, "node_modules", "keep.txt")); err != nil || string(got) != "cached dependency" {
+		t.Fatalf("ignored cache changed: %q %v", got, err)
+	}
+	path := "/api/artifacts/" + cfg.NodeID + "/" + result.ArtifactID
+	var artifact protocol.ReadArtifactResponse
+	request(t, server, cfg.Token, http.MethodGet, path+"?offset=2&limit=1&grep="+url.QueryEscape("pipeline fixture failed|last diagnostic"), nil, http.StatusOK, &artifact)
+	if artifact.TotalLines < 200 || !artifact.Truncated || len(artifact.Lines) != 1 ||
+		!strings.Contains(artifact.Lines[0], "\x1b[31merror: pipeline fixture failed\x1b[0m") {
+		t.Fatalf("unexpected raw artifact slice: %+v", artifact)
+	}
+	request(t, server, cfg.Token, http.MethodGet, path+"?offset=0", nil, http.StatusBadRequest, nil)
+	request(t, server, cfg.Token, http.MethodGet, "/api/artifacts/"+cfg.NodeID+"/missing", nil, http.StatusNotFound, nil)
+
+	var jobs []protocol.JobRecord
+	request(t, server, cfg.Token, http.MethodGet, "/api/jobs", nil, http.StatusOK, &jobs)
+	if len(jobs) != 3 || jobs[0].Request.Kind != protocol.Pipeline {
+		t.Fatalf("pipeline should create one job: %+v", jobs)
+	}
+	raw, err := os.Stat(filepath.Join(cfg.DataDir, "artifacts", result.ArtifactID+".log"))
+	if err != nil || uint64(raw.Size()) != result.RawBytes {
+		t.Fatalf("persisted raw log size differs from result: %v", err)
+	}
+	request(t, server, cfg.Token, http.MethodGet, "/api/status", nil, http.StatusOK, &status)
+	var stats hub.JobStats
+	for _, job := range jobs {
+		stats.TotalRawBytes += job.RawBytes
+		stats.TotalReturnedBytes += job.ReturnedBytes
+		stats.TotalSavedBytes += job.SavedBytes
+	}
+	if status.Stats != stats || stats.TotalSavedBytes == 0 {
+		t.Fatalf("aggregate byte accounting differs: got %+v, want %+v", status.Stats, stats)
+	}
+}
+
+func TestRemoteCodexRunsMockOnIsolatedBranchWithWriteLease(t *testing.T) {
+	source := integrationRepo(t)
+	writeFixture(t, source, "base.txt", "dirty source should not transfer\n")
+	writeFixture(t, source, "source-only.txt", "not part of clean HEAD")
+	cfg := integrationConfig(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.CodexBin = exe
+	control := t.TempDir()
+	ready, gate := filepath.Join(control, "ready"), filepath.Join(control, "gate")
+	t.Setenv("LANMESH_M2_CODEX_READY", ready)
+	t.Setenv("LANMESH_M2_CODEX_GATE", gate)
+	server := startMesh(t, cfg)
+	input := protocol.RemoteCodexRequest{
+		RepoPath: source, Prompt: "make a mock change", TimeoutSec: 45, ExtraArgs: []string{"--mock-argument"},
+	}
+	var first protocol.JobRecord
+	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/codex", input, http.StatusAccepted, &first)
+	await(t, "mock Codex holds the workspace lease", func() bool {
+		branch, err := os.ReadFile(ready)
+		return err == nil && string(branch) == "lanmesh/"+first.JobID
+	})
+	var blocked protocol.JobRecord
+	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/codex", input, http.StatusAccepted, &blocked)
+	blocked = waitResult(t, server, cfg.Token, blocked.JobID)
+	if blocked.Status != protocol.Failed || !strings.Contains(blocked.Summary, "workspace is busy") {
+		t.Fatalf("concurrent write result: %+v", blocked)
+	}
+	writeFixture(t, control, "gate", "go")
+	first = waitResult(t, server, cfg.Token, first.JobID)
+	if first.Status != protocol.Succeeded || first.Sync == nil || first.Sync.Branch != "lanmesh/"+first.JobID ||
+		first.ArtifactID != first.JobID || !strings.Contains(first.Summary, "mock Codex finished") ||
+		!slices.Equal(first.ChangedFiles, []string{"base.txt", "worker.txt"}) ||
+		!strings.Contains(first.DiffPatch, "+committed by mock") || !strings.Contains(first.DiffPatch, "+untracked by mock") ||
+		strings.Contains(first.DiffPatch, "dirty source") || first.ReturnedBytes > 4096 {
+		t.Fatalf("remote Codex result: %+v", first)
+	}
+	var second protocol.JobRecord
+	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/codex", input, http.StatusAccepted, &second)
+	second = waitResult(t, server, cfg.Token, second.JobID)
+	if second.Status != protocol.Succeeded || second.Sync == nil || second.Sync.Branch != "lanmesh/"+second.JobID {
+		t.Fatalf("lease was not released for next job: %+v", second)
+	}
+	if got, err := os.ReadFile(filepath.Join(source, "base.txt")); err != nil || string(got) != "dirty source should not transfer\n" {
+		t.Fatalf("source repo was changed: %q %v", got, err)
+	}
+}
+
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "exec" && os.Getenv("LANMESH_M2_CODEX_READY") != "" {
+		if err := runMockCodex(); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func runMockCodex() error {
+	if !slices.Equal(os.Args[1:], []string{"exec", "--mock-argument", "make a mock change"}) {
+		return fmt.Errorf("wrong mock Codex args %v", os.Args[1:])
+	}
+	branch, err := fixtureGit(".", "branch", "--show-current")
+	if err != nil || !strings.HasPrefix(branch, "lanmesh/") {
+		return fmt.Errorf("wrong branch %q (%v)", branch, err)
+	}
+	data, err := os.ReadFile("base.txt")
+	if err != nil || string(data) != "clean base\n" {
+		return fmt.Errorf("dirty tracked overlay in write job: %q (%v)", data, err)
+	}
+	if _, err := os.Stat("source-only.txt"); !os.IsNotExist(err) {
+		return fmt.Errorf("untracked source overlay leaked into write job (%v)", err)
+	}
+	if _, err := os.Stat("worker.txt"); !os.IsNotExist(err) {
+		return fmt.Errorf("previous job's untracked file leaked into write job (%v)", err)
+	}
+	if err := os.WriteFile(os.Getenv("LANMESH_M2_CODEX_READY"), []byte(branch), 0o600); err != nil {
+		return err
+	}
+	fmt.Println("mock Codex started")
+	gate := os.Getenv("LANMESH_M2_CODEX_GATE")
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		if _, err := os.Stat(gate); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("mock gate timed out")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err := os.WriteFile("base.txt", []byte("committed by mock\n"), 0o600); err != nil {
+		return err
+	}
+	if _, err := fixtureGit(".", "commit", "-am", "mock committed change"); err != nil {
+		return err
+	}
+	if err := os.WriteFile("worker.txt", []byte("untracked by mock\n"), 0o600); err != nil {
+		return err
+	}
+	fmt.Println("mock Codex finished")
+	return nil
+}
+
+func TestMilestoneTwoStepProcess(t *testing.T) {
+	switch os.Getenv("LANMESH_M2_STEP") {
+	case "verify":
+		for name, want := range map[string]string{
+			"base.txt": "dirty source\n", "overlay.txt": "untracked input\n",
+			"node_modules/keep.txt": "cached dependency",
+		} {
+			got, err := os.ReadFile(filepath.FromSlash(name))
+			if err != nil || string(got) != want {
+				t.Fatalf("unexpected workspace file %s: %q %v", name, got, err)
+			}
+		}
+		fmt.Println("workspace verified")
+	case "fail":
+		for i := range 220 {
+			if i == 100 {
+				fmt.Println("\x1b[31merror: pipeline fixture failed\x1b[0m")
+			}
+			fmt.Printf("trace %d %s\n", i, strings.Repeat("x", 70))
+		}
+		fmt.Println("last diagnostic")
+		os.Exit(7)
+	case "forbidden":
+		if err := os.WriteFile("third-step.txt", []byte("unexpected"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func integrationConfig(t *testing.T) config.Config {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.Token, cfg.NodeID, cfg.NodeName = "milestone-two-integration", "m2-runner", "Milestone Two Runner"
+	cfg.Role, cfg.Labels, cfg.HeartbeatIntervalMS = protocol.Runner, nil, 60
+	cfg.DataDir, cfg.WorkspaceRoot = t.TempDir(), t.TempDir()
+	return cfg
+}
+
+func startMesh(t *testing.T, cfg config.Config) *httptest.Server {
+	t.Helper()
+	hubCfg := cfg
+	hubCfg.DataDir = t.TempDir()
+	mesh, err := hub.New(hubCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	t.Cleanup(mesh.Close)
+	cfg.HubURL = server.URL
+	node, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node.collect = func() protocol.NodeMetrics { return protocol.NodeMetrics{InteractiveDesktopOK: true} }
+	startWorker(t, node)
+	await(t, "Milestone 2 worker registers", func() bool {
+		nodes := mesh.Status().Nodes
+		return len(nodes) == 1 && nodes[0].Online
+	})
+	return server
+}
+
+func waitResult(t *testing.T, server *httptest.Server, token, id string) protocol.JobRecord {
+	t.Helper()
+	var result protocol.JobRecord
+	await(t, "terminal job "+id, func() bool {
+		request(t, server, token, http.MethodGet, "/api/jobs/"+id, nil, http.StatusOK, &result)
+		return result.Terminal()
+	})
+	return result
+}
+
+func integrationRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, args := range [][]string{{"init", "-b", "main"}, {"config", "core.autocrlf", "false"}} {
+		if _, err := fixtureGit(dir, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFixture(t, dir, "base.txt", "clean base\n")
+	writeFixture(t, dir, ".gitignore", "node_modules/\n.env.worker\n")
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-m", "integration base"}} {
+		if _, err := fixtureGit(dir, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func fixtureGit(dir string, args ...string) (string, error) {
+	args = append([]string{"-c", "user.name=LanMesh Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"}, args...)
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	raw, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git %v failed (%w) %s", args, err, raw)
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+func writeFixture(t *testing.T, root, name, content string) {
+	t.Helper()
+	file := filepath.Join(root, filepath.FromSlash(name))
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

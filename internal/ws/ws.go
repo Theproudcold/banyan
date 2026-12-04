@@ -1,0 +1,377 @@
+// Package ws implements the RFC 6455 text transport used by LanMesh.
+package ws
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	guid           = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+	MaxMessageSize = 64 << 20
+
+	continuation = 0
+	textFrame    = 1
+	binaryFrame  = 2
+	closeFrame   = 8
+	pingFrame    = 9
+	pongFrame    = 10
+)
+
+// Conn permits one reader and multiple concurrent writers.
+type Conn struct {
+	socket net.Conn
+	reader *bufio.Reader
+	client bool
+
+	writeMu   sync.Mutex
+	sentClose bool
+}
+
+func acceptKey(key string) string {
+	hash := sha1.Sum([]byte(key + guid))
+	return base64.StdEncoding.EncodeToString(hash[:])
+}
+
+func hasToken(header http.Header, field, value string) bool {
+	for _, line := range header.Values(field) {
+		for part := range strings.SplitSeq(line, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), value) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
+	badRequest := func(message string) (*Conn, error) {
+		http.Error(w, message, http.StatusBadRequest)
+		return nil, errors.New(message)
+	}
+	if r.Method != http.MethodGet || r.ProtoMajor != 1 || r.ProtoMinor < 1 ||
+		!hasToken(r.Header, "Connection", "upgrade") || !hasToken(r.Header, "Upgrade", "websocket") {
+		return badRequest("invalid WebSocket upgrade request")
+	}
+	if r.Header.Get("Sec-WebSocket-Version") != "13" || len(r.Header.Values("Sec-WebSocket-Version")) != 1 {
+		w.Header().Set("Sec-WebSocket-Version", "13")
+		http.Error(w, "WebSocket version 13 required", http.StatusUpgradeRequired)
+		return nil, errors.New("unsupported WebSocket version")
+	}
+	key := r.Header.Get("Sec-WebSocket-Key")
+	decoded, err := base64.StdEncoding.Strict().DecodeString(key)
+	if err != nil || len(decoded) != 16 || len(r.Header.Values("Sec-WebSocket-Key")) != 1 {
+		return badRequest("invalid WebSocket key")
+	}
+
+	socket, buffer, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		http.Error(w, "WebSocket upgrade unavailable", http.StatusInternalServerError)
+		return nil, err
+	}
+	if _, err = fmt.Fprintf(buffer, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", acceptKey(key)); err == nil {
+		err = buffer.Flush()
+	}
+	if err != nil {
+		_ = socket.Close()
+		return nil, err
+	}
+	_ = socket.SetDeadline(time.Time{})
+	return &Conn{socket: socket, reader: buffer.Reader}, nil
+}
+
+// Dial accepts ws and wss URLs. The context controls the handshake.
+func Dial(ctx context.Context, address string, headers http.Header) (*Conn, error) {
+	u, err := url.Parse(address)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
+		(u.Scheme != "ws" && u.Scheme != "wss") {
+		return nil, errors.New("invalid WebSocket URL")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "wss" {
+			port = "443"
+		}
+	}
+	target := net.JoinHostPort(u.Hostname(), port)
+	var socket net.Conn
+	if u.Scheme == "wss" {
+		dialer := tls.Dialer{Config: &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}}
+		socket, err = dialer.DialContext(ctx, "tcp", target)
+	} else {
+		socket, err = (&net.Dialer{}).DialContext(ctx, "tcp", target)
+	}
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = socket.Close() })
+	defer stop()
+	connected := false
+	defer func() {
+		if !connected {
+			_ = socket.Close()
+		}
+	}()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = socket.SetDeadline(deadline)
+	}
+
+	var nonce [16]byte
+	rand.Read(nonce[:])
+	key := base64.StdEncoding.EncodeToString(nonce[:])
+	request := &http.Request{Method: http.MethodGet, URL: u, Host: u.Host, Header: make(http.Header)}
+	for name, values := range headers {
+		for _, value := range values {
+			request.Header.Add(name, value)
+		}
+	}
+	request.Header.Set("Connection", "Upgrade")
+	request.Header.Set("Upgrade", "websocket")
+	request.Header.Set("Sec-WebSocket-Version", "13")
+	request.Header.Set("Sec-WebSocket-Key", key)
+	request.Header.Del("Sec-WebSocket-Extensions")
+	request.Header.Del("Sec-WebSocket-Protocol")
+	if err := request.Write(socket); err != nil {
+		return nil, err
+	}
+	reader := bufio.NewReader(socket)
+	response, err := http.ReadResponse(reader, request)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		return nil, fmt.Errorf("WebSocket handshake rejected: %s", response.Status)
+	}
+	if response.ProtoMajor != 1 || response.ProtoMinor < 1 ||
+		!hasToken(response.Header, "Connection", "upgrade") || !hasToken(response.Header, "Upgrade", "websocket") ||
+		len(response.Header.Values("Sec-WebSocket-Accept")) != 1 ||
+		response.Header.Get("Sec-WebSocket-Accept") != acceptKey(key) ||
+		response.Header.Get("Sec-WebSocket-Extensions") != "" || response.Header.Get("Sec-WebSocket-Protocol") != "" {
+		return nil, errors.New("invalid WebSocket handshake response")
+	}
+	if !stop() {
+		return nil, ctx.Err()
+	}
+	_ = socket.SetDeadline(time.Time{})
+	connected = true
+	return &Conn{socket: socket, reader: reader, client: true}, nil
+}
+
+func (c *Conn) SetReadDeadline(deadline time.Time) error {
+	return c.socket.SetReadDeadline(deadline)
+}
+
+func (c *Conn) SetWriteDeadline(deadline time.Time) error {
+	return c.socket.SetWriteDeadline(deadline)
+}
+
+func (c *Conn) WriteText(payload []byte) error {
+	if len(payload) > MaxMessageSize || !utf8.Valid(payload) {
+		return errors.New("invalid WebSocket text payload")
+	}
+	return c.writeFrame(textFrame, payload)
+}
+
+func (c *Conn) WritePing(payload []byte) error {
+	return c.writeFrame(pingFrame, payload)
+}
+
+// WriteClose starts a normal closing handshake. The reader can receive the reply.
+func (c *Conn) WriteClose() error {
+	return c.writeFrame(closeFrame, []byte{3, 232})
+}
+
+// Close terminates the transport and immediately unblocks pending I/O.
+func (c *Conn) Close() error {
+	return c.socket.Close()
+}
+
+func (c *Conn) writeFrame(opcode byte, payload []byte) error {
+	if opcode >= closeFrame && len(payload) > 125 {
+		return errors.New("WebSocket control payload exceeds 125 bytes")
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if c.sentClose && opcode != pongFrame {
+		if opcode != closeFrame {
+			return net.ErrClosed
+		}
+		return nil
+	}
+	if opcode == closeFrame {
+		c.sentClose = true
+	}
+	header := [14]byte{0x80 | opcode}
+	size := 2
+	switch {
+	case len(payload) <= 125:
+		header[1] = byte(len(payload))
+	case len(payload) <= 65535:
+		header[1] = 126
+		binary.BigEndian.PutUint16(header[2:], uint16(len(payload)))
+		size += 2
+	default:
+		header[1] = 127
+		binary.BigEndian.PutUint64(header[2:], uint64(len(payload)))
+		size += 8
+	}
+	if c.client {
+		header[1] |= 0x80
+		mask := header[size : size+4]
+		rand.Read(mask)
+		size += 4
+		masked := make([]byte, len(payload))
+		for i, value := range payload {
+			masked[i] = value ^ mask[i%4]
+		}
+		payload = masked
+	}
+	buffers := net.Buffers{header[:size], payload}
+	_, err := buffers.WriteTo(c.socket)
+	return err
+}
+
+func (c *Conn) fail(code uint16, message string) error {
+	var payload [2]byte
+	binary.BigEndian.PutUint16(payload[:], code)
+	_ = c.writeFrame(closeFrame, payload[:])
+	_ = c.Close()
+	return errors.New(message)
+}
+
+func (c *Conn) readFrame() (fin bool, opcode byte, payload []byte, err error) {
+	var header [8]byte
+	if _, err = io.ReadFull(c.reader, header[:2]); err != nil {
+		return
+	}
+	fin, opcode = header[0]&0x80 != 0, header[0]&0xf
+	masked := header[1]&0x80 != 0
+	length := uint64(header[1] & 0x7f)
+	if header[0]&0x70 != 0 || masked == c.client ||
+		(opcode >= closeFrame && (!fin || length > 125)) {
+		err = c.fail(1002, "invalid WebSocket frame header")
+		return
+	}
+	switch opcode {
+	case continuation, textFrame, binaryFrame, closeFrame, pingFrame, pongFrame:
+	default:
+		err = c.fail(1002, "unknown WebSocket opcode")
+		return
+	}
+	if length == 126 {
+		if _, err = io.ReadFull(c.reader, header[:2]); err != nil {
+			return
+		}
+		length = uint64(binary.BigEndian.Uint16(header[:2]))
+		if length < 126 {
+			err = c.fail(1002, "non-minimal WebSocket frame length")
+			return
+		}
+	} else if length == 127 {
+		if _, err = io.ReadFull(c.reader, header[:]); err != nil {
+			return
+		}
+		length = binary.BigEndian.Uint64(header[:])
+		if length <= 65535 || length>>63 != 0 {
+			err = c.fail(1002, "invalid WebSocket frame length")
+			return
+		}
+	}
+	if length > MaxMessageSize {
+		err = c.fail(1009, "WebSocket message too large")
+		return
+	}
+	var mask [4]byte
+	if masked {
+		if _, err = io.ReadFull(c.reader, mask[:]); err != nil {
+			return
+		}
+	}
+	payload = make([]byte, int(length))
+	if _, err = io.ReadFull(c.reader, payload); err != nil {
+		return
+	}
+	if masked {
+		for i := range payload {
+			payload[i] ^= mask[i%4]
+		}
+	}
+	return
+}
+
+// ReadText returns one complete UTF-8 message, handling control frames in flight.
+// A received close is acknowledged and reported as io.EOF.
+func (c *Conn) ReadText() ([]byte, error) {
+	var message []byte
+	fragmented := false
+	for {
+		fin, opcode, payload, err := c.readFrame()
+		if err != nil {
+			return nil, err
+		}
+		switch opcode {
+		case closeFrame:
+			if len(payload) == 1 || (len(payload) >= 2 && !validCloseCode(binary.BigEndian.Uint16(payload))) {
+				return nil, c.fail(1002, "invalid WebSocket close code")
+			}
+			if len(payload) > 2 && !utf8.Valid(payload[2:]) {
+				return nil, c.fail(1007, "invalid WebSocket close reason")
+			}
+			_ = c.writeFrame(closeFrame, payload)
+			_ = c.Close()
+			return nil, io.EOF
+		case pingFrame:
+			if err := c.writeFrame(pongFrame, payload); err != nil && !errors.Is(err, net.ErrClosed) {
+				return nil, err
+			}
+			continue
+		case pongFrame:
+			continue
+		case textFrame, binaryFrame:
+			if fragmented {
+				return nil, c.fail(1002, "unexpected WebSocket data frame during fragmentation")
+			}
+			if opcode == binaryFrame {
+				return nil, c.fail(1003, "WebSocket binary messages are unsupported")
+			}
+			message = payload
+		case continuation:
+			if !fragmented {
+				return nil, c.fail(1002, "unexpected WebSocket continuation")
+			}
+			if len(message)+len(payload) > MaxMessageSize {
+				return nil, c.fail(1009, "WebSocket message too large")
+			}
+			message = append(message, payload...)
+		}
+		if fin {
+			if !utf8.Valid(message) {
+				return nil, c.fail(1007, "invalid WebSocket UTF-8 message")
+			}
+			return message, nil
+		}
+		fragmented = true
+	}
+}
+
+func validCloseCode(code uint16) bool {
+	return (code >= 1000 && code <= 1014 && code != 1004 && code != 1005 && code != 1006) ||
+		(code >= 3000 && code <= 4999)
+}
