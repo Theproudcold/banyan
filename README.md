@@ -82,8 +82,11 @@ go build -o bin/banyan-darwin-arm64 ./cmd/banyan
 | 作为副机 | 加入已有 Hub，在本机执行任务。 |
 | 仅连接控制 | 查看节点和任务，远程提交任务。 |
 
-- 主机通过 UDP 7789 响应局域网发现。在「节点 → 添加设备」生成 6 位一次性配对码，也可手动输入 Hub 地址。
-- 「插件与接入」可检查运行环境、备份并写入 Antigravity 或 Codex 配置及测试连接。「设置」支持登录启动、关闭到托盘和导出脱敏诊断。托盘驻留期间，托管的 Hub 和 Worker 继续运行。
+- 主机通过 UDP 7789 响应局域网发现。在「设备 → 添加设备」生成 6 位一次性配对码，默认选择副机执行权限，也可选择完整管理权限。加入时可使用发现结果或手动输入 Hub 地址。
+- 桌面托管的 Hub 在 `banyan.json` 配置 `tls_cert` 和 `tls_key` 后原生提供 HTTPS/WSS。连接使用私有 CA 的 Hub 时，可在引导或设置中选择 CA PEM 文件。证书需匹配连接地址。
+- 桌面通过 `GET /api/events` 接收集群变化，并通过 `GET /api/jobs/{id}/stream` 查看选中运行中任务的实时日志。SSE 在线时降低轮询频率，断线后退避重连，期间由轮询继续刷新状态。
+- 「任务」支持提交多 Agent 的顺序接力（Relay）和并行对比（Fanout）工作流、查看各阶段及打开「路由与触发」面板。「设备」提供 Watchdog 告警、节点令牌和 SSH 云主机管理。待确认告警会联动托盘黄标。
+- 「插件与接入」可检查运行环境、备份并写入 Antigravity、Codex、Claude Code、Gemini CLI 或 Cursor 配置及测试连接。「设置」支持浅色、深色与跟随系统主题、登录启动、关闭到托盘和导出脱敏诊断。托盘驻留期间，托管的 Hub 和 Worker 继续运行。
 - 桌面可执行文件支持 `--mcp` 模式，可用 `--config` 指定内核配置路径。stdio 模式跳过窗口、托盘和单实例锁，可与桌面窗口并行。
 
 桌面端使用 Go 1.27.4 工具链。从仓库根目录运行 [PowerShell 构建脚本](scripts/build-desktop.ps1) 或 [Bash 构建脚本](scripts/build-desktop.sh)。
@@ -162,6 +165,7 @@ banyan ssh settings --clear-mirror
 | 插件 | 适用 preset | 依赖与说明 |
 | --- | --- | --- |
 | `playwright` | `win-runner` | Node.js 的 `npx`、Microsoft Edge。预设使用 Edge 执行浏览器自动化。 |
+| `chrome-devtools` | `win-runner`、`linux-server` | Node.js 的 `npx`、Chrome。`linux-server` 默认启用 `--headless`。 |
 | `windows-gui` | `win-runner` | `uvx`、已登录且解锁的 Windows 桌面。 |
 | `mobile-adb` | `win-runner` | Node.js 的 `npx`、ADB 和已授权的 Android 设备。 |
 | `ego-lite` | `win-runner` | 已安装 Ego Lite。Worker 从 `PATH` 查找 `ego-browser`，也可通过 `BANYAN_EGO_BROWSER_BIN` 指定路径。 |
@@ -260,8 +264,10 @@ BANYAN_TOKEN = "替换为主机AdminToken"
 
 - `run_agent_workflow` 接收 `mode`、`repo_path` 和 `stages`。每步指定 `agent`，可覆盖工作流的 `prompt`，并指定模型和节点筛选条件。`relay` 按顺序传递 Git 改动，默认附上前一步摘要并在失败时停止。`fanout` 从同一快照并行执行，返回各分支结果以及多个分支都修改过的 `file_overlaps`。`max_parallel` 默认为阶段数，上限为 16。
 - 设置 `async: true` 可立即取得 `workflow_id`，再通过 `job_inspect` 的 `wait_sec` 等待结果。工作流的所有任务共享一个会话，可通过 `session_id` 指定。
+- Hub 在启动及定期 GC 时按 `job_retention_days` 和 `max_stored_jobs` 清理终态工作流记录。
 - Hub 的 `watchdog` 默认启用 `alert` 模式，`scan_interval_sec` 默认为 15 秒。`stall_timeout_sec`、`dispatch_timeout_sec` 和 `offline_grace_sec` 分别默认为 300、45 和 60 秒。`repeat_error_threshold` 默认是同一错误重复 5 次。用 `enabled: false` 停止定期扫描。可将 `action` 设置为 `cancel` 或 `retry`，重试受 `max_retries` 限制，每条任务链默认重试一次。
 - `watchdog_inspect` 默认读取状态和告警。传入 `scan: true` 立即扫描，或传入 `ack_alert_id` 确认告警。可同时传入 `action: "cancel"` 或 `action: "retry"` 干预对应任务。重试适用于 Hub 内存中仍保留提交参数的命令和远程 Agent 任务。
+- Watchdog 将告警及其确认状态写入 `data_dir/watchdog/alerts.json`，Hub 重启后会恢复这些记录。
 
 ### 常驻路由器
 
@@ -306,6 +312,9 @@ Hub 计算文件和补丁的 SHA-256，Worker 写入前复核。调用方可用 
 | `doctor` | 检查配置、运行环境与 Hub 连通性。 |
 | `service` | 生成、安装或卸载后台服务定义。 |
 | `ssh` | 测试、添加和管理 SSH 云主机及默认下载镜像。 |
+| `token` | 用 `list`、`issue`、`revoke` 列出、签发或轮换、吊销节点令牌。 |
+| `watchdog` | 用 `status`、`scan`、`ack` 查看健康状态、立即扫描或确认告警。 |
+| `router` | 用 `status`、`threads`、`thread`、`thread-state`、`triggers`、`emit` 查看路由、管理线程和处理触发。 |
 | `plugin ego-lite` | 启动内置 Ego Lite MCP stdio 插件，由 Worker 按需调用。 |
 
 运行 `.\bin\banyan.exe --help` 查看入口，运行 `.\bin\banyan.exe worker --help` 等命令查看参数。插件入口由 `.\bin\banyan.exe plugin --help` 列出。
@@ -321,7 +330,32 @@ Hub 计算文件和补丁的 SHA-256，Worker 写入前复核。调用方可用 
 .\bin\banyan.exe doctor --json
 ```
 
-`doctor` 检查运行时、配置、交互桌面、Git、Codex、已启用插件的命令和 Hub 连通性，输出会脱敏 Token。它接受 `--config`、`--hub-url`、`--token` 和 `--tls-ca`；Hub 连通性检查使用 Admin Token。
+`doctor` 检查运行时、配置、交互桌面、Git、Codex、可选 Agent CLI、已启用插件的命令和 Hub 连通性，输出会脱敏 Token。它接受 `--config`、`--hub-url`、`--token` 和 `--tls-ca`，Hub 连通性检查使用 Admin Token。
+
+- `tls` 检查 Hub 证书与私钥是否成对且可加载、证书有效期，以及自定义 CA PEM 能否加载。证书距过期 30 天以内时发出警告。
+- `watchdog` 校验扫描间隔、超时、离线宽限、重复错误阈值、重试次数和处理动作。
+- `router` 校验规则名称、正则、提示模板、工作流模式和时间参数，并提示仓库目录或语义过滤配置缺失。
+
+### 节点令牌、Watchdog 与 Router
+
+这些命令使用 Hub Admin Token。支持 `--config`、`--hub-url`、`--token`、`--tls-ca` 和 `--json`，连接参数可由对应环境变量或配置文件提供。
+
+```bash
+banyan token list
+banyan token issue --node-id build-runner
+banyan token revoke --node-id build-runner
+banyan watchdog status
+banyan watchdog scan
+banyan watchdog ack --id '<告警 ID>'
+banyan router status
+banyan router threads --status active
+banyan router thread --ref '<线程标识>'
+banyan router thread-state --ref '<线程标识>' --status paused
+banyan router triggers --limit 20
+banyan router emit --source custom --event manual.check --body '检查构建状态'
+```
+
+`token issue` 仅在该次输出显示新令牌明文。同一节点再次签发会轮换令牌，`token revoke` 会使动态令牌失效。`watchdog ack` 可额外传 `--action cancel` 或 `--action retry` 干预任务。`router thread-state` 接受 `active`、`paused`、`closed`，`router emit` 匹配规则时会派发真实任务。
 
 ### 后台服务与开机自启
 
@@ -355,8 +389,9 @@ Hub 同时提供证书和私钥即启用 HTTPS/WSS。替换下例主机地址和
 
 ### 分层鉴权与单节点 Worker Token
 
-- **Admin Token** 可访问 `/api/*`，包括 Web 面板、MCP、任务及令牌管理，也可接入 `/ws/worker`。配对兑换是 API 鉴权的例外，可用一次性配对码访问 `POST /api/pair/claim`，当前兑换的是 Hub Admin Token。
-- **Worker Token** 仅用于 `/ws/worker`，注册时校验绑定的 `node_id`。静态 Token 在 Hub 的 `worker_tokens` 中按 `node_id` 配置，例如 `{"worker_tokens":{"win-runner-02":"替换为节点Token"}}`。Worker 将自己的 Token 配入 `token`。
+- **Admin Token** 可访问 Web 面板、MCP、任务及令牌管理等控制 API，也可接入 `/ws/worker`。
+- **Worker Token** 可接入 `/ws/worker`，注册时校验绑定的 `node_id`。调用 `GET /api/worker/self` 可获取主机名称、全局暂停状态、绑定节点 ID 及该节点已知的状态。静态 Token 在 Hub 的 `worker_tokens` 中按 `node_id` 配置，例如 `{"worker_tokens":{"win-runner-02":"替换为节点Token"}}`。Worker 将自己的 Token 配入 `token`，桌面副机使用这类凭据时进入受限视图。
+- **按角色配对**由管理员调用 `POST /api/pair/create` 发放限定 `scope` 的一次性配对码，设备通过 `POST /api/pair/claim` 提交 `code` 和所需权限。兑换可仅凭配对码调用。选 `worker` 时签发绑定到单个 `node_id` 的 Worker Token，可在兑换时指定节点 ID，省略时由 Hub 分配。选 `admin` 时需要具有控制权限的配对码，并返回现有 Admin Token。控制端配对码也可按 `worker` 兑换。API 发码省略 `scope` 时沿用 `admin` 默认值，桌面发码默认选择 `worker`。
 - **动态签发**仅在 Hub 的 `data_dir/tokens.json` 落盘 SHA-256 哈希及节点、时间元数据，明文仅在签发响应中返回。吊销或轮换即时断开使用旧 Token 的连接。静态 Token 由配置文件管理。
 - Bearer 鉴权按来源 IP 计数，累计 20 次失败后锁定 60 秒并返回 `429`，成功鉴权会清零。配对码另有限流。
 
@@ -392,11 +427,13 @@ Hub 同时提供证书和私钥即启用 HTTPS/WSS。替换下例主机地址和
 <details>
 <summary>核心 HTTP API 速查</summary>
 
-下表均需 Admin Token。
+除标明 Worker Token 或 Webhook 签名的入口外，下表使用 Admin Token。
 
 | 方法与路径 | 用途 |
 | --- | --- |
 | `GET /api/status` | 读取节点、暂停状态和累计任务统计。 |
+| `GET /api/worker/self` | Worker Token 可读取绑定节点及主机暂停状态。 |
+| `GET /api/events` | SSE 集群事件流，包含节点、任务、工作流、Watchdog 和路由事件。 |
 | `GET /api/jobs` | 按 `node_id`、`status`、`session_id` 筛选。`offset` 从 0 起，`limit` 为 1–500，响应头 `X-Total-Count` 给出筛选后的总数。 |
 | `GET /api/jobs/{id}/wait` | 事件驱动等待终态。`timeout_sec` 默认 30 秒，可设 1–120 秒。终态返回 `200`，等待超时返回 `202` 和当前记录。 |
 | `GET /api/jobs/{id}/stream` | SSE 实时流，包含 `status`、`log`、`done` 事件。 |
@@ -404,6 +441,13 @@ Hub 同时提供证书和私钥即启用 HTTPS/WSS。替换下例主机地址和
 | `GET /api/artifacts/{nodeID}/{artifactID}` | 文本分页，`offset` 从 1 起，`limit` 最多 200 行，可用 `tail` 或 `grep`。 |
 | `GET /api/artifacts/{nodeID}/{artifactID}/raw` | 获取原始文本或图片，最大 16 MiB。 |
 | `GET /api/tokens`、`POST /api/tokens`、`DELETE /api/tokens/{nodeID}` | 列出、签发或轮换、吊销 Worker Token。 |
+| `GET /api/workflows`、`POST /api/workflows` | 列出或提交 Agent 工作流。列表支持按会话、状态和模式筛选。 |
+| `GET /api/workflows/{id}`、`GET /api/workflows/{id}/wait`、`POST /api/workflows/{id}/cancel` | 查看详情、等待终态或取消工作流。 |
+| `GET /api/watchdog`、`POST /api/watchdog/scan`、`POST /api/watchdog/alerts/{id}/ack` | 查看健康与告警、立即扫描、确认告警或干预任务。 |
+| `GET /api/router`、`GET /api/router/threads`、`GET /api/router/thread?ref=…` | 查看路由统计、线程列表和指定线程详情。 |
+| `POST /api/router/thread/state` | 按 `thread_ref` 和 `status` 暂停、恢复或关闭线程。 |
+| `GET /api/triggers`、`POST /api/triggers` | 查询触发历史或投递事件。 |
+| `POST /api/triggers/github`、`POST /api/triggers/im` | 接收 GitHub 或 IM Webhook，接受对应的 HMAC 签名或 Admin Token。 |
 
 </details>
 
