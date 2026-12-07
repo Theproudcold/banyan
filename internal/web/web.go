@@ -2,13 +2,57 @@
 package web
 
 import (
-	_ "embed"
+	"embed"
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 )
 
-//go:embed static/index.html
-var dashboard []byte
+//go:embed static/index.html static/styles.css static/js/*.js
+var assets embed.FS
+
+var dashboard = assembleDashboard()
+
+func assembleDashboard() []byte {
+	const (
+		cssPlaceholder = "/*__BANYAN_CSS__*/"
+		jsPlaceholder  = "/*__BANYAN_JS__*/"
+	)
+	read := func(path string) string {
+		source, err := assets.ReadFile(path)
+		if err != nil {
+			panic(fmt.Errorf("load dashboard asset %s: %w", path, err))
+		}
+		return string(source)
+	}
+
+	template := read("static/index.html")
+	for _, placeholder := range []string{cssPlaceholder, jsPlaceholder} {
+		if strings.Count(template, placeholder) != 1 {
+			panic(fmt.Sprintf("dashboard template must contain exactly one %s", placeholder))
+		}
+	}
+
+	var script strings.Builder
+	script.WriteString("(() => {\n")
+	// Core defines the shared scope. Boot binds events after all modules are initialized.
+	for _, module := range []string{"core", "nodes", "jobs", "ssh", "cluster", "boot"} {
+		source := read("static/js/" + module + ".js")
+		script.WriteString(source)
+		if !strings.HasSuffix(source, "\n") {
+			script.WriteByte('\n')
+		}
+	}
+	script.WriteString("})();")
+
+	styles := strings.TrimRight(read("static/styles.css"), "\r\n")
+	html := strings.NewReplacer(cssPlaceholder, styles, jsPlaceholder, script.String()).Replace(template)
+	if strings.Contains(html, "/*__BANYAN_") {
+		panic("dashboard contains an unexpanded asset placeholder")
+	}
+	return []byte(html)
+}
 
 func Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

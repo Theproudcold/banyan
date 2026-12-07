@@ -1,11 +1,14 @@
 package web_test
 
 import (
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -74,7 +77,7 @@ func TestEmbeddedDashboard(t *testing.T) {
 		"Gemini CLI (~/.gemini/settings.json)", "Cursor (~/.cursor/mcp.json)", "Windows 副机", "Linux 服务器"}; !slices.Equal(labels, want) {
 		t.Fatalf("connect options = %q, want %q", labels, want)
 	}
-	for _, forbidden := range []string{"must-not-be-embedded", "<script src=", "<link href=", "innerHTML"} {
+	for _, forbidden := range []string{"must-not-be-embedded", "<script src=", "<link href=", "innerHTML", "outerHTML"} {
 		if strings.Contains(html, forbidden) {
 			t.Errorf("dashboard contains %q", forbidden)
 		}
@@ -83,6 +86,100 @@ func TestEmbeddedDashboard(t *testing.T) {
 	handler.ServeHTTP(head, httptest.NewRequest(http.MethodHead, "/", nil))
 	if head.Code != http.StatusOK || head.Body.Len() != 0 || head.Header().Get("Content-Length") != rr.Header().Get("Content-Length") {
 		t.Fatalf("dashboard HEAD returned %d, %d bytes", head.Code, head.Body.Len())
+	}
+}
+
+func TestEmbeddedDashboardOperationalPanels(t *testing.T) {
+	rr := httptest.NewRecorder()
+	web.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+	html := rr.Body.String()
+	for _, panel := range []struct {
+		name    string
+		markers []string
+	}{
+		{"watchdog", []string{
+			`id="open-watchdog"`, `id="watchdog-count"`, `id="watchdog-drawer"`, `id="watchdog-jobs"`, `id="watchdog-alerts"`,
+			"立即扫描", "确认告警", "取消任务", "重试任务", "卡死", "派发超时", "循环报错", "节点掉线",
+			"'/api/watchdog'", "watchdogPath + '/scan'", "watchdogPath + '/alerts/' + encodeURIComponent(id) + '/ack'",
+			"postJSON({action})", "watchdog.alert", "alert.sample_line", "alert.acknowledged", "snapshot.last_scan_at",
+		}},
+		{"workflows", []string{
+			`id="job-views"`, "单次任务", `id="workflow-box"`, `id="workflow-drawer"`, `id="workflow-stages"`,
+			"顺序接力 (relay)", "并行对比 (fanout)", "取消工作流", `id="file-overlaps"`, "workflow.file_overlaps",
+			"workflow.updated", "'/api/workflows'", "workflowPath + '/' + encodeURIComponent(id)",
+			"workflowPath + '/' + encodeURIComponent(id) + '/cancel'", "jobLink(stage.job_id", "stage.changed_files",
+		}},
+		{"router", []string{
+			`id="open-router"`, `id="router-drawer"`, `id="router-threads"`, `id="router-thread"`, `id="router-triggers"`,
+			"活跃线程", "触发历史", "发送测试触发", `name="source"`, `name="event_type"`, `name="repo"`,
+			`name="thread_ref"`, `name="title"`, `name="body"`, `id="trigger-result"`,
+			"'/api/router'", "routerPath + '/threads'", "routerPath + '/thread?'", "new URLSearchParams({ref: threadRef})",
+			"routerPath + '/thread/state'", "postJSON({thread_ref: ref, status})", "subject: fields.get('title')",
+			"'/api/triggers'", "api(triggerPath, {...postJSON(input)", "thread.updated", "event.startsWith('router.')", "event.startsWith('trigger.')",
+		}},
+		{"tokens", []string{
+			`id="open-tokens"`, `id="token-modal"`, `id="token-list"`, `name="node_id"`, `id="token-issued"`, `id="token-value"`,
+			"来自配置文件", "动态签发", "明文仅展示本次", "复制 Token", "复制初始化命令", "吊销并断开",
+			"'/api/tokens'", "postJSON({node_id: nodeID})", "tokenPath + '/' + encodeURIComponent(nodeID)", "method: 'DELETE'",
+			"info.source === 'config'", "info.source === 'store'", "info.created_at", "window.confirm(", " --node-id ",
+		}},
+	} {
+		t.Run(panel.name, func(t *testing.T) {
+			for _, marker := range panel.markers {
+				if !strings.Contains(html, marker) {
+					t.Errorf("dashboard missing %q", marker)
+				}
+			}
+		})
+	}
+}
+
+func TestEmbeddedDashboardAssetAssembly(t *testing.T) {
+	rr := httptest.NewRecorder()
+	web.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+	html := rr.Body.String()
+	if strings.Contains(html, "/*__BANYAN_") {
+		t.Error("dashboard contains an unexpanded asset placeholder")
+	}
+	if got, want := rr.Header().Get("Content-Length"), strconv.Itoa(len(html)); got != want {
+		t.Errorf("Content-Length = %q, want %q", got, want)
+	}
+
+	files := os.DirFS("static")
+	for _, asset := range []struct {
+		tag  string
+		glob string
+	}{
+		{"style", "styles.css"},
+		{"script", "js/*.js"},
+	} {
+		t.Run(asset.tag, func(t *testing.T) {
+			open, close := "<"+asset.tag+">", "</"+asset.tag+">"
+			if strings.Count(html, open) != 1 || strings.Count(html, close) != 1 {
+				t.Fatalf("dashboard must contain a single inline %s block", asset.tag)
+			}
+			_, body, _ := strings.Cut(html, open)
+			body, _, _ = strings.Cut(body, close)
+
+			paths, err := fs.Glob(files, asset.glob)
+			if err != nil || len(paths) == 0 {
+				t.Fatalf("find %s sources: %v (found %d)", asset.tag, err, len(paths))
+			}
+			for _, path := range paths {
+				source, err := fs.ReadFile(files, path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, forbidden := range []string{"innerHTML", "outerHTML"} {
+					if strings.Contains(string(source), forbidden) {
+						t.Errorf("%s contains %q", path, forbidden)
+					}
+				}
+				if !strings.Contains(body, strings.TrimSpace(string(source))) {
+					t.Errorf("%s is missing from the inline %s block", path, asset.tag)
+				}
+			}
+		})
 	}
 }
 
@@ -132,6 +229,21 @@ func TestHubMountsPublicDashboardWithBearerAPIs(t *testing.T) {
 		{http.MethodGet, "/api/ssh-hosts", cfg.Token, http.StatusOK},
 		{http.MethodGet, "/api/ssh-hosts/settings", cfg.Token, http.StatusOK},
 		{http.MethodPut, "/api/ssh-hosts/settings", "", http.StatusUnauthorized},
+		{http.MethodGet, "/api/watchdog", cfg.Token, http.StatusOK},
+		{http.MethodPost, "/api/watchdog/scan", cfg.Token, http.StatusOK},
+		{http.MethodPost, "/api/watchdog/alerts/missing/ack", cfg.Token, http.StatusNotFound},
+		{http.MethodGet, "/api/workflows", cfg.Token, http.StatusOK},
+		{http.MethodGet, "/api/workflows/missing", cfg.Token, http.StatusNotFound},
+		{http.MethodPost, "/api/workflows/missing/cancel", cfg.Token, http.StatusNotFound},
+		{http.MethodGet, "/api/router", cfg.Token, http.StatusOK},
+		{http.MethodGet, "/api/router/threads", cfg.Token, http.StatusOK},
+		{http.MethodGet, "/api/router/thread?ref=missing", cfg.Token, http.StatusNotFound},
+		{http.MethodPost, "/api/router/thread/state", "", http.StatusUnauthorized},
+		{http.MethodGet, "/api/triggers", cfg.Token, http.StatusOK},
+		{http.MethodPost, "/api/triggers", "", http.StatusUnauthorized},
+		{http.MethodGet, "/api/tokens", cfg.Token, http.StatusOK},
+		{http.MethodPost, "/api/tokens", "", http.StatusUnauthorized},
+		{http.MethodDelete, "/api/tokens/missing", cfg.Token, http.StatusNotFound},
 	} {
 		t.Run(tt.path, func(t *testing.T) {
 			req := httptest.NewRequest(tt.method, tt.path, nil)
