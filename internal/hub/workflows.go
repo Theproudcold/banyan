@@ -103,6 +103,44 @@ func (store *workflowStore) save(record protocol.WorkflowRecord) error {
 	return atomicfile.WritePrivate(filepath.Join(store.dir, record.WorkflowID+".json"), append(raw, '\n'))
 }
 
+// Prune removes terminal workflows past the age or count limit.
+func (store *workflowStore) Prune(now time.Time, maxAge time.Duration, maxTerminal int) (int, error) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	var terminal []protocol.WorkflowRecord
+	for _, state := range store.entries {
+		if record := state.snapshot(); record.Terminal() {
+			terminal = append(terminal, record)
+		}
+	}
+	slices.SortFunc(terminal, func(a, b protocol.WorkflowRecord) int {
+		if order := workflowRetentionTime(b).Compare(workflowRetentionTime(a)); order != 0 {
+			return order
+		}
+		return strings.Compare(a.WorkflowID, b.WorkflowID)
+	})
+	removed := 0
+	for i, record := range terminal {
+		if (maxAge <= 0 || now.Sub(workflowRetentionTime(record)) <= maxAge) && (maxTerminal <= 0 || i < maxTerminal) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(store.dir, record.WorkflowID+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return removed, fmt.Errorf("remove workflow %s: %w", record.WorkflowID, err)
+		}
+		delete(store.entries, record.WorkflowID)
+		removed++
+	}
+	return removed, nil
+}
+
+func workflowRetentionTime(record protocol.WorkflowRecord) time.Time {
+	if record.UpdatedAt.IsZero() {
+		return record.CreatedAt
+	}
+	return record.UpdatedAt
+}
+
 func (store *workflowStore) close() {
 	store.mu.Lock()
 	store.cancel()

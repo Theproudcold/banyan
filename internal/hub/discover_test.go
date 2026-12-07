@@ -50,6 +50,26 @@ func TestDiscoveryResponderIgnoresInvalidPackets(t *testing.T) {
 	probeDiscoveryResponder(t, client)
 }
 
+func TestDiscoveryResponderAdvertisesHTTPS(t *testing.T) {
+	responder, err := StartDiscoveryResponderWithTLS("127.0.0.1:0", "TLS Hub", 17788, true, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer responder.Close()
+	conn, err := net.DialUDP("udp4", nil, responder.Addr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var response DiscoverResponse
+	if err := json.Unmarshal(probeDiscoveryResponder(t, conn), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.TLS || response.address("127.0.0.1") != "https://127.0.0.1:17788" {
+		t.Fatalf("unexpected TLS discovery response: %+v", response)
+	}
+}
+
 func newDiscoveryTestClient(t *testing.T, onlineCount func() int) *net.UDPConn {
 	t.Helper()
 	responder, err := StartDiscoveryResponder("127.0.0.1:0", "工作室", 17788, onlineCount, nil)

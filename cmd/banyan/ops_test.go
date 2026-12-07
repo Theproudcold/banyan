@@ -38,7 +38,7 @@ func TestOpsVersion(t *testing.T) {
 		t.Fatalf("version JSON = %s (%v), want %+v", data, err, info)
 	}
 	help := string(opsCLI(t, "", nil, 0, "--help"))
-	for _, command := range []string{"init", "hub", "worker", "status", "mcp", "plugin ego-lite", "version", "doctor", "service"} {
+	for _, command := range []string{"init", "hub", "worker", "status", "mcp", "plugin ego-lite", "version", "doctor", "service", "token", "watchdog", "router"} {
 		if !strings.Contains(help, command) {
 			t.Errorf("help is missing %q: %s", command, help)
 		}
@@ -329,7 +329,7 @@ func opsChecks(t *testing.T, data []byte, tokens ...string) map[string]doctorChe
 		}
 		byName[check.Name] = check
 	}
-	want := []string{"runtime", "config", "desktop", "git", "codex", "agents", "plugins", "hub"}
+	want := []string{"runtime", "config", "desktop", "git", "codex", "agents", "plugins", "hub", "tls", "watchdog", "router"}
 	if len(byName) != len(want) {
 		t.Fatalf("got %d doctor checks, want %d: %s", len(byName), len(want), data)
 	}

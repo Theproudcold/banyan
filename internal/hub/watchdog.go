@@ -7,12 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"banyan/internal/atomicfile"
 	"banyan/internal/config"
 	"banyan/internal/gitsync"
 	"banyan/internal/protocol"
@@ -28,16 +33,19 @@ const (
 type watchdogKey struct{ jobID, kind string }
 
 type watchdogState struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	control chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
+	control   chan struct{}
+	path      string
+	persistMu sync.Mutex
 
 	// Hub.mu protects status, alerts, and retry descriptors.
-	status     protocol.WatchdogStatus
-	alerts     map[watchdogKey]protocol.WatchdogAlert
-	activeKeys map[watchdogKey]struct{}
-	retries    map[string]retrySpec
-	retryBytes int
+	status      protocol.WatchdogStatus
+	alerts      map[watchdogKey]protocol.WatchdogAlert
+	alertsDirty bool
+	activeKeys  map[watchdogKey]struct{}
+	retries     map[string]retrySpec
+	retryBytes  int
 }
 
 type retrySpec struct {
@@ -86,6 +94,95 @@ func newWatchdog(cfg config.WatchdogConfig) (*watchdogState, error) {
 	}, nil
 }
 
+func openWatchdog(dataDir string, cfg config.WatchdogConfig) (*watchdogState, error) {
+	watchdog, err := newWatchdog(cfg)
+	if err != nil {
+		return nil, err
+	}
+	watchdog.path = filepath.Join(dataDir, "watchdog", "alerts.json")
+	raw, err := os.ReadFile(watchdog.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return watchdog, nil
+	}
+	var alerts []protocol.WatchdogAlert
+	if err == nil {
+		err = json.Unmarshal(raw, &alerts)
+	}
+	if err != nil {
+		watchdog.cancel()
+		return nil, fmt.Errorf("load watchdog alerts: %w", err)
+	}
+	slices.SortFunc(alerts, compareWatchdogAlerts)
+	seenIDs := make(map[string]struct{})
+	for _, alert := range alerts {
+		if !validStoredWatchdogAlert(alert) {
+			continue
+		}
+		key := watchdogKey{alert.JobID, alert.Kind}
+		_, duplicateKey := watchdog.alerts[key]
+		_, duplicateID := seenIDs[alert.AlertID]
+		if duplicateKey || duplicateID {
+			continue
+		}
+		watchdog.alerts[key] = alert
+		seenIDs[alert.AlertID] = struct{}{}
+		if len(watchdog.alerts) == maxWatchdogAlerts {
+			break
+		}
+	}
+	return watchdog, nil
+}
+
+func validStoredWatchdogAlert(alert protocol.WatchdogAlert) bool {
+	if !protocol.ValidJobID(alert.AlertID) || !protocol.ValidJobID(alert.JobID) ||
+		alert.DetectedAt.IsZero() || alert.UpdatedAt.IsZero() ||
+		(alert.ReplacementJobID != "" && !protocol.ValidJobID(alert.ReplacementJobID)) {
+		return false
+	}
+	switch alert.ActionTaken {
+	case protocol.WatchdogActionAlert, protocol.WatchdogActionCancel, protocol.WatchdogActionRetry:
+	default:
+		return false
+	}
+	switch alert.Kind {
+	case protocol.WatchdogDispatchTimeout, protocol.WatchdogStalled, protocol.WatchdogNodeOffline, protocol.WatchdogErrorLoop:
+		return true
+	default:
+		return false
+	}
+}
+
+func (hub *Hub) persistWatchdogAlerts() error {
+	watchdog := hub.watchdog
+	watchdog.persistMu.Lock()
+	defer watchdog.persistMu.Unlock()
+	hub.mu.Lock()
+	if !watchdog.alertsDirty {
+		hub.mu.Unlock()
+		return nil
+	}
+	alerts := slices.Collect(maps.Values(watchdog.alerts))
+	watchdog.alertsDirty = false
+	hub.mu.Unlock()
+
+	slices.SortFunc(alerts, compareWatchdogAlerts)
+	err := os.MkdirAll(filepath.Dir(watchdog.path), 0o700)
+	if err == nil {
+		var raw []byte
+		raw, err = json.Marshal(alerts)
+		if err == nil {
+			err = atomicfile.WritePrivate(watchdog.path, append(raw, '\n'))
+		}
+	}
+	if err != nil {
+		hub.mu.Lock()
+		watchdog.alertsDirty = true
+		hub.mu.Unlock()
+		return fmt.Errorf("persist watchdog alerts: %w", err)
+	}
+	return nil
+}
+
 func (hub *Hub) runWatchdog() {
 	defer close(hub.watchdogDone)
 	watchdog := hub.watchdog
@@ -96,7 +193,9 @@ func (hub *Hub) runWatchdog() {
 		case <-watchdog.ctx.Done():
 			return
 		case <-ticker.C:
-			_ = hub.scanWatchdog(watchdog.ctx)
+			if err := hub.scanWatchdog(watchdog.ctx); err != nil && watchdog.ctx.Err() == nil {
+				hub.logger.Printf("watchdog scan failed: %v", err)
+			}
 		}
 	}
 }
@@ -133,6 +232,9 @@ func (hub *Hub) stopWatchdog() {
 	<-hub.watchdogDone
 	watchdog.control <- struct{}{}
 	<-watchdog.control
+	if err := hub.persistWatchdogAlerts(); err != nil {
+		hub.logger.Print(err)
+	}
 }
 
 func (hub *Hub) rememberRetryLocked(job protocol.JobRecord, session sessionInput, spec retrySpec) {
@@ -282,13 +384,16 @@ func repeatedWatchdogError(tail string) (string, int) {
 	return clipWorkflowText(protocol.CleanSessionText(sample, 256), 256), highest
 }
 
-func (hub *Hub) scanWatchdog(ctx context.Context) error {
+func (hub *Hub) scanWatchdog(ctx context.Context) (scanErr error) {
 	watchdog := hub.watchdog
 	ctx, leave, err := watchdog.enter(ctx)
 	if err != nil {
 		return err
 	}
 	defer leave()
+	defer func() {
+		scanErr = errors.Join(scanErr, hub.persistWatchdogAlerts())
+	}()
 
 	hub.mu.Lock()
 	now := hub.now().UTC()
@@ -358,6 +463,7 @@ func (hub *Hub) recordWatchdogAlert(now time.Time, job protocol.JobRecord, agent
 	}
 	alert.UpdatedAt, alert.Detail, alert.SampleLine = now, anomaly.detail, anomaly.sample
 	alerts[key] = alert
+	watchdog.alertsDirty = true
 	if !exists {
 		hub.publishEventLocked(protocol.ClusterEvent{
 			Type: "watchdog.alert", AlertID: alert.AlertID, JobID: job.JobID, NodeID: job.NodeID,
@@ -406,6 +512,7 @@ func (hub *Hub) updateWatchdogAlert(key watchdogKey, ack bool, taken, replacemen
 		alert.Detail += "; " + actionErr.Error()
 	}
 	hub.watchdog.alerts[key] = alert
+	hub.watchdog.alertsDirty = true
 	return alert
 }
 
@@ -648,6 +755,12 @@ func (hub *Hub) serveWatchdogAck(w http.ResponseWriter, r *http.Request) {
 		taken, replacement, err = hub.interveneWatchdog(ctx, key.jobID, action, true)
 	}
 	alert := hub.updateWatchdogAlert(key, true, taken, replacement, err)
+	persistErr := hub.persistWatchdogAlerts()
 	leave()
+	if persistErr != nil {
+		hub.logger.Print(persistErr)
+		writeError(w, http.StatusInternalServerError, "could not persist watchdog alert")
+		return
+	}
 	writeJSON(w, http.StatusOK, alert)
 }

@@ -91,11 +91,12 @@ type workerConnection struct {
 }
 
 type peer struct {
-	conn       transport.Conn
-	out        chan protocol.Envelope
-	done       chan struct{}
-	calls      map[string]chan protocol.Envelope
-	credential workerCredential
+	conn           transport.Conn
+	out            chan protocol.Envelope
+	done           chan struct{}
+	calls          map[string]chan protocol.Envelope
+	credential     workerCredential
+	configRevision uint64 // Guarded by hub.mu and scoped to this registration.
 }
 
 type authAttempt struct {
@@ -108,6 +109,13 @@ type Status struct {
 	GlobalPaused bool                `json:"global_paused"`
 	Nodes        []protocol.NodeInfo `json:"nodes"`
 	Stats        JobStats            `json:"stats"`
+}
+
+type WorkerSelf struct {
+	HubName      string             `json:"hub_name"`
+	GlobalPaused bool               `json:"global_paused"`
+	NodeID       string             `json:"node_id"`
+	Node         *protocol.NodeInfo `json:"node"`
 }
 
 type Option func(*Hub)
@@ -127,7 +135,7 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	if cfg.JobRetentionDays < 0 || cfg.MaxStoredJobs < 0 {
 		return nil, errors.New("job_retention_days and max_stored_jobs must be non-negative")
 	}
-	watchdog, err := newWatchdog(cfg.Watchdog)
+	watchdog, err := openWatchdog(cfg.DataDir, cfg.Watchdog)
 	if err != nil {
 		return nil, err
 	}
@@ -156,6 +164,11 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if !started {
+			workflows.close()
+		}
+	}()
 	hub := &Hub{
 		token: adminDigest, store: store, tokens: tokens, workflows: workflows, router: router,
 		rawToken: cfg.Token, hubName: pairHubName(cfg),
@@ -185,8 +198,12 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	}
 	maxAge := config.RetentionAge(cmp.Or(cfg.JobRetentionDays, 30))
 	maxTerminal := cmp.Or(cfg.MaxStoredJobs, 1000)
-	if err := hub.pruneJobs(time.Now(), maxAge, maxTerminal); err != nil {
+	now := time.Now()
+	if err := hub.pruneJobs(now, maxAge, maxTerminal); err != nil {
 		return nil, fmt.Errorf("prune stored jobs: %w", err)
+	}
+	if err := hub.pruneWorkflows(now, maxAge, maxTerminal); err != nil {
+		return nil, fmt.Errorf("prune stored workflows: %w", err)
 	}
 	hub.sshHosts, err = sshhost.New(cfg, hub)
 	if err != nil {
@@ -195,6 +212,7 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	mux := http.NewServeMux()
 	mux.Handle("GET /{$}", web.Handler())
 	mux.HandleFunc("/ws/worker", hub.authWorker)
+	mux.HandleFunc("GET /api/worker/self", hub.serveWorkerSelf)
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/status", hub.serveStatus)
 	hub.registerSSHHostRoutes(api)
@@ -210,6 +228,8 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	mux.HandleFunc("POST /api/triggers/im", hub.authenticateWebhook(
 		cfg.Router.IMWebhookSecret, "X-Banyan-Signature-256", hub.serveIMTrigger))
 	api.HandleFunc("POST /api/nodes/{id}/refresh", hub.serveRefreshNode)
+	api.HandleFunc("GET /api/nodes/{id}/config", hub.serveGetNodeConfig)
+	api.HandleFunc("PUT /api/nodes/{id}/config", hub.serveUpdateNodeConfig)
 	api.HandleFunc("GET /api/jobs", hub.serveJobs)
 	api.HandleFunc("GET /api/jobs/{id}", hub.serveJob)
 	api.HandleFunc("GET /api/jobs/{id}/wait", hub.serveJobWait)
@@ -275,6 +295,14 @@ func (hub *Hub) pruneJobs(now time.Time, maxAge time.Duration, maxTerminal int) 
 	return err
 }
 
+func (hub *Hub) pruneWorkflows(now time.Time, maxAge time.Duration, maxTerminal int) error {
+	pruned, err := hub.workflows.Prune(now, maxAge, maxTerminal)
+	if pruned > 0 {
+		hub.logger.Printf("pruned %d stored workflows", pruned)
+	}
+	return err
+}
+
 func (hub *Hub) runJobGC(maxAge time.Duration, maxTerminal int) {
 	defer close(hub.gcDone)
 	ticker := time.NewTicker(time.Hour)
@@ -293,6 +321,9 @@ func (hub *Hub) runJobGC(maxAge time.Duration, maxTerminal int) {
 			hub.mu.Unlock()
 			if err := hub.pruneJobs(now, maxAge, maxTerminal); err != nil {
 				hub.logger.Printf("could not prune stored jobs: %v", err)
+			}
+			if err := hub.pruneWorkflows(now, maxAge, maxTerminal); err != nil {
+				hub.logger.Printf("could not prune stored workflows: %v", err)
 			}
 		}
 	}
@@ -403,6 +434,10 @@ func (hub *Hub) authenticate(w http.ResponseWriter, r *http.Request, allowWorker
 	}
 	digest := sha256.Sum256([]byte(strings.TrimSpace(token)))
 	credential, status := hub.checkAuth(pairClientIP(r.RemoteAddr), digest, allowWorker)
+	if status == http.StatusUnauthorized && credential.nodeID != "" && isNodeConfigRequest(r) {
+		writeError(w, http.StatusForbidden, "node configuration requires an admin token")
+		return workerCredential{}, false
+	}
 	switch status {
 	case http.StatusOK:
 		return credential, true
@@ -432,11 +467,13 @@ func (hub *Hub) checkAuth(ip string, digest [sha256.Size]byte, allowWorker bool)
 		delete(hub.authAttempts, ip)
 		return workerCredential{}, http.StatusOK
 	}
-	if allowWorker {
-		if credential, ok := hub.tokens.match(digest); ok {
+	if credential, ok := hub.tokens.match(digest); ok {
+		if allowWorker {
 			delete(hub.authAttempts, ip)
 			return credential, http.StatusOK
 		}
+		// Valid worker credentials cannot consume the IP's authentication budget.
+		return credential, http.StatusUnauthorized
 	}
 	attempt.failures++
 	if attempt.failures >= authLimit {
@@ -819,7 +856,8 @@ func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) boo
 			hub.jobTelemetry[chunk.JobID] = telemetry
 			hub.jobLogLocked(chunk.JobID).append(chunk)
 		}
-	case protocol.SyncResult, protocol.ArtifactResult, protocol.PluginResult, protocol.FetchFilesResult, protocol.RefreshNodeResult, protocol.ProbeReadyResult:
+	case protocol.SyncResult, protocol.ArtifactResult, protocol.PluginResult, protocol.FetchFilesResult, protocol.RefreshNodeResult, protocol.ProbeReadyResult,
+		protocol.NodeConfigResult, protocol.UpdateNodeConfigResult:
 		if response := worker.calls[envelope.RequestID]; response != nil {
 			delete(worker.calls, envelope.RequestID)
 			response <- envelope
@@ -901,6 +939,27 @@ func (hub *Hub) Status() Status {
 		nodes[i].Paused = nodes[i].Paused || hub.globalPaused
 	}
 	return Status{HubName: hub.hubName, GlobalPaused: hub.globalPaused, Nodes: nodes, Stats: hub.store.Stats()}
+}
+
+func (hub *Hub) serveWorkerSelf(w http.ResponseWriter, r *http.Request) {
+	credential, ok := hub.authenticate(w, r, true)
+	if !ok {
+		return
+	}
+	hub.mu.Lock()
+	if !hub.tokens.accepts(credential) {
+		hub.mu.Unlock()
+		writeError(w, http.StatusUnauthorized, "valid bearer token required")
+		return
+	}
+	result := WorkerSelf{HubName: hub.hubName, GlobalPaused: hub.globalPaused, NodeID: credential.nodeID}
+	if node, exists := hub.nodes[credential.nodeID]; credential.nodeID != "" && exists {
+		node.Paused = node.Paused || hub.globalPaused
+		result.Node = &node
+	}
+	hub.mu.Unlock()
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, result)
 }
 
 // OnlineNodeCount returns the current number of connected workers.

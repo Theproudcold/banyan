@@ -41,7 +41,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprintln(os.Stdout, "Usage: banyan <init|hub|worker|status|ssh|mcp|version|doctor|service> [flags]\n       banyan plugin ego-lite")
+		fmt.Fprintln(os.Stdout, "Usage: banyan <init|hub|worker|status|ssh|token|watchdog|router|mcp|version|doctor|service> [flags]\n       banyan plugin ego-lite")
 		return nil
 	}
 	flags := flag.NewFlagSet("banyan "+args[0], flag.ContinueOnError)
@@ -66,6 +66,12 @@ func run(ctx context.Context, args []string) error {
 		return runService(ctx, args[1:], os.Stdout)
 	case "ssh":
 		return runSSH(ctx, args[1:], os.Stdin, os.Stdout, os.Stderr)
+	case "token":
+		return runToken(ctx, args[1:], os.Stdout, os.Stderr)
+	case "watchdog":
+		return runWatchdog(ctx, args[1:], os.Stdout, os.Stderr)
+	case "router":
+		return runRouter(ctx, args[1:], os.Stdout, os.Stderr)
 	case "plugin":
 		if len(args) == 2 && (args[1] == "-h" || args[1] == "--help") {
 			fmt.Fprintln(os.Stdout, "Usage: banyan plugin ego-lite")
@@ -85,6 +91,7 @@ func run(ctx context.Context, args []string) error {
 		token := flags.String("token", "", "shared bearer token (generated if omitted)")
 		nodeID := flags.String("node-id", "", "unique worker ID (defaults to hostname)")
 		nodeName := flags.String("node-name", "", "worker display name (defaults to hostname)")
+		tlsCA := flags.String("tls-ca", "", "custom TLS CA PEM path")
 		var plugins []string
 		flags.Func("plugins", "comma-separated plugin names (may be repeated)", func(value string) error {
 			for name := range strings.SplitSeq(value, ",") {
@@ -113,6 +120,7 @@ func run(ctx context.Context, args []string) error {
 		if *nodeName != "" {
 			cfg.NodeName = *nodeName
 		}
+		cfg.TLSCA = *tlsCA
 		if err := cfg.SaveNew(*out); err != nil {
 			return err
 		}
@@ -156,9 +164,7 @@ func run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		cfg.HubURL = cmp.Or(*address, os.Getenv("BANYAN_HUB_URL"), cfg.HubURL)
-		cfg.Token = cmp.Or(*token, os.Getenv("BANYAN_TOKEN"), cfg.Token)
-		cfg.TLSCA = cmp.Or(*tlsCA, os.Getenv("BANYAN_TLS_CA"), cfg.TLSCA)
+		applyHubConnection(&cfg, *address, *token, *tlsCA)
 		if args[0] == "status" {
 			return showStatus(ctx, cfg)
 		}
@@ -167,6 +173,7 @@ func run(ctx context.Context, args []string) error {
 			if err != nil {
 				return err
 			}
+			server.SetOffload(cfg.Offload)
 			if err := server.Serve(ctx, os.Stdin, os.Stdout); !errors.Is(err, context.Canceled) {
 				return err
 			}
@@ -183,7 +190,9 @@ func run(ctx context.Context, args []string) error {
 			}
 			return nil
 		}
-		node, err := worker.New(cfg, logger)
+		node, err := worker.New(cfg, logger, worker.WithConfigSaver(func(next config.Config) error {
+			return saveWorkerNodeConfig(*path, cfg, next)
+		}))
 		if err != nil {
 			return err
 		}
@@ -214,6 +223,12 @@ func load(path string) (config.Config, error) {
 	return cfg, err
 }
 
+func applyHubConnection(cfg *config.Config, address, token, tlsCA string) {
+	cfg.HubURL = cmp.Or(address, os.Getenv("BANYAN_HUB_URL"), cfg.HubURL)
+	cfg.Token = cmp.Or(token, os.Getenv("BANYAN_TOKEN"), cfg.Token)
+	cfg.TLSCA = cmp.Or(tlsCA, os.Getenv("BANYAN_TLS_CA"), cfg.TLSCA)
+}
+
 func runHub(ctx context.Context, cfg config.Config) error {
 	if err := tlsutil.ValidateServerPair(cfg.TLSCert, cfg.TLSKey); err != nil {
 		return err
@@ -230,7 +245,8 @@ func runHub(ctx context.Context, cfg config.Config) error {
 	}
 	defer listener.Close()
 	discoveryAddr := net.JoinHostPort("0.0.0.0", strconv.Itoa(hub.DiscoverPort))
-	responder, err := hub.StartDiscoveryResponder(discoveryAddr, mesh.HubName(), listener.Addr().(*net.TCPAddr).Port, mesh.OnlineNodeCount, logger)
+	responder, err := hub.StartDiscoveryResponderWithTLS(discoveryAddr, mesh.HubName(), listener.Addr().(*net.TCPAddr).Port,
+		cfg.TLSCert != "", mesh.OnlineNodeCount, logger)
 	if err != nil {
 		logger.Printf("warning: could not start LAN discovery: %v", err)
 	} else {

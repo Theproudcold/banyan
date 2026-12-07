@@ -43,7 +43,9 @@ func runDoctor(ctx context.Context, flags *flag.FlagSet, args []string, out io.W
 	}
 
 	cfg, err := config.Load(*path)
-	configToken := cfg.Token
+	secrets := []string{*token, os.Getenv("BANYAN_TOKEN"), cfg.Token,
+		cfg.Router.GitHubWebhookSecret, cfg.Router.IMWebhookSecret, os.Getenv(strings.TrimSpace(cfg.Router.LLMAPIKeyEnv))}
+	secrets = append(secrets, slices.Collect(maps.Values(cfg.WorkerTokens))...)
 	configCheck := doctorCheck{"config", "pass", "loaded " + *path}
 	switch {
 	case *path == defaultConfig && errors.Is(err, os.ErrNotExist):
@@ -52,10 +54,7 @@ func runDoctor(ctx context.Context, flags *flag.FlagSet, args []string, out io.W
 		configCheck.Status, configCheck.Detail = "fail", err.Error()
 		cfg = config.Defaults()
 	}
-	envToken := os.Getenv("BANYAN_TOKEN")
-	cfg.HubURL = cmp.Or(*address, os.Getenv("BANYAN_HUB_URL"), cfg.HubURL)
-	cfg.Token = cmp.Or(*token, envToken, cfg.Token)
-	cfg.TLSCA = cmp.Or(*tlsCA, os.Getenv("BANYAN_TLS_CA"), cfg.TLSCA)
+	applyHubConnection(&cfg, *address, *token, *tlsCA)
 
 	info := version.Current()
 	checks := []doctorCheck{
@@ -67,8 +66,11 @@ func runDoctor(ctx context.Context, flags *flag.FlagSet, args []string, out io.W
 		doctorAgents(cfg),
 		doctorPlugins(cfg.Plugins),
 		doctorHub(ctx, cfg),
+		doctorTLS(cfg, time.Now()),
+		doctorWatchdog(cfg.Watchdog),
+		doctorRouter(cfg.Router),
 	}
-	redact := doctorRedactor(*token, envToken, configToken)
+	redact := doctorRedactor(secrets...)
 	for i := range checks {
 		checks[i].Detail = redact.Replace(checks[i].Detail)
 	}
@@ -229,15 +231,18 @@ func doctorHub(ctx context.Context, cfg config.Config) doctorCheck {
 }
 
 func doctorRedactor(tokens ...string) *strings.Replacer {
-	var replacements []string
+	var matches []string
 	for _, token := range tokens {
 		if token == "" {
 			continue
 		}
 		quoted := strconv.Quote(token)
-		for _, value := range []string{url.PathEscape(token), url.QueryEscape(token), quoted[1 : len(quoted)-1], token} {
-			replacements = append(replacements, value, "[redacted]")
-		}
+		matches = append(matches, url.PathEscape(token), url.QueryEscape(token), quoted[1:len(quoted)-1], token)
+	}
+	slices.SortFunc(matches, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	replacements := make([]string, 0, 2*len(matches))
+	for _, value := range matches {
+		replacements = append(replacements, value, "[redacted]")
 	}
 	return strings.NewReplacer(replacements...)
 }

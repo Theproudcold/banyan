@@ -209,7 +209,9 @@ func TestRunJobCancelsRemoteJobDuringWait(t *testing.T) {
 }
 
 func TestStdioProtocolAndFixedCatalog(t *testing.T) {
-	server, err := New("http://127.0.0.1:7788", "fixture", nil)
+	remote := httptest.NewServer(http.NotFoundHandler())
+	defer remote.Close()
+	server, err := New(remote.URL, "fixture", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,9 +249,12 @@ func TestStdioProtocolAndFixedCatalog(t *testing.T) {
 	expectError(-32002)
 	init := next()
 	var initialization struct{ Instructions string }
+	if err := json.Unmarshal(init.Result, &initialization); err != nil {
+		t.Fatal(err)
+	}
+	base, _, hasPolicy := strings.Cut(initialization.Instructions, "\n\n## 分流策略")
 	if string(init.ID) != `"init"` || !bytes.Contains(init.Result, []byte("2025-11-25")) ||
-		json.Unmarshal(init.Result, &initialization) != nil || len(initialization.Instructions) < 1000 ||
-		len(initialization.Instructions) > 2000 || !strings.Contains(initialization.Instructions, "transfer_files") ||
+		!hasPolicy || len(base) < 1000 || len(base) > 2000 || !strings.Contains(initialization.Instructions, "transfer_files") ||
 		!strings.Contains(initialization.Instructions, "fetch_files") ||
 		!strings.Contains(initialization.Instructions, "cluster_status(refresh: true)") ||
 		!strings.Contains(initialization.Instructions, "run_remote_agent") || !strings.Contains(initialization.Instructions, "run_agent_workflow") ||
@@ -279,6 +284,188 @@ func TestStdioProtocolAndFixedCatalog(t *testing.T) {
 	expectError(-32600)
 	if err := decoder.Decode(new(protocol.RPCMessage)); err != io.EOF {
 		t.Fatalf("expected no notification response, got %v", err)
+	}
+}
+
+func TestInitializeOffloadInstructions(t *testing.T) {
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/status" || r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Errorf("unexpected status request: %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(hub.Status{Nodes: []protocol.NodeInfo{
+			{NodeID: "control", Role: protocol.Workstation, Online: true},
+			{NodeID: "worker-ready", Role: protocol.Runner, Online: true, Labels: map[string]string{"gui": "dedicated"},
+				Capabilities: []string{"docker", "gpu", "gui:dedicated", "agent:codex"},
+				Plugins:      []protocol.PluginSummary{{Name: "ego-lite"}}, Metrics: protocol.NodeMetrics{InteractiveDesktopOK: true}},
+			{NodeID: "worker-busy", Role: protocol.Server, Online: true, Metrics: protocol.NodeMetrics{ActiveJobs: 2}},
+			{NodeID: "worker-paused", Role: protocol.Runner, Online: true, Paused: true},
+			{NodeID: "worker-offline", Role: protocol.Runner},
+		}})
+	}))
+	defer remote.Close()
+
+	for _, test := range []struct {
+		name string
+		cfg  config.OffloadConfig
+		want []string
+	}{
+		{"auto", config.OffloadConfig{}, []string{"当前模式 `auto`", "默认调度策略 `auto`", "轻量 Shell — 留在主控本机"}},
+		{"manual", config.OffloadConfig{Mode: config.OffloadManual, DefaultStrategy: protocol.LeastLoaded,
+			CustomRules: "  用户确认后才在副机启动浏览器。  "},
+			[]string{"当前模式 `manual`", "默认调度策略 `least_loaded`", "仅在用户明确要求时", "用户自定义补充规则\n\n用户确认后才在副机启动浏览器。"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			gateway, err := New(remote.URL, "fixture", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gateway.SetOffload(test.cfg)
+			got := connect(t, gateway).initializeInstructions(t)
+			for _, want := range append(test.want,
+				`副机 "worker-ready" (runner, 空闲`, `"docker"`, `"gpu"`, `"agent:codex"`, `"ego-lite"`, "交互桌面可用",
+				`副机 "worker-busy" (server, 忙碌, 2 个运行任务)`, `副机 "worker-paused" (runner, 已暂停`,
+				`工作站 "control" (workstation`, "离线或暂停时，自动回退") {
+				if !strings.Contains(got, want) {
+					t.Errorf("instructions missing %q:\n%s", want, got)
+				}
+			}
+			if strings.Contains(got, "worker-offline") || strings.Count(got, `"gui:dedicated"`) != 1 {
+				t.Errorf("unexpected capability summary:\n%s", got)
+			}
+		})
+	}
+}
+
+func TestInitializeOffloadInstructionsWithoutHubStatus(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		code int
+		body string
+		wait time.Duration
+	}{
+		{name: "connection error"},
+		{name: "non-200 status", code: http.StatusAccepted, body: `{"nodes":[{"node_id":"unexpected","online":true,"role":"runner"}]}`},
+		{name: "invalid JSON", code: http.StatusOK, body: `{"nodes":`},
+		{name: "timeout", wait: statusProbeTimeout},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var diag bytes.Buffer
+				gateway, err := New("http://hub.test", "fixture", &diag)
+				if err != nil {
+					t.Fatal(err)
+				}
+				gateway.client.Transport = jobWaitTransport(func(r *http.Request) (*http.Response, error) {
+					if test.wait != 0 {
+						<-r.Context().Done()
+						return nil, r.Context().Err()
+					}
+					if test.code == 0 {
+						return nil, errors.New("hub unreachable")
+					}
+					return &http.Response{StatusCode: test.code, Body: io.NopCloser(strings.NewReader(test.body))}, nil
+				})
+				client := connect(t, gateway)
+				start := time.Now()
+				got := client.initializeInstructions(t)
+				if elapsed := time.Since(start); elapsed != test.wait || elapsed > 2*time.Second {
+					t.Errorf("initialize took %s, want %s", elapsed, test.wait)
+				}
+				if !strings.Contains(got, "当前模式 `auto`") || !strings.Contains(got, "自动回退") || strings.Contains(got, "握手快照") {
+					t.Errorf("unexpected fallback instructions:\n%s", got)
+				}
+				if diag.Len() != 0 {
+					t.Errorf("status failure should be silent: %s", &diag)
+				}
+			})
+		})
+	}
+}
+
+func TestGatewayDefaultOffloadStrategy(t *testing.T) {
+	type submission struct {
+		Path     string
+		Selector struct{ Strategy *string }
+		Stages   []struct{ Selector struct{ Strategy *string } }
+	}
+	submitted := make(chan submission, 1)
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/status" {
+			_, _ = io.WriteString(w, `{"nodes":[]}`)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		input := submission{Path: r.URL.Path}
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		submitted <- input
+		_, _ = io.WriteString(w, `{"job_id":"`+strings.Repeat("a", 32)+`","workflow_id":"`+strings.Repeat("b", 32)+`","status":"succeeded"}`)
+	}))
+	defer remote.Close()
+	gateway, err := New(remote.URL, "fixture", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway.SetOffload(config.OffloadConfig{DefaultStrategy: protocol.PreferNonWorkstation})
+	client := connect(t, gateway)
+	client.initializeInstructions(t)
+
+	for _, test := range []struct {
+		tool, path, args string
+		wantStrategy     string
+	}{
+		{"call_plugin_tool", "/api/plugins/call", `{"plugin":"browser","tool":"open"}`, protocol.PreferNonWorkstation},
+		{"run_command", "/api/jobs/run", `{"command":"test"}`, protocol.PreferNonWorkstation},
+		{"run_pipeline", "/api/jobs/pipeline", `{"steps":[{"command":"test"}]}`, protocol.PreferNonWorkstation},
+		{"run_remote_codex", "/api/jobs/codex", `{"repo_path":"repo","prompt":"test"}`, protocol.PreferNonWorkstation},
+		{"run_remote_agent", "/api/jobs/agent", `{"agent":"codex","repo_path":"repo","prompt":"test"}`, protocol.PreferNonWorkstation},
+		{"fetch_files", "/api/files/fetch", `{"mode":"list","source_dir":"repo"}`, protocol.PreferNonWorkstation},
+		{"transfer_files", "/api/jobs/transfer", `{"target_dir":"repo"}`, protocol.PreferNonWorkstation},
+		{"run_agent_workflow", "/api/workflows", `{"mode":"fanout","repo_path":"repo","stages":[{"agent":"codex"}]}`, protocol.PreferNonWorkstation},
+		{"run_command", "/api/jobs/run", `{"command":"test","strategy":"least_loaded"}`, protocol.LeastLoaded},
+		{"run_command", "/api/jobs/run", `{"command":"test","strategy":"auto"}`, protocol.Auto},
+		{"run_command", "/api/jobs/run", `{"command":"test","strategy":""}`, ""},
+		{"run_agent_workflow", "/api/workflows", `{"mode":"relay","repo_path":"repo","stages":[{"agent":"codex","strategy":"least_loaded"}]}`, protocol.LeastLoaded},
+	} {
+		t.Run(test.tool+"/"+test.wantStrategy, func(t *testing.T) {
+			if got := client.call(t, 2, test.tool, json.RawMessage(test.args)); got.IsError {
+				t.Fatalf("tool failed: %+v", got)
+			}
+			input := <-submitted
+			if input.Path != test.path {
+				t.Fatalf("path = %s, want %s", input.Path, test.path)
+			}
+			strategy := input.Selector.Strategy
+			if test.tool == "run_agent_workflow" {
+				if len(input.Stages) != 1 {
+					t.Fatalf("got %d workflow stages, want 1", len(input.Stages))
+				}
+				strategy = input.Stages[0].Selector.Strategy
+			}
+			if test.wantStrategy == "" {
+				if strategy != nil {
+					t.Errorf("strategy should be omitted, got %q", *strategy)
+				}
+			} else if strategy == nil || *strategy != test.wantStrategy {
+				t.Errorf("selector = %+v, want strategy %q", input, test.wantStrategy)
+			}
+		})
+	}
+	for _, strategy := range []string{"", protocol.Auto} {
+		gateway.SetOffload(config.OffloadConfig{DefaultStrategy: strategy})
+		if got := client.call(t, 2, "run_command", map[string]string{"command": "test"}); got.IsError {
+			t.Fatalf("tool failed: %+v", got)
+		}
+		if got := (<-submitted).Selector.Strategy; got != nil {
+			t.Errorf("default %q should omit strategy, got %q", strategy, *got)
+		}
 	}
 }
 
@@ -676,6 +863,10 @@ func TestGatewayRefreshAllOnlineNodesBestEffort(t *testing.T) {
 func TestGatewaySessionHeaders(t *testing.T) {
 	headers := make(chan http.Header, 3)
 	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/status" {
+			_, _ = io.WriteString(w, `{"nodes":[]}`)
+			return
+		}
 		headers <- r.Header.Clone()
 		_ = json.NewEncoder(w).Encode(protocol.JobRecord{
 			JobResult: protocol.JobResult{JobID: strings.Repeat("a", 32), Status: protocol.Dispatched},
@@ -1568,6 +1759,17 @@ func TestInspectRejectsOversizedRawArtifact(t *testing.T) {
 type pipeClient struct {
 	enc *json.Encoder
 	dec *json.Decoder
+}
+
+func (client pipeClient) initializeInstructions(t *testing.T) string {
+	t.Helper()
+	client.send(t, 1, "initialize", map[string]string{"protocolVersion": protocol.MCPVersion})
+	reply := client.receive(t, 1)
+	var result struct{ Instructions string }
+	if reply.Error != nil || json.Unmarshal(reply.Result, &result) != nil || result.Instructions == "" {
+		t.Fatalf("invalid initialize response: %+v", reply)
+	}
+	return result.Instructions
 }
 
 func connect(t *testing.T, gateway *Server) pipeClient {

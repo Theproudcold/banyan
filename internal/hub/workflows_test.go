@@ -37,6 +37,64 @@ func newWorkflowTestHub(t *testing.T) (*Hub, *httptest.Server, config.Config) {
 	return hub, server, cfg
 }
 
+func TestWorkflowPruneAgeLimitAndStartup(t *testing.T) {
+	cfg := config.Config{Token: "test", DataDir: t.TempDir(), JobRetentionDays: 1, MaxStoredJobs: 1}
+	store, err := openWorkflowStore(cfg.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	now := time.Now().UTC()
+	add := func(status string, age time.Duration) string {
+		t.Helper()
+		id := requestID()
+		record := protocol.WorkflowRecord{WorkflowID: id, Status: status, CreatedAt: now.Add(-age), UpdatedAt: now.Add(-age)}
+		if err := store.save(record); err != nil {
+			t.Fatal(err)
+		}
+		store.entries[id] = &workflowState{record: record}
+		return id
+	}
+	check := func(store *workflowStore, id string, retained bool) {
+		t.Helper()
+		_, err := os.Stat(filepath.Join(store.dir, id+".json"))
+		if (store.get(id) != nil) != retained || retained && err != nil || !retained && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("workflow %s retained = %t, disk error = %v, want retained = %t", id, store.get(id) != nil, err, retained)
+		}
+	}
+	expired := add(protocol.Cancelled, 25*time.Hour)
+	running := add(protocol.Running, 72*time.Hour)
+	older := add(protocol.Failed, 2*time.Hour)
+	newer := add(protocol.Succeeded, time.Hour)
+	if removed, err := store.Prune(now, 24*time.Hour, 0); err != nil || removed != 1 {
+		t.Fatalf("age prune removed %d: %v", removed, err)
+	}
+	check(store, expired, false)
+	check(store, running, true)
+	if removed, err := store.Prune(now, 0, 1); err != nil || removed != 1 {
+		t.Fatalf("count prune removed %d: %v", removed, err)
+	}
+	check(store, older, false)
+	check(store, newer, true)
+	check(store, running, true)
+
+	// Startup GC operates on records loaded from disk.
+	startupExpired := add(protocol.Failed, 48*time.Hour)
+	startupOverflow := add(protocol.Succeeded, 30*time.Minute)
+	startupNewest := add(protocol.Succeeded, time.Minute)
+	if err := os.Remove(filepath.Join(store.dir, running+".json")); err != nil {
+		t.Fatal(err)
+	}
+	mesh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mesh.Close()
+	check(mesh.workflows, startupExpired, false)
+	check(mesh.workflows, startupOverflow, false)
+	check(mesh.workflows, startupNewest, true)
+}
+
 func startWorkflowTestWorker(t *testing.T, hub *Hub, server *httptest.Server, cfg config.Config, node, gate string, agents ...string) {
 	t.Helper()
 	exe, err := os.Executable()

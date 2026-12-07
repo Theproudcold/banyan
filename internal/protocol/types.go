@@ -13,30 +13,34 @@ import (
 type MessageType string
 
 const (
-	Register          MessageType = "register"
-	RegisterAck       MessageType = "register_ack"
-	Heartbeat         MessageType = "heartbeat"
-	NodeUpdate        MessageType = "node_update"
-	RefreshNode       MessageType = "refresh_node"
-	RefreshNodeResult MessageType = "refresh_node_result"
-	DispatchJob       MessageType = "dispatch_job"
-	JobAckMessage     MessageType = "job_ack"
-	JobLogChunk       MessageType = "job_log"
-	JobResultMessage  MessageType = "job_result"
-	CancelJob         MessageType = "cancel_job"
-	KillSwitch        MessageType = "kill_switch"
-	PluginDiscover    MessageType = "plugin_discover"
-	PluginCall        MessageType = "plugin_call"
-	PluginResult      MessageType = "plugin_result"
-	ReadArtifact      MessageType = "read_artifact"
-	ArtifactResult    MessageType = "artifact_result"
-	FetchFiles        MessageType = "fetch_files"
-	FetchFilesResult  MessageType = "fetch_files_result"
-	ProbeReady        MessageType = "probe_ready"
-	ProbeReadyResult  MessageType = "probe_ready_result"
-	SyncRepo          MessageType = "sync_repo"
-	SyncResult        MessageType = "sync_result"
-	Error             MessageType = "error"
+	Register               MessageType = "register"
+	RegisterAck            MessageType = "register_ack"
+	Heartbeat              MessageType = "heartbeat"
+	NodeUpdate             MessageType = "node_update"
+	RefreshNode            MessageType = "refresh_node"
+	RefreshNodeResult      MessageType = "refresh_node_result"
+	GetNodeConfig          MessageType = "get_node_config"
+	NodeConfigResult       MessageType = "node_config_result"
+	UpdateNodeConfig       MessageType = "update_node_config"
+	UpdateNodeConfigResult MessageType = "update_node_config_result"
+	DispatchJob            MessageType = "dispatch_job"
+	JobAckMessage          MessageType = "job_ack"
+	JobLogChunk            MessageType = "job_log"
+	JobResultMessage       MessageType = "job_result"
+	CancelJob              MessageType = "cancel_job"
+	KillSwitch             MessageType = "kill_switch"
+	PluginDiscover         MessageType = "plugin_discover"
+	PluginCall             MessageType = "plugin_call"
+	PluginResult           MessageType = "plugin_result"
+	ReadArtifact           MessageType = "read_artifact"
+	ArtifactResult         MessageType = "artifact_result"
+	FetchFiles             MessageType = "fetch_files"
+	FetchFilesResult       MessageType = "fetch_files_result"
+	ProbeReady             MessageType = "probe_ready"
+	ProbeReadyResult       MessageType = "probe_ready_result"
+	SyncRepo               MessageType = "sync_repo"
+	SyncResult             MessageType = "sync_result"
+	Error                  MessageType = "error"
 )
 
 const MaxJobLogChunkBytes = 16 << 10
@@ -164,6 +168,91 @@ type RefreshNodeResponse struct {
 	Env           *NodeEnvironment `json:"env,omitempty"`
 	CapabilityRev uint64           `json:"capability_rev"`
 	Error         string           `json:"error,omitempty"`
+}
+
+type NodePluginSetting struct {
+	Name         string   `json:"name"`
+	Label        string   `json:"label"`
+	Description  string   `json:"description"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	Tools        []string `json:"tools,omitempty"`
+	Enabled      bool     `json:"enabled"`
+	GUIExclusive bool     `json:"gui_exclusive"`
+}
+
+type NodeToolStatus struct {
+	Name         string `json:"name"`
+	Status       string `json:"status"`
+	Detail       string `json:"detail,omitempty"`
+	Authorized   int    `json:"authorized,omitempty"`
+	Unauthorized int    `json:"unauthorized,omitempty"`
+}
+
+type NodeAgentSetting struct {
+	Enabled *bool    `json:"enabled,omitempty"`
+	Bin     string   `json:"bin,omitempty"`
+	Args    []string `json:"args,omitempty"`
+}
+
+func (setting NodeAgentSetting) MarshalJSON() ([]byte, error) {
+	type fields NodeAgentSetting
+	var args *[]string
+	if setting.Args != nil {
+		args = &setting.Args
+	}
+	return json.Marshal(struct {
+		fields
+		Args *[]string `json:"args,omitempty"`
+	}{fields(setting), args})
+}
+
+type GetNodeConfigRequest struct {
+	IncludeTools bool `json:"include_tools"`
+}
+
+type NodeConfigSnapshot struct {
+	NodeID                  string                      `json:"node_id"`
+	NodeName                string                      `json:"node_name"`
+	OS                      string                      `json:"os"`
+	Arch                    string                      `json:"arch"`
+	Role                    string                      `json:"role"`
+	WorkspaceRoot           string                      `json:"workspace_root"`
+	MaxConcurrentJobs       int                         `json:"max_concurrent_jobs"`
+	WorkstationMaxCPU       float64                     `json:"workstation_max_cpu"`
+	WorkstationMinFreeMemMB uint64                      `json:"workstation_min_free_mem_mb"`
+	CodexBin                string                      `json:"codex_bin"`
+	CodexArgs               []string                    `json:"codex_args"`
+	Agents                  map[string]NodeAgentSetting `json:"agents"`
+	Plugins                 []NodePluginSetting         `json:"plugins"`
+	Tools                   []NodeToolStatus            `json:"tools,omitempty"`
+	AgentStatuses           []AgentStatus               `json:"agent_statuses"`
+	Writable                bool                        `json:"writable"`
+	ConfigRevision          uint64                      `json:"config_revision"`
+	Error                   string                      `json:"error,omitempty"`
+}
+
+type UpdateNodeConfigRequest struct {
+	NodeName                *string   `json:"node_name,omitempty"`
+	WorkspaceRoot           *string   `json:"workspace_root,omitempty"`
+	MaxConcurrentJobs       *int      `json:"max_concurrent_jobs,omitempty"`
+	WorkstationMaxCPU       *float64  `json:"workstation_max_cpu,omitempty"`
+	WorkstationMinFreeMemMB *uint64   `json:"workstation_min_free_mem_mb,omitempty"`
+	CodexBin                *string   `json:"codex_bin,omitempty"`
+	CodexArgs               *[]string `json:"codex_args,omitempty"`
+	// Agent patches inherit omitted fields. ReplaceAgents resets omitted editable
+	// fields and removes overrides for agents missing from Agents.
+	Agents        map[string]NodeAgentSetting `json:"agents,omitempty"`
+	ReplaceAgents bool                        `json:"replace_agents,omitempty"`
+	Plugins       map[string]bool             `json:"plugins,omitempty"`
+}
+
+type UpdateNodeConfigResponse struct {
+	NodeID   string              `json:"node_id"`
+	Changed  bool                `json:"changed"`
+	Reloaded bool                `json:"reloaded"`
+	Config   *NodeConfigSnapshot `json:"config,omitempty"`
+	Node     *NodeInfo           `json:"node,omitempty"`
+	Error    string              `json:"error,omitempty"`
 }
 
 type ClusterEvent struct {

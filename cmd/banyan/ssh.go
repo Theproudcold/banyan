@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -164,9 +163,7 @@ func runSSH(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	if err != nil {
 		return err
 	}
-	cfg.HubURL = cmp.Or(cmd.hubURL, os.Getenv("BANYAN_HUB_URL"), cfg.HubURL)
-	cfg.Token = cmp.Or(cmd.token, os.Getenv("BANYAN_TOKEN"), cfg.Token)
-	cfg.TLSCA = cmp.Or(cmd.ca, os.Getenv("BANYAN_TLS_CA"), cfg.TLSCA)
+	applyHubConnection(&cfg, cmd.hubURL, cmd.token, cmd.ca)
 	if cfg.Token == "" {
 		return errors.New("ssh requires a hub bearer token")
 	}
@@ -175,7 +172,7 @@ func runSSH(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return err
 	}
 	defer client.CloseIdleConnections()
-	api := sshAPI{client, cfg}
+	api := sshAPI{hubAPI{client: client, cfg: cfg, name: "SSH Hub"}}
 	method, path := http.MethodGet, sshAPIPath
 	var input any
 	query := ""
@@ -329,48 +326,7 @@ type sshHostList struct {
 }
 
 type sshAPI struct {
-	client *http.Client
-	cfg    config.Config
-}
-
-func (api sshAPI) call(ctx context.Context, method, path, query string, input any) (json.RawMessage, error) {
-	var body io.Reader
-	if input != nil {
-		raw, err := json.Marshal(input)
-		if err != nil {
-			return nil, err
-		}
-		defer clear(raw)
-		body = bytes.NewReader(raw)
-	}
-	req, err := hubAPIRequest(ctx, api.cfg, method, path, body)
-	if err != nil {
-		return nil, err
-	}
-	if query != "" {
-		req.URL.RawQuery = query
-	}
-	if input != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	res, err := api.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		var failure struct{ Error string }
-		_ = json.NewDecoder(io.LimitReader(res.Body, 64<<10)).Decode(&failure)
-		if failure.Error != "" {
-			return nil, fmt.Errorf("SSH Hub request failed (%s): %s", res.Status, failure.Error)
-		}
-		return nil, fmt.Errorf("SSH Hub request failed (%s)", res.Status)
-	}
-	var raw json.RawMessage
-	if err := json.NewDecoder(res.Body).Decode(&raw); err != nil && !errors.Is(err, io.EOF) {
-		return nil, err
-	}
-	return raw, nil
+	hubAPI
 }
 
 func (api sshAPI) host(ctx context.Context, id string) (config.SSHHostConfig, error) {
@@ -447,9 +403,9 @@ func printSSHText(out io.Writer, action, id string, raw json.RawMessage, result 
 		for _, host := range list.Hosts {
 			cfg := host.Config
 			remote := strings.TrimSpace(strings.Trim(strings.Join([]string{host.RemoteOS, host.RemoteArch}, "/"), "/") + " " + host.RemoteVersion)
-			fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%t\t%s\t%s\n", cfg.ID, sshTableCell(cfg.Name),
-				sshTableCell(sshTarget(cfg.SSHConfigAlias, cfg.User, cfg.Host, cfg.Port)), cfg.Mode, host.State, host.Online,
-				sshTableCell(remote), sshTableCell(cmp.Or(host.LastError, cfg.BinaryMirrorURL, list.Settings.EffectiveBinaryMirrorURL)))
+			fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%t\t%s\t%s\n", cfg.ID, cliTableCell(cfg.Name),
+				cliTableCell(sshTarget(cfg.SSHConfigAlias, cfg.User, cfg.Host, cfg.Port)), cfg.Mode, host.State, host.Online,
+				cliTableCell(remote), cliTableCell(cmp.Or(host.LastError, cfg.BinaryMirrorURL, list.Settings.EffectiveBinaryMirrorURL)))
 		}
 		if err := table.Flush(); err != nil {
 			return err
@@ -472,9 +428,9 @@ func printSSHText(out io.Writer, action, id string, raw json.RawMessage, result 
 		table := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(table, "Alias\tTarget\tIdentity files\tProxyJump")
 		for _, entry := range list.Entries {
-			fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", sshTableCell(entry.Alias),
-				sshTableCell(sshTarget("", entry.User, entry.HostName, entry.Port)),
-				sshTableCell(strings.Join(entry.IdentityFiles, ", ")), sshTableCell(entry.ProxyJump))
+			fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", cliTableCell(entry.Alias),
+				cliTableCell(sshTarget("", entry.User, entry.HostName, entry.Port)),
+				cliTableCell(strings.Join(entry.IdentityFiles, ", ")), cliTableCell(entry.ProxyJump))
 		}
 		return table.Flush()
 	case "test":
@@ -509,7 +465,7 @@ func printSSHText(out io.Writer, action, id string, raw json.RawMessage, result 
 	}
 }
 
-func sshTableCell(value string) string {
+func cliTableCell(value string) string {
 	return strings.Join(strings.Fields(value), " ")
 }
 

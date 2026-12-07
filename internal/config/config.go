@@ -2,6 +2,7 @@
 package config
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +24,7 @@ type Config struct {
 	GlobalPaused bool           `json:"global_paused"`
 	Watchdog     WatchdogConfig `json:"watchdog,omitempty,omitzero"`
 	Router       RouterConfig   `json:"router,omitempty,omitzero"`
+	Offload      OffloadConfig  `json:"offload,omitempty,omitzero"`
 
 	WorkerTokens       map[string]string `json:"worker_tokens,omitempty"`
 	SSHBinaryMirrorURL string            `json:"ssh_binary_mirror_url,omitempty"`
@@ -60,6 +62,114 @@ type Config struct {
 	Agents                         map[string]AgentConfig `json:"agents,omitempty"`
 	CapabilityScanIntervalSec      int                    `json:"capability_scan_interval_sec,omitempty"`
 	CapabilityDeepProbeIntervalSec int                    `json:"capability_deep_probe_interval_sec,omitempty"`
+}
+
+const (
+	OffloadAuto       = "auto"
+	OffloadAggressive = "aggressive"
+	OffloadManual     = "manual"
+
+	OffloadActionAuto    = "auto"
+	OffloadActionOffload = "offload"
+	OffloadActionLocal   = "local"
+)
+
+type OffloadConfig struct {
+	Mode            string            `json:"mode,omitempty"`
+	DefaultStrategy string            `json:"default_strategy,omitempty"`
+	SyncClientRules *bool             `json:"sync_client_rules,omitempty"`
+	Categories      OffloadCategories `json:"categories,omitempty,omitzero"`
+	CustomRules     string            `json:"custom_rules,omitempty"`
+}
+
+type OffloadCategories struct {
+	HeavyBuildTest string `json:"heavy_build_test,omitempty"`
+	Docker         string `json:"docker,omitempty"`
+	BrowserGUI     string `json:"browser_gui,omitempty"`
+	ParallelAgent  string `json:"parallel_agent,omitempty"`
+	LightShell     string `json:"light_shell,omitempty"`
+}
+
+// Effective resolves defaults without modifying the stored configuration.
+func (o OffloadConfig) Effective() OffloadConfig {
+	o.Mode = cmp.Or(o.Mode, OffloadAuto)
+	o.DefaultStrategy = cmp.Or(o.DefaultStrategy, protocol.Auto)
+	syncClientRules := o.ShouldSyncClientRules()
+	o.SyncClientRules = &syncClientRules
+	o.Categories.HeavyBuildTest = cmp.Or(o.Categories.HeavyBuildTest, OffloadActionOffload)
+	o.Categories.Docker = cmp.Or(o.Categories.Docker, OffloadActionOffload)
+	o.Categories.BrowserGUI = cmp.Or(o.Categories.BrowserGUI, OffloadActionOffload)
+	o.Categories.ParallelAgent = cmp.Or(o.Categories.ParallelAgent, OffloadActionOffload)
+	o.Categories.LightShell = cmp.Or(o.Categories.LightShell, OffloadActionLocal)
+	o.CustomRules = strings.TrimSpace(o.CustomRules)
+	return o
+}
+
+func (o OffloadConfig) ShouldSyncClientRules() bool {
+	return o.SyncClientRules == nil || *o.SyncClientRules
+}
+
+func (o OffloadConfig) Validate() error {
+	switch o.Mode {
+	case "", OffloadAuto, OffloadAggressive, OffloadManual:
+	default:
+		return fmt.Errorf("offload.mode: invalid mode %q", o.Mode)
+	}
+	switch o.DefaultStrategy {
+	case "", protocol.Auto, protocol.PreferNonWorkstation, protocol.LeastLoaded:
+	default:
+		return fmt.Errorf("offload.default_strategy: invalid strategy %q", o.DefaultStrategy)
+	}
+	for _, category := range []struct{ name, action string }{
+		{"heavy_build_test", o.Categories.HeavyBuildTest},
+		{"docker", o.Categories.Docker},
+		{"browser_gui", o.Categories.BrowserGUI},
+		{"parallel_agent", o.Categories.ParallelAgent},
+		{"light_shell", o.Categories.LightShell},
+	} {
+		switch category.action {
+		case "", OffloadActionAuto, OffloadActionOffload, OffloadActionLocal:
+		default:
+			return fmt.Errorf("offload.categories.%s: invalid action %q", category.name, category.action)
+		}
+	}
+	return nil
+}
+
+// RenderPolicySummary describes the effective policy for MCP and managed client rules.
+func (o OffloadConfig) RenderPolicySummary() string {
+	o = o.Effective()
+	modeGuidance := "按分类动作、节点能力和负载自动分流。"
+	switch o.Mode {
+	case OffloadAggressive:
+		modeGuidance = "分类为自动判断时，优先考虑有余量的副机。"
+	case OffloadManual:
+		modeGuidance = "任务默认在本机执行。仅在用户明确要求时，参考下列分类派发副机。"
+	}
+	var summary strings.Builder
+	fmt.Fprintf(&summary, "## 分流策略\n\n当前模式 `%s`。%s 默认调度策略 `%s`。\n\n", o.Mode, modeGuidance, o.DefaultStrategy)
+	for _, category := range []struct{ name, action, tools string }{
+		{"重型构建与测试", o.Categories.HeavyBuildTest, "`run_command` / `run_pipeline`"},
+		{"Docker", o.Categories.Docker, "`run_command` / `run_pipeline`"},
+		{"浏览器与 GUI", o.Categories.BrowserGUI, "`call_plugin_tool`"},
+		{"并行 Agent", o.Categories.ParallelAgent, "`run_remote_agent` / `run_agent_workflow`"},
+		{"轻量 Shell", o.Categories.LightShell, "`run_command`"},
+	} {
+		action := "自动判断"
+		switch category.action {
+		case OffloadActionOffload:
+			action = "优先派发 Banyan 副机"
+		case OffloadActionLocal:
+			action = "留在主控本机"
+		}
+		fmt.Fprintf(&summary, "- %s — %s（%s）\n", category.name, action, category.tools)
+	}
+	summary.WriteString("\n允许分流时，优先利用副机独有的 Docker、GUI 或 GPU 能力。用 `require_caps` 声明所需能力，浏览器和 GUI 优先使用专用节点。可用副机离线或暂停时，自动回退到具备所需能力的本机。本机也缺少能力时，说明缺失的条件。")
+	if o.CustomRules != "" {
+		summary.WriteString("\n\n### 用户自定义补充规则\n\n")
+		summary.WriteString(o.CustomRules)
+	}
+	return summary.String()
 }
 
 type RouterConfig struct {
@@ -268,6 +378,9 @@ func Load(path string) (Config, error) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse %s: %w", path, err)
 	}
+	if err := cfg.Offload.Validate(); err != nil {
+		return cfg, fmt.Errorf("validate %s: %w", path, err)
+	}
 	if cfg.Labels == nil {
 		cfg.Labels = map[string]string{}
 		if cfg.Role == protocol.Workstation {
@@ -312,18 +425,11 @@ func GeneratePreset(preset string, plugins []string, hubURL, token string) (Conf
 	case "win-runner":
 		cfg.Role = protocol.Runner
 		cfg.Labels = map[string]string{"gui": "dedicated"}
-		available = []PluginConfig{
-			{Name: "playwright", Command: "npx", Args: []string{"-y", "@playwright/mcp@latest", "--browser", "msedge"}, Capabilities: []string{"browser"}, GUIExclusive: true, TimeoutSec: 120, Description: "Playwright browser automation"},
-			{Name: "windows-gui", Command: "uvx", Args: []string{"windows-mcp", "serve", "--transport", "stdio"}, Capabilities: []string{"desktop"}, GUIExclusive: true, TimeoutSec: 120, Description: "Windows desktop automation"},
-			{Name: "mobile-adb", Command: "npx", Args: []string{"-y", "@mobilenext/mobile-mcp@latest"}, Capabilities: []string{"mobile"}, GUIExclusive: true, TimeoutSec: 120, Description: "Mobile device automation"},
-			{Name: "ego-lite", Command: "@self", Args: []string{"plugin", "ego-lite"}, Capabilities: []string{"browser", "ego-lite"}, GUIExclusive: true, TimeoutSec: 120, Description: "Ego Lite browser automation via ego-browser"},
-		}
+		available = windowsRunnerPlugins()
 	case "linux-server":
 		cfg.Role = protocol.Server
 		cfg.Labels = map[string]string{"headless": "true"}
-		available = []PluginConfig{
-			{Name: "docker", Command: "docker", Args: []string{"mcp", "gateway", "run"}, Capabilities: []string{"docker"}, TimeoutSec: 120, Description: "Docker MCP gateway"},
-		}
+		available = linuxServerPlugins()
 	default:
 		return cfg, fmt.Errorf("unknown preset %q", preset)
 	}

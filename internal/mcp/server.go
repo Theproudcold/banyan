@@ -14,12 +14,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"banyan/internal/config"
 	"banyan/internal/logclean"
 	"banyan/internal/protocol"
 	"banyan/internal/tlsutil"
@@ -36,6 +38,7 @@ type Server struct {
 
 	mu         sync.Mutex
 	clientName string
+	offload    config.OffloadConfig
 }
 
 func New(hubURL, token string, diagnostics io.Writer) (*Server, error) {
@@ -78,6 +81,13 @@ func NewWithTLS(hubURL, token, tlsCA string, diagnostics io.Writer) (*Server, er
 	}, nil
 }
 
+// SetOffload updates the policy for new calls and MCP handshakes.
+func (server *Server) SetOffload(cfg config.OffloadConfig) {
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	server.offload = cfg.Effective()
+}
+
 func tool(name, description, fields, required string) protocol.MCPTool {
 	schema := `{"type":"object","properties":{` + fields + `}`
 	if required != "" {
@@ -91,14 +101,14 @@ var tools = []protocol.MCPTool{
 		`"refresh":{"type":"boolean"},"node_id":{"type":"string"}`, ""),
 	tool("discover_plugins", "List a plugin's tools and schemas.",
 		`"plugin":{"type":"string"},"target_node":{"type":"string"},"refresh":{"type":"boolean"}`, `"plugin"`),
-	tool("call_plugin_tool", "Call a tool on an eligible worker.",
+	tool("call_plugin_tool", "Offload plugin calls to an eligible worker, including dedicated GUI nodes for browser or desktop tools.",
 		`"plugin":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},"timeout_sec":{"type":"integer"},`+jobRoutingFields, `"plugin","tool"`),
-	tool("run_command", "Run a command with timeout_sec. For long jobs use async=true, then job_inspect(job_id, wait_sec).",
+	tool("run_command", "Offload a command to an idle worker or dedicated GUI node. Set timeout_sec. For long jobs use async=true, then job_inspect(job_id, wait_sec).",
 		`"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"},"env":{"type":"object"},"timeout_sec":{"type":"integer"},"gui_exclusive":{"type":"boolean"},`+shellCommandFields+`,`+jobRoutingFields, `"command"`),
-	tool("run_pipeline", "Sync an optional repo and run steps until failure. Supports timeout_sec and async.",
+	tool("run_pipeline", "Sync an optional repo and offload steps to an idle worker or dedicated GUI node. Stops at the first failure. Supports timeout_sec and async.",
 		`"repo_path":{"type":"string"},"include_overlay":{"type":"boolean"},"timeout_sec":{"type":"integer"},"gui_exclusive":{"type":"boolean"},`+jobRoutingFields+
 			`,"steps":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"},"timeout_sec":{"type":"integer"},`+shellCommandFields+`},"required":["command"]}}`, `"steps"`),
-	tool("run_remote_codex", "Run Codex on an isolated branch and return its diff.",
+	tool("run_remote_codex", "Offload Codex to an idle worker on an isolated branch and return its diff.",
 		`"repo_path":{"type":"string"},"prompt":{"type":"string"},"target_node":{"type":"string"},"timeout_sec":{"type":"integer"},"sandbox":{"enum":["workspace-write","read-only","danger-full-access"],"default":"workspace-write"},"extra_args":{"type":"array","items":{"type":"string"}},`+jobModeFields, `"repo_path","prompt"`),
 	tool("job_inspect", "List, inspect, or cancel jobs, sessions, and workflows. Wait for completion or readiness, or read job logs and artifacts.",
 		`"job_id":{"type":"string"},"session_id":{"type":"string"},"workflow_id":{"type":"string"},"list":{"enum":["jobs","sessions","workflows"]},"status":{"type":"string"},"cancel":{"type":"boolean"},"wait_sec":{"type":"integer"},"wait_for_log":{"type":"string"},"wait_for_port":{"type":"integer"},"artifact_id":{"type":"string"},"node_id":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"grep":{"type":"string"},"tail":{"type":"boolean"},"raw":{"type":"boolean"}`, ""),
@@ -110,7 +120,7 @@ var tools = []protocol.MCPTool{
 		`"mode":{"enum":["list","read","pull"]},"source_dir":{"type":"string"},"path":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"dest_dir":{"type":"string"},`+
 			`"max_depth":{"type":"integer"},"glob":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"tail":{"type":"boolean"},"grep":{"type":"string"},"raw":{"type":"boolean"},"dry_run":{"type":"boolean"},`+
 			nodeRoutingFields+`,"strategy":{"type":"string"}`, `"mode","source_dir"`),
-	tool("run_remote_agent", "Run a named agent on an isolated branch and return its diff.",
+	tool("run_remote_agent", "Offload a named agent to an idle worker on an isolated branch and return its diff.",
 		`"agent":{"type":"string"},"repo_path":{"type":"string"},"prompt":{"type":"string"},"model":{"type":"string"},`+
 			`"sandbox":{"enum":["workspace-write","read-only","danger-full-access"],"default":"workspace-write"},"include_overlay":{"type":"boolean"},`+
 			`"continue_job_id":{"type":"string"},"base_branch":{"type":"string"},"timeout_sec":{"type":"integer"},"extra_args":{"type":"array","items":{"type":"string"}},`+
@@ -148,6 +158,103 @@ For background services, use async: true, then job_inspect with wait_for_log or 
 Read logs with job_id and tail, offset, limit or grep. Read a saved diff or image with artifact_id, job_id or node_id, and raw: true.
 
 Use transfer_files to send files or a patch, and fetch_files to list, read or pull Worker files to a Hub dest_dir. Use dry_run to preflight.`
+
+const statusProbeTimeout = 1200 * time.Millisecond
+
+func (server *Server) buildInstructions(ctx context.Context) string {
+	server.mu.Lock()
+	offload := server.offload
+	server.mu.Unlock()
+
+	var guidance strings.Builder
+	guidance.WriteString(instructions)
+	if summary := server.nodeSummary(ctx); summary != "" {
+		guidance.WriteString("\n\n")
+		guidance.WriteString(summary)
+	}
+	guidance.WriteString("\n\n")
+	guidance.WriteString(offload.RenderPolicySummary())
+	return guidance.String()
+}
+
+func (server *Server) nodeSummary(ctx context.Context) string {
+	ctx, cancel := context.WithTimeout(ctx, statusProbeTimeout)
+	defer cancel()
+	response, err := server.request(ctx, http.MethodGet, "api/status", nil, nil)
+	if err != nil {
+		return ""
+	}
+	defer response.Body.Close()
+	var status struct {
+		GlobalPaused bool                `json:"global_paused"`
+		Nodes        []protocol.NodeInfo `json:"nodes"`
+	}
+	if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&status) != nil {
+		return ""
+	}
+
+	var workers, workstations []string
+	for _, node := range status.Nodes {
+		if !node.Online || node.NodeID == "" {
+			continue
+		}
+		switch node.Role {
+		case protocol.Runner, protocol.Server:
+			workers = append(workers, "- 副机 "+nodeSummaryLine(node, status.GlobalPaused))
+		case protocol.Workstation:
+			workstations = append(workstations, "- 工作站 "+nodeSummaryLine(node, status.GlobalPaused))
+		}
+	}
+	if len(workers) == 0 {
+		workers = append(workers, "- 当前没有在线副机。")
+	}
+	return "## 节点能力（握手快照）\n\n" + strings.Join(append(workers, workstations...), "\n")
+}
+
+func nodeSummaryLine(node protocol.NodeInfo, globalPaused bool) string {
+	state := "空闲"
+	switch {
+	case node.Paused || globalPaused:
+		state = "已暂停"
+	case node.Metrics.ActiveJobs > 0 || node.Metrics.GUIBusy:
+		state = "忙碌"
+	}
+	var line strings.Builder
+	if node.Name != "" && node.Name != node.NodeID {
+		fmt.Fprintf(&line, "%q · ", node.Name)
+	}
+	fmt.Fprintf(&line, "%q (%s, %s, %d 个运行任务)", node.NodeID, node.Role, state, node.Metrics.ActiveJobs)
+	var capabilities []string
+	for _, capability := range node.Capabilities {
+		if capability == "docker" || capability == "gpu" ||
+			strings.HasPrefix(capability, "agent:") || protocol.RequiresGUI([]string{capability}) {
+			capabilities = append(capabilities, strconv.Quote(capability))
+		}
+	}
+	if node.Labels["gui"] == "dedicated" || slices.Contains(node.Capabilities, "gui:dedicated") {
+		capabilities = append(capabilities, `"gui:dedicated"`)
+		if node.Metrics.InteractiveDesktopOK {
+			line.WriteString(" · 交互桌面可用")
+		} else {
+			line.WriteString(" · 交互桌面不可用")
+		}
+	}
+	if len(capabilities) != 0 {
+		slices.Sort(capabilities)
+		fmt.Fprintf(&line, " · 能力 %s", strings.Join(slices.Compact(capabilities), ", "))
+	}
+	var plugins []string
+	for _, plugin := range node.Plugins {
+		if plugin.Name != "" {
+			plugins = append(plugins, strconv.Quote(plugin.Name))
+		}
+	}
+	if len(plugins) != 0 {
+		slices.Sort(plugins)
+		fmt.Fprintf(&line, " · 插件 %s", strings.Join(slices.Compact(plugins), ", "))
+	}
+	return line.String()
+}
 
 const (
 	jobModeFields = `"strategy":{"type":"string"},"async":{"type":"boolean"},` +
@@ -285,7 +392,7 @@ func (server *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) er
 					"protocolVersion": protocol.NegotiateMCPVersion(params.Version),
 					"capabilities":    map[string]any{"tools": struct{}{}},
 					"serverInfo":      map[string]string{"name": "banyan", "version": version.Version},
-					"instructions":    instructions,
+					"instructions":    server.buildInstructions(ctx),
 				})
 			case "ping":
 				respond(request.ID, struct{}{})
@@ -368,7 +475,7 @@ type routedArgs struct {
 	TargetNode   string   `json:"target_node"`
 	OS           string   `json:"os"`
 	Caps         []string `json:"require_caps"`
-	Strategy     string   `json:"strategy"`
+	Strategy     *string  `json:"strategy"`
 	Async        bool     `json:"async"`
 	SessionID    string   `json:"session_id,omitempty"`
 	SessionTitle string   `json:"session_title,omitempty"`
@@ -381,11 +488,20 @@ type jobSessionMeta struct {
 	title string
 }
 
-func (args routedArgs) selector() protocol.ScheduleSelector {
-	return protocol.ScheduleSelector{TargetNode: args.TargetNode, OS: args.OS, RequireCaps: args.Caps, Strategy: args.Strategy}
+func (args routedArgs) selector(defaultStrategy string) protocol.ScheduleSelector {
+	strategy := defaultStrategy
+	if args.Strategy != nil {
+		strategy = *args.Strategy
+	} else if strategy == protocol.Auto {
+		strategy = ""
+	}
+	return protocol.ScheduleSelector{TargetNode: args.TargetNode, OS: args.OS, RequireCaps: args.Caps, Strategy: strategy}
 }
 
 func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
+	server.mu.Lock()
+	defaultStrategy := server.offload.DefaultStrategy
+	server.mu.Unlock()
 	fail := func(err error) toolResult {
 		return toolResult{IsError: true, Content: []protocol.MCPContent{{Type: "text", Text: err.Error()}}}
 	}
@@ -441,7 +557,7 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 		if err := decodeArgs(in.Arguments, &args); err != nil {
 			return fail(err)
 		}
-		args.PluginCallRequest.Selector = args.selector()
+		args.PluginCallRequest.Selector = args.selector(defaultStrategy)
 		return run("api/plugins/call", args.PluginCallRequest, args.routedArgs)
 	case "run_command":
 		var input protocol.JobRequest
@@ -452,7 +568,7 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 		if err := decodeArgs(in.Arguments, &args); err != nil {
 			return fail(err)
 		}
-		input.Kind, input.Selector = protocol.Command, args.selector()
+		input.Kind, input.Selector = protocol.Command, args.selector(defaultStrategy)
 		input.SessionID, input.SessionTitle = "", ""
 		return run("api/jobs/run", input, args)
 	case "run_pipeline":
@@ -463,7 +579,7 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 		if err := decodeArgs(in.Arguments, &args); err != nil {
 			return fail(err)
 		}
-		args.PipelineRequest.Selector = args.selector()
+		args.PipelineRequest.Selector = args.selector(defaultStrategy)
 		return run("api/jobs/pipeline", args.PipelineRequest, args.routedArgs)
 	case "run_remote_codex":
 		var args struct {
@@ -473,7 +589,7 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 		if err := decodeArgs(in.Arguments, &args); err != nil {
 			return fail(err)
 		}
-		args.RemoteCodexRequest.Selector = args.selector()
+		args.RemoteCodexRequest.Selector = args.selector(defaultStrategy)
 		return run("api/jobs/codex", args.RemoteCodexRequest, args.routedArgs)
 	case "run_remote_agent":
 		type submission struct {
@@ -488,7 +604,7 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 		if err := decodeArgs(in.Arguments, &args); err != nil {
 			return fail(err)
 		}
-		args.RemoteAgentRequest.Selector = args.selector()
+		args.RemoteAgentRequest.Selector = args.selector(defaultStrategy)
 		return run("api/jobs/agent", args.submission, args.routedArgs)
 	case "run_agent_workflow":
 		var args struct {
@@ -503,7 +619,7 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 			return fail(err)
 		}
 		for _, stage := range args.Stages {
-			stage.WorkflowStageSpec.Selector = stage.selector()
+			stage.WorkflowStageSpec.Selector = stage.selector(defaultStrategy)
 			args.WorkflowRequest.Stages = append(args.WorkflowRequest.Stages, stage.WorkflowStageSpec)
 		}
 		workflow, err := server.runWorkflow(ctx, args.WorkflowRequest, args.Async)
@@ -580,7 +696,7 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 		if err := decodeArgs(in.Arguments, &args); err != nil {
 			return fail(err)
 		}
-		args.TransferRequest.Selector = args.selector()
+		args.TransferRequest.Selector = args.selector(defaultStrategy)
 		return run("api/jobs/transfer", args.TransferRequest, args.routedArgs)
 	case "fetch_files":
 		var args struct {
@@ -590,7 +706,7 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 		if err := decodeArgs(in.Arguments, &args); err != nil {
 			return fail(err)
 		}
-		args.FetchFilesRequest.Selector = args.selector()
+		args.FetchFilesRequest.Selector = args.selector(defaultStrategy)
 		var result protocol.FetchFilesResponse
 		if err := server.do(ctx, http.MethodPost, "api/files/fetch", nil, args.FetchFilesRequest, &result); err != nil {
 			return fail(err)

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -128,6 +130,97 @@ func TestWatchdogStallAndDispatch(t *testing.T) {
 	if len(scanned.Alerts) != 2 || scanned.ScanCount != 4 || updated.AlertID != alert.AlertID ||
 		!updated.UpdatedAt.After(alert.UpdatedAt) || updated.ActionTaken != protocol.WatchdogActionAlert {
 		t.Fatalf("alerts were not deduplicated: %+v", scanned)
+	}
+}
+
+func TestWatchdogPersistsAlertAndAcknowledgement(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DataDir, cfg.Token = t.TempDir(), sessionToken
+	cfg.Watchdog.DispatchTimeoutSec = 1
+	cfg.Watchdog.ScanIntervalSec = 3600
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	mesh, err := New(cfg, func(h *Hub) {
+		h.now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	t.Cleanup(mesh.Close)
+	conn := watchdogWorker(t, server, "worker")
+	job := watchdogCommand(t, server, "worker", conn, false)
+	clock.Store(job.CreatedAt.Add(2 * time.Second).UnixNano())
+	alert := watchdogAlertFor(t, watchdogScan(t, mesh), job.JobID, protocol.WatchdogDispatchTimeout)
+	alertPath := filepath.Join(cfg.DataDir, "watchdog", "alerts.json")
+	readDisk := func(acknowledged bool) {
+		t.Helper()
+		data, err := os.ReadFile(alertPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var alerts []protocol.WatchdogAlert
+		if err := json.Unmarshal(data, &alerts); err != nil || len(alerts) != 1 || alerts[0].AlertID != alert.AlertID ||
+			alerts[0].Acknowledged != acknowledged {
+			t.Fatalf("unexpected persisted alerts: %s (%v)", data, err)
+		}
+	}
+	readDisk(false)
+	sessionRequest(t, mesh, http.MethodPost, "/api/watchdog/alerts/"+alert.AlertID+"/ack", "", nil, http.StatusOK, nil)
+	readDisk(true)
+	mesh.Close()
+	server.Close()
+
+	reopened, _ := startTokenTestHub(t, cfg)
+	var status protocol.WatchdogStatus
+	sessionRequest(t, reopened, http.MethodGet, "/api/watchdog", "", nil, http.StatusOK, &status)
+	restored := watchdogAlertFor(t, status, job.JobID, protocol.WatchdogDispatchTimeout)
+	if restored.AlertID != alert.AlertID || !restored.Acknowledged || !restored.DetectedAt.Equal(alert.DetectedAt) {
+		t.Fatalf("alert was changed after restarting: %+v", restored)
+	}
+	reopened.mu.Lock()
+	active := len(reopened.watchdog.activeKeys)
+	reopened.mu.Unlock()
+	if active != 0 {
+		t.Fatalf("restarted watchdog loaded %d active anomaly keys", active)
+	}
+}
+
+func TestOpenWatchdogBoundsAndValidatesHistory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "watchdog", "alerts.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	alerts := make([]protocol.WatchdogAlert, 0, maxWatchdogAlerts+3)
+	for i := range maxWatchdogAlerts + 1 {
+		at := now.Add(time.Duration(i) * time.Second)
+		alerts = append(alerts, protocol.WatchdogAlert{
+			AlertID: requestID(), JobID: requestID(), Kind: protocol.WatchdogStalled,
+			ActionTaken: protocol.WatchdogActionAlert, DetectedAt: at, UpdatedAt: at,
+		})
+	}
+	invalid := alerts[0]
+	invalid.Kind, invalid.UpdatedAt = "invalid", now.Add(time.Hour)
+	alerts = append(alerts, alerts[1], invalid)
+	raw, err := json.Marshal(alerts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	watchdog, err := openWatchdog(dir, config.WatchdogConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watchdog.cancel()
+	_, hasOldest := watchdog.alerts[watchdogKey{alerts[0].JobID, alerts[0].Kind}]
+	_, hasNewest := watchdog.alerts[watchdogKey{alerts[maxWatchdogAlerts].JobID, alerts[maxWatchdogAlerts].Kind}]
+	if len(watchdog.alerts) != maxWatchdogAlerts || hasOldest || !hasNewest || len(watchdog.activeKeys) != 0 {
+		t.Fatalf("unexpected loaded history: %d alerts, oldest=%t, newest=%t", len(watchdog.alerts), hasOldest, hasNewest)
 	}
 }
 

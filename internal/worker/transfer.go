@@ -105,6 +105,7 @@ func (worker *Worker) transferFiles(ctx context.Context, request protocol.JobReq
 }
 
 func (worker *Worker) resolveTransferTarget(target string) (*os.Root, string, string, error) {
+	state := worker.runtimeConfig()
 	if strings.TrimSpace(target) == "" {
 		return nil, "", "", errors.New("target_dir is required")
 	}
@@ -112,12 +113,12 @@ func (worker *Worker) resolveTransferTarget(target string) (*os.Root, string, st
 		if filepath.VolumeName(target) != "" || strings.HasPrefix(filepath.ToSlash(target), "/") {
 			return nil, "", "", errors.New("target_dir must resolve within allowed_transfer_roots")
 		}
-		target = filepath.Join(worker.transferWorkspace, target)
+		target = filepath.Join(state.transferWorkspace, target)
 	}
 	target = filepath.Clean(target)
 	var best, relative string
 	matchLength := -1
-	for _, root := range worker.transferRoots {
+	for _, root := range state.transferRoots {
 		for _, base := range []string{root.declared, root.resolved} {
 			rel, err := filepath.Rel(base, target)
 			if err == nil && filepath.IsLocal(rel) && len(base) > matchLength {

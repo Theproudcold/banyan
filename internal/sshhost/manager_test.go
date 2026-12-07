@@ -360,8 +360,12 @@ func TestSSHStdioEndToEnd(t *testing.T) {
 	remote.mu.Unlock()
 	if deployed.Role != protocol.Server || deployed.Token != "" || deployed.WorkspaceRoot != "/home/cloud/work space" ||
 		deployed.Labels["transport"] != "ssh-stdio" || deployed.Labels["cloud"] != "true" ||
-		len(deployed.Plugins) != 1 || !deployed.Plugins[0].Enabled || len(deployed.AllowedTransferRoots) != 1 {
+		len(deployed.AllowedTransferRoots) != 1 {
 		t.Fatalf("unexpected remote configuration: %+v", deployed)
+	}
+	if len(deployed.Plugins) != 2 || deployed.Plugins[0].Name != "docker" || !deployed.Plugins[0].Enabled ||
+		deployed.Plugins[1].Name != "chrome-devtools" || deployed.Plugins[1].Enabled {
+		t.Fatalf("unexpected remote plugins: %+v", deployed.Plugins)
 	}
 	var job protocol.JobRecord
 	raw := api(t, mesh, cfg.Token, http.MethodPost, "/api/jobs/run", protocol.JobRequest{

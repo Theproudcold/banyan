@@ -71,7 +71,7 @@ func TestClientConnectionPrecedence(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprintf(w, `{"source":%q}`, source)
+			_, _ = fmt.Fprintf(w, `{"source":%q,"nodes":[]}`, source)
 			requests <- visit{source, auth, r.URL.Path}
 		}))
 		t.Cleanup(server.Close)
@@ -80,6 +80,7 @@ func TestClientConnectionPrecedence(t *testing.T) {
 	configHub, envHub, flagHub := target("config"), target("env"), target("flag")
 	cfg := config.Defaults()
 	cfg.HubURL, cfg.Token = configHub.URL, "config-fixture"
+	cfg.Offload = config.OffloadConfig{Mode: config.OffloadManual, CustomRules: "CLI fixture policy"}
 	cfg.HeartbeatIntervalMS = 30
 	cfg.DataDir, cfg.WorkspaceRoot = t.TempDir(), t.TempDir()
 	path := filepath.Join(t.TempDir(), "client.json")
@@ -115,13 +116,28 @@ func TestClientConnectionPrecedence(t *testing.T) {
 				if err := cmd.Start(); err != nil {
 					t.Fatal(err)
 				}
-				var got visit
-				select {
-				case got = <-requests:
-				case <-time.After(8 * time.Second):
-					_ = cmd.Process.Kill()
-					_ = cmd.Wait()
-					t.Fatalf("Hub did not receive the request: %s", &stderr)
+				wantPath, wantRequests := "/api/status", 1
+				switch subcommand {
+				case "worker":
+					wantPath = "/ws/worker"
+				case "mcp":
+					wantRequests = 2 // initialize probe and cluster_status call
+				}
+				want := visit{source, "Bearer " + source + "-fixture", wantPath}
+				deadline := time.After(8 * time.Second)
+				for range wantRequests {
+					select {
+					case got := <-requests:
+						if got != want {
+							_ = cmd.Process.Kill()
+							_ = cmd.Wait()
+							t.Fatalf("unexpected connection: source=%s path=%s", got.source, got.path)
+						}
+					case <-deadline:
+						_ = cmd.Process.Kill()
+						_ = cmd.Wait()
+						t.Fatalf("Hub did not receive the request: %s", &stderr)
+					}
 				}
 				if input != nil {
 					_ = input.Close()
@@ -129,16 +145,20 @@ func TestClientConnectionPrecedence(t *testing.T) {
 				if err := cmd.Wait(); err != nil {
 					t.Fatalf("CLI exited: %v, stderr: %s", err, &stderr)
 				}
-				wantPath := "/api/status"
 				if subcommand == "worker" {
-					wantPath = "/ws/worker"
 					if stdout.Len() != 0 || !strings.Contains(stderr.String(), "dialing") ||
 						!strings.Contains(stderr.String(), "registered node") || strings.Contains(stderr.String(), source+"-fixture") {
 						t.Fatalf("unexpected worker stdout or logs: %q / %q", &stdout, &stderr)
 					}
 				}
-				if got != (visit{source, "Bearer " + source + "-fixture", wantPath}) {
-					t.Fatalf("unexpected connection: source=%s path=%s", got.source, got.path)
+				if subcommand == "mcp" {
+					var reply protocol.RPCMessage
+					var initialized struct{ Instructions string }
+					if json.NewDecoder(&stdout).Decode(&reply) != nil || reply.Error != nil || string(reply.ID) != "1" ||
+						json.Unmarshal(reply.Result, &initialized) != nil ||
+						!strings.Contains(initialized.Instructions, "`manual`") || !strings.Contains(initialized.Instructions, cfg.Offload.CustomRules) {
+						t.Fatalf("MCP initialization missing configured policy: %+v", reply)
+					}
 				}
 			})
 		}

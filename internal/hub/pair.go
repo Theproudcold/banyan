@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,23 +29,29 @@ const (
 	pairGlobalLimit  = 10
 	pairIPLockout    = 60 * time.Second
 	maxPairBodyBytes = 1024
+	PairScopeAdmin   = "admin"
+	PairScopeWorker  = "worker"
 )
 
 var (
 	errPairTTL     = errors.New("pair code TTL must be between 30 and 600 seconds")
 	errInvalidPair = errors.New("invalid or expired pair code")
 	errPairLocked  = errors.New("too many pair attempts, try again later")
+	errPairScope   = errors.New("pair scope must be admin or worker")
 )
 
 type PairCode struct {
 	Code      string    `json:"code"`
 	ExpiresAt time.Time `json:"expires_at"`
+	Scope     string    `json:"scope,omitempty"`
 }
 
 type ClaimResult struct {
 	Token   string `json:"token"`
 	HubName string `json:"hub_name"`
 	Version string `json:"version"`
+	Scope   string `json:"scope,omitempty"`
+	NodeID  string `json:"node_id,omitempty"`
 }
 
 // pairState is protected by Hub.mu.
@@ -93,6 +100,10 @@ func (hub *Hub) SetHubName(name string) {
 
 // CreatePairCode replaces the active code. A zero TTL uses the default.
 func (hub *Hub) CreatePairCode(ttl time.Duration) (PairCode, error) {
+	return hub.createPairCode(ttl, PairScopeAdmin)
+}
+
+func (hub *Hub) createPairCode(ttl time.Duration, scope string) (PairCode, error) {
 	if ttl == 0 {
 		ttl = defaultPairTTL
 	}
@@ -116,7 +127,7 @@ func (hub *Hub) CreatePairCode(ttl time.Duration) (PairCode, error) {
 		}
 		now := time.Now().UTC()
 		hub.pairing.clear(now)
-		active := PairCode{Code: code, ExpiresAt: now.Add(ttl)}
+		active := PairCode{Code: code, ExpiresAt: now.Add(ttl), Scope: scope}
 		hub.pairing.active = active
 		return active, nil
 	}
@@ -124,6 +135,13 @@ func (hub *Hub) CreatePairCode(ttl time.Duration) (PairCode, error) {
 
 // ClaimPairCode consumes the active code and returns the HTTP status for the result.
 func (hub *Hub) ClaimPairCode(remoteAddr, code string) (ClaimResult, int, error) {
+	return hub.claimPairCode(remoteAddr, code, "", "")
+}
+
+func (hub *Hub) claimPairCode(remoteAddr, code, scope, nodeID string) (ClaimResult, int, error) {
+	if scope != "" && scope != PairScopeAdmin && scope != PairScopeWorker {
+		return ClaimResult{}, http.StatusBadRequest, errPairScope
+	}
 	ip := pairClientIP(remoteAddr)
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
@@ -144,8 +162,43 @@ func (hub *Hub) ClaimPairCode(remoteAddr, code string) (ClaimResult, int, error)
 		return ClaimResult{}, http.StatusUnauthorized, errInvalidPair
 	}
 	if subtle.ConstantTimeCompare([]byte(pair.active.Code), []byte(code)) == 1 {
+		if pair.active.Scope == PairScopeWorker && scope == PairScopeAdmin {
+			return ClaimResult{}, http.StatusForbidden, errors.New("this pairing code only permits worker access")
+		}
+		result := ClaimResult{HubName: hub.hubName, Version: version.Version}
+		if pair.active.Scope == PairScopeWorker || scope == PairScopeWorker {
+			if nodeID != "" && !validTokenNodeID(nodeID) {
+				return ClaimResult{}, http.StatusBadRequest, errors.New("invalid worker node ID")
+			}
+			if nodeID == "" {
+				for {
+					var random [4]byte
+					if _, err := rand.Read(random[:]); err != nil {
+						return ClaimResult{}, http.StatusInternalServerError, errors.New("could not generate worker node ID")
+					}
+					nodeID = "node-" + hex.EncodeToString(random[:])
+					_, configured := hub.tokens.configured[nodeID]
+					_, issued := hub.tokens.issued[nodeID]
+					_, known := hub.nodes[nodeID]
+					if !configured && !issued && !known {
+						break
+					}
+				}
+			}
+			issued, err := hub.issueWorkerTokenLocked(strings.TrimSpace(nodeID))
+			if errors.Is(err, errConfiguredWorkerToken) {
+				return ClaimResult{}, http.StatusConflict, err
+			}
+			if err != nil {
+				hub.logger.Printf("could not save paired worker token: %v", err)
+				return ClaimResult{}, http.StatusInternalServerError, errors.New("could not save worker token")
+			}
+			result.Token, result.Scope, result.NodeID = issued.Token, PairScopeWorker, issued.NodeID
+		} else {
+			result.Token, result.Scope = hub.rawToken, PairScopeAdmin
+		}
 		pair.clear(now)
-		return ClaimResult{Token: hub.rawToken, HubName: hub.hubName, Version: version.Version}, http.StatusOK, nil
+		return result, http.StatusOK, nil
 	}
 
 	attempt.failures++
@@ -179,7 +232,8 @@ func pairClientIP(remoteAddr string) string {
 func (hub *Hub) servePairCreate(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var request struct {
-		TTLSec int64 `json:"ttl_sec"`
+		TTLSec int64  `json:"ttl_sec"`
+		Scope  string `json:"scope"`
 	}
 	if err := readPairJSON(w, r, &request); err != nil && !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "invalid pair creation request")
@@ -189,7 +243,12 @@ func (hub *Hub) servePairCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errPairTTL.Error())
 		return
 	}
-	pair, err := hub.CreatePairCode(time.Duration(request.TTLSec) * time.Second)
+	scope := cmp.Or(request.Scope, PairScopeAdmin)
+	if scope != PairScopeAdmin && scope != PairScopeWorker {
+		writeError(w, http.StatusBadRequest, errPairScope.Error())
+		return
+	}
+	pair, err := hub.createPairCode(time.Duration(request.TTLSec)*time.Second, scope)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not create pair code")
 		return
@@ -200,13 +259,15 @@ func (hub *Hub) servePairCreate(w http.ResponseWriter, r *http.Request) {
 func (hub *Hub) servePairClaim(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var request struct {
-		Code string `json:"code"`
+		Code   string `json:"code"`
+		Scope  string `json:"scope"`
+		NodeID string `json:"node_id"`
 	}
 	if err := readPairJSON(w, r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid pair claim request")
 		return
 	}
-	result, status, err := hub.ClaimPairCode(r.RemoteAddr, request.Code)
+	result, status, err := hub.claimPairCode(r.RemoteAddr, request.Code, request.Scope, request.NodeID)
 	if err != nil {
 		writeError(w, status, err.Error())
 		return

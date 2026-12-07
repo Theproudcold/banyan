@@ -223,13 +223,17 @@ func (hub *Hub) issueWorkerToken(nodeID string) (IssuedToken, error) {
 	if !validTokenNodeID(nodeID) || strings.TrimSpace(nodeID) != nodeID {
 		return IssuedToken{}, errors.New("invalid worker node ID")
 	}
-	token := IssuedToken{NodeID: nodeID, Token: config.GenerateToken(), CreatedAt: time.Now().UTC()}
-	digest := sha256.Sum256([]byte(token.Token))
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
+	return hub.issueWorkerTokenLocked(nodeID)
+}
+
+func (hub *Hub) issueWorkerTokenLocked(nodeID string) (IssuedToken, error) {
 	if _, exists := hub.tokens.configured[nodeID]; exists {
 		return IssuedToken{}, errConfiguredWorkerToken
 	}
+	token := IssuedToken{NodeID: nodeID, Token: config.GenerateToken(), CreatedAt: time.Now().UTC()}
+	digest := sha256.Sum256([]byte(token.Token))
 	old, replaced := hub.tokens.issued[nodeID]
 	issued := maps.Clone(hub.tokens.issued)
 	issued[nodeID] = storedToken{digest: digest, createdAt: token.CreatedAt}

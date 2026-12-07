@@ -32,11 +32,20 @@ type DiscoverResponse struct {
 	HTTPPort    int    `json:"http_port"`
 	OnlineNodes int    `json:"online_nodes"`
 	Version     string `json:"version"`
+	TLS         bool   `json:"tls,omitempty"`
+}
+
+func (response DiscoverResponse) address(host string) string {
+	scheme := "http"
+	if response.TLS {
+		scheme = "https"
+	}
+	return scheme + "://" + net.JoinHostPort(host, strconv.Itoa(response.HTTPPort))
 }
 
 type DiscoveredHub struct {
 	HubName     string
-	Address     string // HTTP base URL built from the response's source IP and advertised port.
+	Address     string // Base URL built from the response's source IP and advertised port.
 	Host        string
 	HTTPPort    int
 	OnlineNodes int
@@ -51,6 +60,11 @@ type DiscoveryResponder struct {
 
 // StartDiscoveryResponder listens for IPv4 probes and replies to each sender.
 func StartDiscoveryResponder(listenAddr, hubName string, httpPort int, onlineCount func() int, logger *log.Logger) (*DiscoveryResponder, error) {
+	return StartDiscoveryResponderWithTLS(listenAddr, hubName, httpPort, false, onlineCount, logger)
+}
+
+// StartDiscoveryResponderWithTLS also advertises whether the Hub uses HTTPS.
+func StartDiscoveryResponderWithTLS(listenAddr, hubName string, httpPort int, useTLS bool, onlineCount func() int, logger *log.Logger) (*DiscoveryResponder, error) {
 	if httpPort < 1 || httpPort > 65535 {
 		return nil, errors.New("discovery requires a valid HTTP port")
 	}
@@ -64,7 +78,7 @@ func StartDiscoveryResponder(listenAddr, hubName string, httpPort int, onlineCou
 	}
 	responder := &DiscoveryResponder{conn: conn, done: make(chan struct{})}
 	responder.SetHubName(hubName)
-	go responder.serve(httpPort, onlineCount, logger)
+	go responder.serve(httpPort, useTLS, onlineCount, logger)
 	return responder, nil
 }
 
@@ -83,11 +97,11 @@ func (responder *DiscoveryResponder) Close() error {
 
 func (responder *DiscoveryResponder) SetHubName(name string) { responder.name.Store(&name) }
 
-func (responder *DiscoveryResponder) serve(httpPort int, onlineCount func() int, logger *log.Logger) {
+func (responder *DiscoveryResponder) serve(httpPort int, useTLS bool, onlineCount func() int, logger *log.Logger) {
 	defer close(responder.done)
 	// A full-size receive buffer lets us ignore oversized datagrams on Windows too.
 	var buffer [1 << 16]byte
-	response := DiscoverResponse{Magic: DiscoverMagic, HTTPPort: httpPort, Version: version.Version}
+	response := DiscoverResponse{Magic: DiscoverMagic, HTTPPort: httpPort, Version: version.Version, TLS: useTLS}
 	for {
 		n, sender, err := responder.conn.ReadFromUDPAddrPort(buffer[:])
 		if err != nil {
@@ -111,7 +125,7 @@ func (responder *DiscoveryResponder) serve(httpPort int, onlineCount func() int,
 	}
 }
 
-// DiscoverHubs broadcasts an IPv4 probe and returns unique HTTP endpoints.
+// DiscoverHubs broadcasts an IPv4 probe and returns unique Hub endpoints.
 // A zero port uses DiscoverPort and a nonpositive timeout uses two seconds.
 func DiscoverHubs(ctx context.Context, timeout time.Duration, port int) ([]DiscoveredHub, error) {
 	if err := ctx.Err(); err != nil {
@@ -178,7 +192,7 @@ func DiscoverHubs(ctx context.Context, timeout time.Duration, port int) ([]Disco
 			continue
 		}
 		host := sender.Addr().Unmap().String()
-		address := "http://" + net.JoinHostPort(host, strconv.Itoa(response.HTTPPort))
+		address := response.address(host)
 		if !seen[address] {
 			seen[address] = true
 			found = append(found, DiscoveredHub{

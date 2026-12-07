@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -31,10 +32,11 @@ const maxInlineDiffBytes = 2 << 20
 
 func (worker *Worker) execute(ctx context.Context, request protocol.JobRequest) (result protocol.JobResult) {
 	start := time.Now()
+	maxOutputBytes := worker.runtimeConfig().cfg.MaxOutputBytes
 	result = protocol.JobResult{JobID: request.JobID, Status: protocol.Failed, ExitCode: -1}
 	defer func() {
 		result.DurationMS = time.Since(start).Milliseconds()
-		result.Summary = logclean.Limit(strings.ToValidUTF8(result.Summary, ""), worker.cfg.MaxOutputBytes)
+		result.Summary = logclean.Limit(strings.ToValidUTF8(result.Summary, ""), maxOutputBytes)
 		if result.Plugin != nil {
 			return
 		}
@@ -88,11 +90,12 @@ func (worker *Worker) checkGUI(ctx context.Context) error {
 	}
 	worker.mu.Lock()
 	paused := worker.paused
+	protected := worker.info.Role == protocol.Workstation || worker.info.Labels["gui"] == "protected"
 	worker.mu.Unlock()
 	if paused {
 		return errors.New("worker is paused")
 	}
-	if worker.info.Role == protocol.Workstation || worker.info.Labels["gui"] == "protected" {
+	if protected {
 		return errors.New("GUI jobs are blocked by workstation desktop protection")
 	}
 	desktop := worker.collect()
@@ -177,7 +180,7 @@ func (worker *Worker) syncRepo(ctx context.Context, request protocol.JobRequest,
 	if err := json.Unmarshal(request.Payload, &input); err != nil {
 		return err
 	}
-	workspace, err := worker.workspaces.Acquire(ctx, input.Snapshot, gitsync.TestOverlay, request.JobID)
+	workspace, err := worker.runtimeConfig().workspaces.Acquire(ctx, input.Snapshot, gitsync.TestOverlay, request.JobID)
 	if err != nil {
 		return err
 	}
@@ -200,6 +203,7 @@ func syncResult(workspace *gitsync.Workspace, snapshot *protocol.SyncPayload) *p
 }
 
 func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest, result *protocol.JobResult) error {
+	cfg := worker.runtimeConfig().cfg
 	if request.Kind == protocol.Command && (request.TimeoutSec < 0 || request.TimeoutSec > 86400) {
 		return errors.New("timeout_sec must be between 0 and 86400")
 	}
@@ -215,7 +219,7 @@ func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest
 	output := &jobOutput{
 		file: file, jobID: request.JobID, offerLog: worker.offerLog,
 		commandName: commandName,
-		cleaner:     logclean.NewStreamCleaner(commandName, worker.cfg.MaxOutputBytes),
+		cleaner:     logclean.NewStreamCleaner(commandName, cfg.MaxOutputBytes),
 	}
 	stopStreaming := output.startStreaming()
 	switch request.Kind {
@@ -224,7 +228,7 @@ func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest
 		result.ExitCode, err = worker.runCommand(runCtx, protocol.PipelineStep{
 			Command: request.Command, Args: request.Args, Dir: request.Dir, Env: request.Env,
 			Shell: request.Shell, Stdin: request.Stdin,
-		}, worker.cfg.WorkspaceRoot, false, output)
+		}, cfg.WorkspaceRoot, false, output)
 		if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 			err = context.Cause(runCtx)
 		}
@@ -251,7 +255,7 @@ func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest
 		worker.requestAgentProbe(request.JobID)
 	}
 	if timedOut && !strings.Contains(result.Summary, timeoutErr.Error()) {
-		budget := worker.cfg.MaxOutputBytes
+		budget := cfg.MaxOutputBytes
 		for _, line := range result.ErrorHighlights {
 			budget -= len(line)
 		}
@@ -264,12 +268,13 @@ func (worker *Worker) summarize(output *jobOutput, result *protocol.JobResult) {
 	cleaned := output.cleaner.Finish()
 	result.RawBytes, result.Summary, result.ErrorHighlights = cleaned.RawBytes, cleaned.Summary, cleaned.ErrorHighlights
 	if len(result.ErrorHighlights) == 0 && output.stderr.Len() > 0 {
-		stderr := logclean.CleanAndSummarize(output.commandName, output.stderr.Bytes(), worker.cfg.MaxOutputBytes).Summary
-		remaining := worker.cfg.MaxOutputBytes - len(result.Summary)
+		maxOutputBytes := worker.runtimeConfig().cfg.MaxOutputBytes
+		stderr := logclean.CleanAndSummarize(output.commandName, output.stderr.Bytes(), maxOutputBytes).Summary
+		remaining := maxOutputBytes - len(result.Summary)
 		// Keep stderr diagnostics even when there is no conventional error prefix.
 		if remaining < min(256, len(stderr)) {
-			remaining = min(worker.cfg.MaxOutputBytes/4, len(stderr))
-			result.Summary = logclean.Limit(result.Summary, worker.cfg.MaxOutputBytes-remaining)
+			remaining = min(maxOutputBytes/4, len(stderr))
+			result.Summary = logclean.Limit(result.Summary, maxOutputBytes-remaining)
 		}
 		for line := range strings.SplitSeq(stderr, "\n") {
 			line = logclean.Limit(strings.TrimSpace(line), min(240, remaining))
@@ -325,9 +330,10 @@ func (worker *Worker) runPipeline(ctx context.Context, request protocol.JobReque
 		}
 		cancel()
 	}()
-	root := worker.cfg.WorkspaceRoot
+	state := worker.runtimeConfig()
+	root := state.cfg.WorkspaceRoot
 	if input.Snapshot != nil {
-		workspace, err := worker.workspaces.Acquire(pipeCtx, input.Snapshot, gitsync.TestOverlay, request.JobID)
+		workspace, err := state.workspaces.Acquire(pipeCtx, input.Snapshot, gitsync.TestOverlay, request.JobID)
 		if err != nil {
 			return err
 		}
@@ -381,11 +387,16 @@ func (worker *Worker) runCodex(ctx context.Context, request protocol.JobRequest,
 	if strings.TrimSpace(input.Prompt) == "" || input.TimeoutSec < 0 || input.TimeoutSec > 86400 {
 		return errors.New("Codex requires a prompt and a timeout between 0 and 86400 seconds")
 	}
-	args, err := codexExecArgs(worker.cfg.CodexArgs, input)
+	state := worker.runtimeConfig()
+	codex := state.agents["codex"]
+	if codex.Enabled != nil && !*codex.Enabled {
+		return errors.New("agent \"codex\" is disabled")
+	}
+	args, err := codexExecArgs(codex.Args, input)
 	if err != nil {
 		return err
 	}
-	workspace, err := worker.workspaces.Acquire(ctx, input.Snapshot, gitsync.WriteBranch, request.JobID)
+	workspace, err := state.workspaces.Acquire(ctx, input.Snapshot, gitsync.WriteBranch, request.JobID)
 	if err != nil {
 		return err
 	}
@@ -396,7 +407,7 @@ func (worker *Worker) runCodex(ctx context.Context, request protocol.JobRequest,
 		timeout = time.Duration(input.TimeoutSec) * time.Second
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	bin := worker.cfg.CodexBin
+	bin := cmp.Or(codex.Bin, "codex")
 	if filepath.Base(bin) == bin {
 		if path, found := worker.discovery.resolveBin(bin); found {
 			bin = path
@@ -425,7 +436,8 @@ func (worker *Worker) runAgent(ctx context.Context, request protocol.JobRequest,
 	if input.ContinueJobID != "" && input.BaseBranch == "" {
 		return errors.New("remote agent continuation requires a base branch")
 	}
-	cfg, ok := worker.discovery.agents[input.Agent]
+	state := worker.runtimeConfig()
+	cfg, ok := state.agents[input.Agent]
 	if !ok {
 		return fmt.Errorf("unknown agent %q", input.Agent)
 	}
@@ -460,7 +472,7 @@ func (worker *Worker) runAgent(ctx context.Context, request protocol.JobRequest,
 	}
 	runCtx, cancel := withJobTimeout(ctx, seconds, "agent "+input.Agent)
 	defer cancel()
-	workspace, err := worker.workspaces.AcquireWriteBranch(runCtx, input.Snapshot, request.JobID, gitsync.WriteBranchOptions{
+	workspace, err := state.workspaces.AcquireWriteBranch(runCtx, input.Snapshot, request.JobID, gitsync.WriteBranchOptions{
 		BaseBranch: input.BaseBranch, AllowOverlay: input.IncludeOverlay,
 	})
 	if err != nil {
@@ -635,7 +647,7 @@ func (worker *Worker) runCommand(ctx context.Context, step protocol.PipelineStep
 			return -1, err
 		}
 	} else {
-		command, args := logclean.MaybeWrapRTK(worker.cfg.UseRTK, step.Command, step.Args)
+		command, args := logclean.MaybeWrapRTK(worker.runtimeConfig().cfg.UseRTK, step.Command, step.Args)
 		if !filepath.IsAbs(command) && filepath.VolumeName(command) == "" && filepath.Base(command) != command {
 			command, err = filepath.Abs(filepath.Join(dir, command))
 			if err != nil {
@@ -871,10 +883,34 @@ func (worker *Worker) reply(ctx context.Context, envelope protocol.Envelope, rep
 		timeout = 120 * time.Second
 	} else if envelope.Type == protocol.FetchFiles {
 		timeout = 60 * time.Second
+	} else if envelope.Type == protocol.GetNodeConfig || envelope.Type == protocol.UpdateNodeConfig {
+		timeout = 25 * time.Second
 	}
 	operation, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	switch envelope.Type {
+	case protocol.GetNodeConfig:
+		var request *protocol.GetNodeConfigRequest
+		result := protocol.NodeConfigSnapshot{NodeID: worker.runtimeConfig().cfg.NodeID}
+		if err := json.Unmarshal(envelope.Payload, &request); err != nil {
+			result.Error = err.Error()
+		} else if request == nil {
+			result.Error = "node configuration request requires a JSON object"
+		} else {
+			result = worker.GetNodeConfig(operation, *request)
+		}
+		reply.kind, reply.payload = protocol.NodeConfigResult, result
+	case protocol.UpdateNodeConfig:
+		var request *protocol.UpdateNodeConfigRequest
+		result := protocol.UpdateNodeConfigResponse{NodeID: worker.runtimeConfig().cfg.NodeID}
+		if err := json.Unmarshal(envelope.Payload, &request); err != nil {
+			result.Error = err.Error()
+		} else if request == nil {
+			result.Error = "node configuration request requires a JSON object"
+		} else {
+			result = worker.UpdateNodeConfig(operation, *request)
+		}
+		reply.kind, reply.payload = protocol.UpdateNodeConfigResult, result
 	case protocol.RefreshNode:
 		var request protocol.RefreshNodeRequest
 		err := json.Unmarshal(envelope.Payload, &request)
@@ -883,7 +919,7 @@ func (worker *Worker) reply(ctx context.Context, envelope protocol.Envelope, rep
 		}
 		snapshot := worker.discovery.current()
 		result := protocol.RefreshNodeResponse{
-			NodeID: worker.info.NodeID, Capabilities: snapshot.Capabilities,
+			NodeID: worker.runtimeConfig().cfg.NodeID, Capabilities: snapshot.Capabilities,
 			Agents: snapshot.Agents, Env: snapshot.Env, CapabilityRev: snapshot.CapabilityRev,
 		}
 		if err != nil {
@@ -897,7 +933,7 @@ func (worker *Worker) reply(ctx context.Context, envelope protocol.Envelope, rep
 		if err == nil {
 			result, err = worker.plugins.DiscoverWithRefresh(operation, request.Plugin, request.Refresh)
 		}
-		result.NodeID = worker.info.NodeID
+		result.NodeID = worker.runtimeConfig().cfg.NodeID
 		if err != nil {
 			result.Error = err.Error()
 		}
@@ -908,7 +944,7 @@ func (worker *Worker) reply(ctx context.Context, envelope protocol.Envelope, rep
 		err := json.Unmarshal(envelope.Payload, &request)
 		if err == nil {
 			result.RepoID, result.HEAD = request.RepoID, request.HEAD
-			result.HasHEAD, result.KnownCommits, err = worker.workspaces.ProbeHEAD(operation, request.RepoID, request.HEAD)
+			result.HasHEAD, result.KnownCommits, err = worker.runtimeConfig().workspaces.ProbeHEAD(operation, request.RepoID, request.HEAD)
 		}
 		if err != nil {
 			result.Error = err.Error()

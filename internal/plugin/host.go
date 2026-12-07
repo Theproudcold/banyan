@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"mime"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -33,6 +34,7 @@ const (
 type GUILease func(context.Context) (release func(), err error)
 
 type Host struct {
+	mu        sync.RWMutex
 	plugins   map[string]*instance
 	artifacts *logclean.ArtifactStore
 	enterGUI  GUILease
@@ -41,10 +43,12 @@ type Host struct {
 	paused    atomic.Bool
 	closed    atomic.Bool
 	idleWG    sync.WaitGroup
+	retiredWG sync.WaitGroup
 }
 
 type instance struct {
 	cfg                 config.PluginConfig
+	retired             atomic.Bool
 	gate                chan struct{}
 	mu                  sync.Mutex
 	proc                *process
@@ -65,12 +69,54 @@ func New(cfg config.Config, artifacts *logclean.ArtifactStore, enterGUI GUILease
 		plugins: make(map[string]*instance), artifacts: artifacts, enterGUI: enterGUI,
 		maxText: min(cfg.MaxOutputBytes, 1<<20), maxImage: min(cfg.MaxImageBytes, 8<<20),
 	}
+	host.Reconcile(cfg)
+	return host
+}
+
+// Reconcile keeps unchanged plugin instances and retires processes whose configuration changed.
+func (host *Host) Reconcile(cfg config.Config) {
+	enabled := make(map[string]config.PluginConfig, len(cfg.Plugins))
 	for _, item := range cfg.Plugins {
 		if item.Enabled {
-			host.plugins[item.Name] = &instance{cfg: item, gate: make(chan struct{}, 1)}
+			enabled[item.Name] = item
 		}
 	}
-	return host
+	host.mu.Lock()
+	if host.closed.Load() {
+		host.mu.Unlock()
+		return
+	}
+	var retired []*instance
+	for name, item := range host.plugins {
+		if next, ok := enabled[name]; ok && reflect.DeepEqual(item.cfg, next) {
+			delete(enabled, name)
+			continue
+		}
+		item.retired.Store(true)
+		retired = append(retired, item)
+		delete(host.plugins, name)
+	}
+	for name, item := range enabled {
+		host.plugins[name] = &instance{cfg: item.Clone(), gate: make(chan struct{}, 1)}
+	}
+	if len(retired) > 0 {
+		host.retiredWG.Add(1)
+	}
+	host.mu.Unlock()
+	if len(retired) > 0 {
+		defer host.retiredWG.Done()
+		var processes sync.WaitGroup
+		for _, item := range retired {
+			processes.Go(func() { host.stopInstance(item, true) })
+		}
+		processes.Wait()
+	}
+}
+
+func (host *Host) lookup(name string) *instance {
+	host.mu.RLock()
+	defer host.mu.RUnlock()
+	return host.plugins[name]
 }
 
 func (host *Host) SetPaused(paused bool) {
@@ -81,23 +127,36 @@ func (host *Host) SetPaused(paused bool) {
 }
 
 func (host *Host) Close() {
+	host.mu.Lock()
 	host.closed.Store(true)
+	host.mu.Unlock()
 	host.stopProcesses(true)
+	host.retiredWG.Wait()
 	host.idleWG.Wait()
 }
 
 func (host *Host) stopProcesses(wait bool) {
+	host.mu.RLock()
+	items := make([]*instance, 0, len(host.plugins))
 	for _, item := range host.plugins {
-		item.mu.Lock()
-		host.cancelIdleLocked(item)
-		proc := item.proc
-		item.mu.Unlock()
-		if proc != nil {
-			proc.stop()
-			if wait {
-				<-proc.done
-				<-proc.readDone
-			}
+		items = append(items, item)
+	}
+	host.mu.RUnlock()
+	for _, item := range items {
+		host.stopInstance(item, wait)
+	}
+}
+
+func (host *Host) stopInstance(item *instance, wait bool) {
+	item.mu.Lock()
+	host.cancelIdleLocked(item)
+	proc := item.proc
+	item.mu.Unlock()
+	if proc != nil {
+		proc.stop()
+		if wait {
+			<-proc.done
+			<-proc.readDone
 		}
 	}
 }
@@ -148,7 +207,7 @@ func (host *Host) Discover(ctx context.Context, name string) (protocol.PluginDis
 
 func (host *Host) DiscoverWithRefresh(ctx context.Context, name string, refresh bool) (protocol.PluginDiscoverResponse, error) {
 	result := protocol.PluginDiscoverResponse{Plugin: name, Tools: []protocol.MCPTool{}}
-	item := host.plugins[name]
+	item := host.lookup(name)
 	if item == nil {
 		return result, fmt.Errorf("plugin %q is not enabled", name)
 	}
@@ -162,10 +221,10 @@ func (host *Host) DiscoverWithRefresh(ctx context.Context, name string, refresh 
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if !refresh && cached != nil {
+	if !refresh && cached != nil && !item.retired.Load() {
 		return cloneDiscovery(*cached), nil
 	}
-	err := host.withProcess(ctx, name, true, false, 0, func(ctx context.Context, proc *process) error {
+	err := host.withProcess(ctx, item, true, false, 0, func(ctx context.Context, proc *process) error {
 		if err := discoverTools(ctx, proc, &result); err != nil {
 			return err
 		}
@@ -256,7 +315,11 @@ func (host *Host) Call(ctx context.Context, request protocol.PluginCallRequest, 
 		return CallResult{}, errors.New("tool arguments must be a JSON object")
 	}
 	var reply toolReply
-	err := host.withProcess(ctx, request.Plugin, false, guiRequired, request.TimeoutSec, func(ctx context.Context, proc *process) error {
+	item := host.lookup(request.Plugin)
+	if item == nil {
+		return CallResult{}, fmt.Errorf("plugin %q is not enabled", request.Plugin)
+	}
+	err := host.withProcess(ctx, item, false, guiRequired, request.TimeoutSec, func(ctx context.Context, proc *process) error {
 		return proc.call(ctx, "tools/call", struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
@@ -356,11 +419,8 @@ func (host *Host) guard(request protocol.PluginCallRequest, id string, reply too
 	return result, nil
 }
 
-func (host *Host) withProcess(ctx context.Context, name string, discovery, gui bool, timeoutSec int, use func(context.Context, *process) error) error {
-	item := host.plugins[name]
-	if item == nil {
-		return fmt.Errorf("plugin %q is not enabled", name)
-	}
+func (host *Host) withProcess(ctx context.Context, item *instance, discovery, gui bool, timeoutSec int, use func(context.Context, *process) error) error {
+	name := item.cfg.Name
 	seconds := cmp.Or(timeoutSec, item.cfg.TimeoutSec)
 	if seconds <= 0 {
 		seconds = 120
@@ -370,6 +430,9 @@ func (host *Host) withProcess(ctx context.Context, name string, discovery, gui b
 	checkState := func() error {
 		if host.closed.Load() {
 			return errors.New("plugin host is closed")
+		}
+		if item.retired.Load() {
+			return fmt.Errorf("plugin %q configuration changed", name)
 		}
 		if !discovery && host.paused.Load() {
 			return errors.New("worker is paused")
@@ -392,7 +455,7 @@ func (host *Host) withProcess(ctx context.Context, name string, discovery, gui b
 		item.mu.Lock()
 		defer item.mu.Unlock()
 		<-item.gate
-		if proc := item.proc; proc != nil && item.idleGen == generation && !host.closed.Load() {
+		if proc := item.proc; proc != nil && item.idleGen == generation && !host.closed.Load() && !item.retired.Load() {
 			select {
 			case <-proc.stopped:
 			default:

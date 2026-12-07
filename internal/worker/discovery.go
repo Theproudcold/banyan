@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -22,8 +23,7 @@ import (
 
 type capabilityWatcher struct {
 	worker *Worker
-	agents map[string]config.AgentConfig
-	names  []string
+	agents map[string]config.AgentConfig // Guarded by worker.mu. Published maps are immutable.
 
 	scanInterval, probeInterval time.Duration
 	resolveBin                  func(string) (string, bool)
@@ -49,14 +49,8 @@ type agentProbeState struct {
 }
 
 func newCapabilityWatcher(worker *Worker) *capabilityWatcher {
-	agents := worker.cfg.EffectiveAgents()
-	names := make([]string, 0, len(agents))
-	for name := range agents {
-		names = append(names, name)
-	}
-	slices.Sort(names)
 	return &capabilityWatcher{
-		worker: worker, agents: agents, names: names,
+		worker: worker, agents: worker.cfg.EffectiveAgents(),
 		scanInterval:  discoveryInterval(worker.cfg.CapabilityScanIntervalSec, time.Minute),
 		probeInterval: discoveryInterval(worker.cfg.CapabilityDeepProbeIntervalSec, 5*time.Minute),
 		resolveBin:    agent.ResolveBin,
@@ -135,22 +129,56 @@ func (watcher *capabilityWatcher) current() protocol.NodeUpdatePayload {
 	return watcher.snapshot
 }
 
-func (watcher *capabilityWatcher) refresh(ctx context.Context, deep bool) error {
+func (watcher *capabilityWatcher) lock(ctx context.Context) error {
 	select {
 	case watcher.gate <- struct{}{}:
-		defer func() { <-watcher.gate }()
+		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (watcher *capabilityWatcher) unlock() { <-watcher.gate }
+
+func (watcher *capabilityWatcher) refresh(ctx context.Context, deep bool) error {
+	if err := watcher.lock(ctx); err != nil {
+		return err
+	}
+	defer watcher.unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	worker := watcher.worker
+	state := worker.runtimeConfig()
+	env := nodeEnvironment(state.transferWorkspace, state.transferRoots, cmp.Or(state.agents["codex"].Bin, "codex"))
+	previous := watcher.current()
+	if previous.Env != nil {
+		env.Devices = previous.Env.Devices
+	}
+	statuses, fingerprintChanged, err := watcher.scan(ctx, deep, state.agents, env)
+	if err != nil {
+		return err
+	}
+	worker.mu.Lock()
+	watcher.publishLocked(statuses, env, nil, false)
+	worker.mu.Unlock()
+	if !deep && fingerprintChanged && previous.CapabilityRev != 0 {
+		signalDiscovery(watcher.probeNow)
+	}
+	return nil
+}
 
-	probes := make([]agentProbeState, len(watcher.names))
-	statuses := make([]protocol.AgentStatus, len(watcher.names))
+// scan runs with gate held. The caller publishes its results under worker.mu.
+func (watcher *capabilityWatcher) scan(ctx context.Context, deep bool, agents map[string]config.AgentConfig, env *protocol.NodeEnvironment) ([]protocol.AgentStatus, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	names := slices.Sorted(maps.Keys(agents))
+	probes := make([]agentProbeState, len(names))
+	statuses := make([]protocol.AgentStatus, len(names))
 	fingerprintChanged := false
-	for i, name := range watcher.names {
-		status, binary, auth := watcher.scanAgent(name)
+	for i, name := range names {
+		status, binary, auth := watcher.scanAgent(name, agents[name])
 		state := watcher.probes[name]
 		fingerprintChanged = fingerprintChanged || binary != state.binary || auth != state.auth
 		if binary != state.binary {
@@ -160,21 +188,13 @@ func (watcher *capabilityWatcher) refresh(ctx context.Context, deep bool) error 
 		probes[i], statuses[i] = state, status
 	}
 
-	previous := watcher.current()
-	initialEnv := *watcher.worker.info.Env
-	env := &initialEnv
-	if previous.Env != nil {
-		worker := watcher.worker
-		env = nodeEnvironment(worker.transferWorkspace, worker.transferRoots, worker.cfg.CodexBin)
-		env.Devices = previous.Env.Devices
-	}
 	if deep {
 		var tasks sync.WaitGroup
 		var devices protocol.DeviceCapabilities
 		tasks.Go(func() { devices = watcher.probeDevices(ctx) })
 		for i, status := range statuses {
 			if status.Status == protocol.AgentReady {
-				tasks.Go(func() { watcher.checkVersion(ctx, status, &probes[i]) })
+				tasks.Go(func() { watcher.checkVersion(ctx, agents[status.Name], status.BinPath, &probes[i]) })
 			}
 		}
 		tasks.Wait()
@@ -183,7 +203,7 @@ func (watcher *capabilityWatcher) refresh(ctx context.Context, deep bool) error 
 		env.Devices = &devices
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, false, err
 	}
 	if watcher.probes == nil {
 		watcher.probes = make(map[string]agentProbeState, len(probes))
@@ -196,15 +216,10 @@ func (watcher *capabilityWatcher) refresh(ctx context.Context, deep bool) error 
 			status.Status, status.Detail = state.status, state.detail
 		}
 	}
-	watcher.publish(statuses, env)
-	if !deep && fingerprintChanged && previous.CapabilityRev != 0 {
-		signalDiscovery(watcher.probeNow)
-	}
-	return nil
+	return statuses, fingerprintChanged, nil
 }
 
-func (watcher *capabilityWatcher) scanAgent(name string) (status protocol.AgentStatus, binary, auth string) {
-	cfg := watcher.agents[name]
+func (watcher *capabilityWatcher) scanAgent(name string, cfg config.AgentConfig) (status protocol.AgentStatus, binary, auth string) {
 	status = protocol.AgentStatus{
 		Name: name, Adapter: cfg.Adapter, Status: protocol.AgentUnavailable,
 		AuthStatus: protocol.AuthUnknown, CheckedAt: time.Now().UTC(),
@@ -235,9 +250,8 @@ func (watcher *capabilityWatcher) scanAgent(name string) (status protocol.AgentS
 	return status, binary, auth
 }
 
-func (watcher *capabilityWatcher) checkVersion(ctx context.Context, status protocol.AgentStatus, state *agentProbeState) {
-	cfg := watcher.agents[status.Name]
-	version, err := watcher.probeVersion(ctx, status.BinPath, cfg.HealthArgs, cfg.Env)
+func (watcher *capabilityWatcher) checkVersion(ctx context.Context, cfg config.AgentConfig, bin string, state *agentProbeState) {
+	version, err := watcher.probeVersion(ctx, bin, cfg.HealthArgs, cfg.Env)
 	switch {
 	case err == nil:
 		state.version = version
@@ -267,18 +281,19 @@ func readiness(status string) int {
 	}
 }
 
-func (watcher *capabilityWatcher) publish(statuses []protocol.AgentStatus, env *protocol.NodeEnvironment) {
+func (watcher *capabilityWatcher) publishLocked(statuses []protocol.AgentStatus, env *protocol.NodeEnvironment, changedAgents map[string]bool, configChanged bool) {
 	worker := watcher.worker
-	worker.mu.Lock()
-	defer worker.mu.Unlock()
-	if len(watcher.snapshot.Agents) == len(statuses) {
-		for id, job := range worker.active {
-			i, found := slices.BinarySearch(watcher.names, job.agent)
-			if found && readiness(statuses[i].Status) < readiness(watcher.snapshot.Agents[i].Status) {
-				statuses[i] = watcher.snapshot.Agents[i]
-				job.rescan = true
-				worker.active[id] = job
-			}
+	for id, job := range worker.active {
+		if changedAgents[job.agent] || job.agent == "" {
+			continue
+		}
+		compare := func(status protocol.AgentStatus, name string) int { return cmp.Compare(status.Name, name) }
+		i, found := slices.BinarySearchFunc(statuses, job.agent, compare)
+		j, previous := slices.BinarySearchFunc(watcher.snapshot.Agents, job.agent, compare)
+		if found && previous && readiness(statuses[i].Status) < readiness(watcher.snapshot.Agents[j].Status) {
+			statuses[i] = watcher.snapshot.Agents[j]
+			job.rescan = true
+			worker.active[id] = job
 		}
 	}
 
@@ -319,12 +334,13 @@ func (watcher *capabilityWatcher) publish(statuses []protocol.AgentStatus, env *
 	}{caps, stable, env.Devices})
 	hash := sha256.Sum256(raw)
 	rev := watcher.snapshot.CapabilityRev
-	if rev == 0 || hash != watcher.hash {
+	if configChanged || rev == 0 || hash != watcher.hash {
 		watcher.hash = hash
 		rev++
 		signalDiscovery(watcher.changed)
 	}
 	watcher.snapshot = protocol.NodeUpdatePayload{Capabilities: caps, Agents: statuses, Env: env, CapabilityRev: rev}
+	worker.info.Env = env
 }
 
 func probeDevices(ctx context.Context) protocol.DeviceCapabilities {

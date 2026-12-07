@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -41,6 +42,9 @@ const (
 
 type Worker struct {
 	cfg               config.Config
+	configSaver       func(config.Config) error
+	configUpdate      sync.Mutex
+	configRevision    uint64
 	url               string
 	tlsConfig         *tls.Config
 	info              protocol.NodeInfo
@@ -56,7 +60,7 @@ type Worker struct {
 	transferSlot      chan struct{}
 
 	GUIExclusive sync.Mutex
-	mu           sync.Mutex
+	mu           sync.Mutex // Protects config, registration, workspace, discovery and job state.
 	paused       bool
 	guiRunning   bool
 	active       map[string]activeJob
@@ -84,6 +88,11 @@ func WithLogger(logger *log.Logger) Option {
 			worker.logger = logger
 		}
 	}
+}
+
+// WithConfigSaver persists remote changes before the worker applies them.
+func WithConfigSaver(save func(config.Config) error) Option {
+	return func(worker *Worker) { worker.configSaver = save }
 }
 
 func New(cfg config.Config, options ...Option) (*Worker, error) {
@@ -161,35 +170,14 @@ func newWorker(cfg config.Config, stdio bool, options ...Option) (*Worker, error
 	if cfg.CodexBin == "" {
 		cfg.CodexBin = "codex"
 	}
-	info := protocol.NodeInfo{
-		NodeID: cfg.NodeID, Name: cfg.NodeName, OS: runtime.GOOS, Arch: runtime.GOARCH,
-		Role: cfg.Role, Labels: cfg.Labels,
-		WorkstationMaxCPU: cfg.WorkstationMaxCPU, WorkstationMinFreeMemMB: cfg.WorkstationMinFreeMemMB,
-		MaxConcurrentJobs: cfg.MaxConcurrentJobs,
-		Env:               nodeEnvironment(workspace, roots, cfg.CodexBin),
-	}
-	addCaps := func(capabilities []string) {
-		for _, capability := range capabilities {
-			if !slices.Contains(info.Capabilities, capability) {
-				info.Capabilities = append(info.Capabilities, capability)
-			}
-		}
-	}
-	addCaps(cfg.Capabilities)
-	for _, plugin := range cfg.Plugins {
-		if !plugin.Enabled {
-			continue
-		}
-		info.Plugins = append(info.Plugins, protocol.PluginSummary{
-			Name: plugin.Name, Capabilities: plugin.Capabilities,
-			GUIExclusive: plugin.GUIExclusive, Description: plugin.Description,
-		})
-		addCaps(plugin.Capabilities)
-	}
+	cfg = cloneWorkerConfig(cfg)
+	info := protocol.NodeInfo{NodeID: cfg.NodeID, OS: runtime.GOOS, Arch: runtime.GOARCH, Role: cfg.Role, Labels: cfg.Labels}
+	applyNodeSettings(&info, cfg)
 	collector := new(metrics.Collector)
 	worker := &Worker{
 		cfg: cfg, url: address, tlsConfig: tlsCfg, info: info, collect: collector.Collect,
-		artifacts: artifacts, workspaces: workspaces,
+		configRevision: 1,
+		artifacts:      artifacts, workspaces: workspaces,
 		transferWorkspace: workspace, transferRoots: roots, transferSlot: make(chan struct{}, 1),
 		interval: time.Duration(cfg.HeartbeatIntervalMS) * time.Millisecond,
 		active:   make(map[string]activeJob), pending: make(map[string]protocol.JobResult),
@@ -350,8 +338,9 @@ func (worker *Worker) startMaintenance(ctx context.Context) func() {
 
 func (worker *Worker) runMaintenance(ctx context.Context) {
 	now := time.Now()
-	artifactAge := config.RetentionAge(cmp.Or(worker.cfg.ArtifactRetentionDays, 14))
-	artifactBytes := cmp.Or(worker.cfg.ArtifactMaxBytes, 512<<20)
+	state := worker.runtimeConfig()
+	artifactAge := config.RetentionAge(cmp.Or(state.cfg.ArtifactRetentionDays, 14))
+	artifactBytes := cmp.Or(state.cfg.ArtifactMaxBytes, 512<<20)
 	worker.mu.Lock()
 	protected := make(map[string]struct{}, len(worker.active)+len(worker.pending))
 	for id := range worker.active {
@@ -373,9 +362,9 @@ func (worker *Worker) runMaintenance(ctx context.Context) {
 		return
 	}
 
-	branchAge := config.RetentionAge(cmp.Or(worker.cfg.BranchRetentionDays, 14))
-	maxBranches := cmp.Or(worker.cfg.MaxBranchesPerRepo, 20)
-	pruned, err := worker.workspaces.PruneBranches(ctx, now, branchAge, maxBranches, protected)
+	branchAge := config.RetentionAge(cmp.Or(state.cfg.BranchRetentionDays, 14))
+	maxBranches := cmp.Or(state.cfg.MaxBranchesPerRepo, 20)
+	pruned, err := state.workspaces.PruneBranches(ctx, now, branchAge, maxBranches, protected)
 	if pruned > 0 {
 		worker.logf("pruned %d Git branches", pruned)
 	}
@@ -386,8 +375,8 @@ func (worker *Worker) runMaintenance(ctx context.Context) {
 
 func (worker *Worker) logf(format string, args ...any) {
 	message := fmt.Sprintf(format, args...)
-	if worker.cfg.Token != "" {
-		message = strings.ReplaceAll(message, worker.cfg.Token, "[redacted]")
+	if token := worker.runtimeConfig().cfg.Token; token != "" {
+		message = strings.ReplaceAll(message, token, "[redacted]")
 	}
 	worker.logger.Print(message)
 }
@@ -395,7 +384,7 @@ func (worker *Worker) logf(format string, args ...any) {
 func (worker *Worker) session(ctx context.Context) (bool, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	headers := make(http.Header)
-	headers.Set("Authorization", "Bearer "+worker.cfg.Token)
+	headers.Set("Authorization", "Bearer "+worker.runtimeConfig().cfg.Token)
 	conn, err := ws.DialWithTLS(dialCtx, worker.url, headers, worker.tlsConfig)
 	cancel()
 	if err != nil {
@@ -510,11 +499,12 @@ func (worker *Worker) sample() protocol.NodeMetrics {
 }
 
 func (worker *Worker) sampleRegistration() protocol.NodeInfo {
-	info := worker.info
-	discovery := worker.discovery.current()
-	info.Capabilities, info.Agents, info.Env, info.CapabilityRev = discovery.Capabilities, discovery.Agents, discovery.Env, discovery.CapabilityRev
-	info.Metrics = worker.collect()
+	metrics := worker.collect()
 	worker.mu.Lock()
+	info := worker.info
+	discovery := worker.discovery.snapshot
+	info.Capabilities, info.Agents, info.Env, info.CapabilityRev = discovery.Capabilities, discovery.Agents, discovery.Env, discovery.CapabilityRev
+	info.Metrics = metrics
 	info.Metrics.ActiveJobs = len(worker.active)
 	info.Metrics.GUIBusy = worker.guiRunning
 	known := make([]string, 0, len(worker.active)+len(worker.pending))
@@ -529,11 +519,30 @@ func (worker *Worker) sampleRegistration() protocol.NodeInfo {
 	worker.mu.Unlock()
 	slices.Sort(known)
 	info.KnownJobs = &known
+	info.Labels = maps.Clone(info.Labels)
+	info.Capabilities = slices.Clone(info.Capabilities)
+	info.Plugins = slices.Clone(info.Plugins)
+	for i := range info.Plugins {
+		info.Plugins[i].Capabilities = slices.Clone(info.Plugins[i].Capabilities)
+	}
+	info.Agents = cloneAgentStatuses(info.Agents)
+	if info.Env != nil {
+		env := *info.Env
+		env.Shells = slices.Clone(env.Shells)
+		env.Tools = slices.Clone(env.Tools)
+		env.AllowedTransferRoots = slices.Clone(env.AllowedTransferRoots)
+		if env.Devices != nil {
+			devices := *env.Devices
+			devices.GPUs = slices.Clone(devices.GPUs)
+			env.Devices = &devices
+		}
+		info.Env = &env
+	}
 	return info
 }
 
 func (worker *Worker) send(conn transport.Conn, kind protocol.MessageType, id string, payload any) error {
-	envelope, err := protocol.NewEnvelope(kind, id, worker.info.NodeID, payload)
+	envelope, err := protocol.NewEnvelope(kind, id, worker.runtimeConfig().cfg.NodeID, payload)
 	if err != nil {
 		return err
 	}
@@ -558,7 +567,7 @@ func (worker *Worker) read(conn transport.Conn) (protocol.Envelope, error) {
 	if err == nil {
 		err = json.Unmarshal(raw, &envelope)
 	}
-	if err == nil && envelope.NodeID != worker.info.NodeID {
+	if err == nil && envelope.NodeID != worker.runtimeConfig().cfg.NodeID {
 		err = errors.New("received message addressed to a different node")
 	}
 	return envelope, err
@@ -593,7 +602,8 @@ func (worker *Worker) receive(ctx, rpcCtx context.Context, conn transport.Conn, 
 			return err
 		}
 		worker.applyPause(state)
-	case protocol.ReadArtifact, protocol.SyncRepo, protocol.PluginDiscover, protocol.FetchFiles, protocol.RefreshNode, protocol.ProbeReady:
+	case protocol.ReadArtifact, protocol.SyncRepo, protocol.PluginDiscover, protocol.FetchFiles, protocol.RefreshNode, protocol.ProbeReady,
+		protocol.GetNodeConfig, protocol.UpdateNodeConfig:
 		go worker.reply(rpcCtx, envelope, replies)
 	}
 	return nil
@@ -673,14 +683,14 @@ func (worker *Worker) queueLocked(result protocol.JobResult) {
 
 func (worker *Worker) start(ctx context.Context, request protocol.JobRequest) {
 	request.GUIExclusive = request.GUIExclusive || protocol.RequiresGUI(request.Selector.RequireCaps)
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
 	for _, plugin := range worker.info.Plugins {
 		if plugin.Name == request.Selector.RequirePlugin && (plugin.GUIExclusive || protocol.RequiresGUI(plugin.Capabilities)) {
 			request.GUIExclusive = true
 		}
 	}
 	agentName := jobAgentName(request)
-	worker.mu.Lock()
-	defer worker.mu.Unlock()
 	if _, active := worker.active[request.JobID]; active {
 		return
 	}
