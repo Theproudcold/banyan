@@ -405,13 +405,16 @@ func (a *App) sessionExecution(c *native.Context, snap state.AppSnapshot, jobs [
 				return
 			}
 			if expanded && a.useSessionJob(c, snap, job) {
+				job = *snap.SelectedJob
 				native.Column(c.Key("call-detail")).Gap(theme.Space2).FillWidth().MinWidth(0).
 					Padding(0, 0, theme.Space2, theme.Space3).Children(func() {
 					a.jobSummary(c, job)
 					if canStopCall(job) && danger(c, "取消调用", snap.Busy || snap.Connection != state.Connected) {
 						a.confirm("取消调用", "将向执行设备发送取消请求。", "取消调用", func() { a.store.CancelJob(job.JobID) })
 					}
-					subheading(c, "完整日志")
+					if job.Terminal() && job.ArtifactID != "" {
+						subheading(c, "完整日志")
+					}
 					a.jobLog(c, snap, job)
 				})
 			}

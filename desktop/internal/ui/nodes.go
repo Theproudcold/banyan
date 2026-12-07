@@ -11,6 +11,7 @@ import (
 	"banyan/desktop/internal/host"
 	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
+	"banyan/internal/hub"
 	"banyan/internal/protocol"
 	"banyan/internal/sshhost"
 	native "github.com/egoist/mygo/ui"
@@ -48,7 +49,17 @@ func (a *App) nodes(c *native.Context, snap state.AppSnapshot) {
 		}
 		muted(c, hubLabel).Grow(1).MinWidth(0).MaxLines(1)
 		native.Row(c).Gap(theme.Space2).Shrink(0).Children(func() {
+			if snap.WorkerOnly {
+				badge(c, "仅执行权限", neutral)
+				return
+			}
 			disabled := snap.Connection != state.Connected || snap.Busy
+			if secondary(c, fmt.Sprintf("告警（%d）", snap.UnackedAlerts), disabled) {
+				a.cluster.watchdogOpen = true
+			}
+			if secondary(c, "节点令牌", disabled) {
+				a.openNodeTokens()
+			}
 			label, icon := "全部暂停", iconPause
 			if snap.Paused {
 				label, icon = "恢复全部", iconPlay
@@ -151,7 +162,7 @@ func (a *App) localMenu(c *native.Context, snap state.AppSnapshot, node state.No
 		if node.Paused {
 			label = "恢复本机接单"
 		}
-		if menu.Item(label).Disabled(!current || !snap.Runtime.WorkerRunning || snap.Busy).Chosen() {
+		if !snap.WorkerOnly && menu.Item(label).Disabled(!current || !snap.Runtime.WorkerRunning || snap.Busy).Chosen() {
 			a.toggleNode(snap, node)
 		}
 		if snap.Runtime.WorkerRunning {
@@ -278,6 +289,9 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 				}
 			}
 		})
+		if snap.WorkerOnly {
+			return
+		}
 		native.Box(c).Grow(1)
 		native.Box(c).FillWidth().Height(1).Background(paletteOf(c).Line)
 		native.Row(c).Gap(6).Wrap().Children(func() {
@@ -312,7 +326,7 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 }
 
 func (a *App) toggleGlobal(snap state.AppSnapshot) {
-	if snap.Busy || snap.Connection != state.Connected {
+	if snap.WorkerOnly || snap.Busy || snap.Connection != state.Connected {
 		return
 	}
 	if snap.Paused {
@@ -324,7 +338,7 @@ func (a *App) toggleGlobal(snap state.AppSnapshot) {
 }
 
 func (a *App) toggleNode(snap state.AppSnapshot, node state.Node) {
-	if snap.Busy || snap.Connection != state.Connected || !node.Online {
+	if snap.WorkerOnly || snap.Busy || snap.Connection != state.Connected || !node.Online {
 		return
 	}
 	if node.Paused {
@@ -336,10 +350,11 @@ func (a *App) toggleNode(snap state.AppSnapshot, node state.Node) {
 }
 
 func (a *App) openPair(snap state.AppSnapshot) {
-	if snap.Busy || snap.Connection != state.Connected {
+	if snap.WorkerOnly || snap.Busy || snap.Connection != state.Connected {
 		return
 	}
 	a.page, a.pairOpen, a.pairTab = nodesPage, true, 0
+	a.pairScope = hub.PairScopeWorker
 	a.deviceTab, a.sshForm = 0, nil
 	a.store.ClearSSHTest()
 	a.pairCommandPane = codePane{}
@@ -350,7 +365,19 @@ func (a *App) openPair(snap state.AppSnapshot) {
 	delete(a.copied, "pair-code")
 	delete(a.copied, "pair-address")
 	delete(a.copied, "pair-command")
-	a.store.CreatePair()
+	a.store.CreatePairWithScope(a.pairScope)
+}
+
+var pairScopes = []choice{
+	{hub.PairScopeWorker, "副机接入（仅执行权限，推荐）"},
+	{hub.PairScopeAdmin, "控制端接入（完整管理权限）"},
+}
+
+func (a *App) selectedPairScope() string {
+	if a.pairTab == 1 {
+		return hub.PairScopeWorker
+	}
+	return cmp.Or(a.pairScope, hub.PairScopeWorker)
 }
 
 func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
@@ -366,7 +393,7 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 			return
 		}
 		remaining := snap.Pair.ExpiresAt.Sub(c.Now())
-		active := snap.Pair.Code != "" && remaining > 0
+		validCode := snap.Pair.Code != "" && remaining > 0
 		generateDisabled := snap.Busy || snap.Connection != state.Connected
 		addresses := snap.Runtime.Addresses
 		if !slices.Contains(addresses, a.pairAddress) {
@@ -381,12 +408,12 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 			native.Row(c).FillWidth().AlignItems(native.Center).Justify(native.SpaceBetween).Gap(theme.Space2).Children(func() {
 				subheading(c, "添加设备")
 				switch {
-				case active:
+				case validCode && cmp.Or(snap.Pair.Scope, hub.PairScopeAdmin) == a.selectedPairScope():
 					statusPill(c, "剩余 "+remainingText(remaining), good)
 					c.After(time.Second)
 				case snap.Busy:
 					busyLine(c, "正在生成…")
-				case snap.Pair.Code != "":
+				case snap.Pair.Code != "" && remaining <= 0:
 					statusPill(c, "配对码已过期", caution)
 				}
 			})
@@ -397,6 +424,17 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 			smoothSegmented(c, "pair-mode", &a.pairTab, "加入方式", false, "桌面端配对", "Linux 命令行加入").AlignSelf(native.Start)
 			native.Column(c.Key(a.pairTab)).FillWidth().Gap(theme.Space3).Children(func() {
 				if a.pairTab == 0 {
+					if scope, changed := selectValue(c, "配对权限", a.selectedPairScope(), pairScopes, generateDisabled); changed {
+						a.pairScope = scope
+						a.store.CreatePairWithScope(scope)
+						c.Invalidate()
+					}
+					if a.selectedPairScope() == hub.PairScopeAdmin {
+						muted(c, "控制端可管理设备、派发任务和生成配对码。")
+					} else {
+						muted(c, "副机只接收任务并查看本机状态。")
+					}
+					active := validCode && cmp.Or(snap.Pair.Scope, hub.PairScopeAdmin) == a.selectedPairScope()
 					a.pairCodeCard(c, snap, active, generateDisabled)
 				}
 				if a.pairTab == 0 || len(addresses) > 1 {
@@ -406,13 +444,13 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 					banner(c, "当前监听地址不可从局域网访问，请检查主机的监听地址", caution)
 				}
 				if a.pairTab == 1 {
-					a.pairCommandCard(c, snap, active, generateDisabled)
+					a.pairCommandCard(c, snap, validCode && snap.Pair.Scope == hub.PairScopeWorker, generateDisabled)
 				}
 			})
 			native.Box(c).FillWidth().Height(1).Background(paletteOf(c).Line)
 			native.Row(c).FillWidth().Justify(native.SpaceBetween).AlignItems(native.Center).Gap(theme.Space2).Children(func() {
 				if action(c, "生成新码", iconRefresh, false, generateDisabled) {
-					a.store.CreatePair()
+					a.store.CreatePairWithScope(a.selectedPairScope())
 				}
 				if secondary(c, "关闭", false) {
 					a.pairOpen = false
@@ -451,7 +489,7 @@ func (a *App) pairCodeCard(c *native.Context, snap state.AppSnapshot, active, ge
 			})
 		default:
 			label, button, colors := "暂未生成可用配对码", "生成新码", neutral
-			if snap.Pair.Code != "" {
+			if snap.Pair.Code != "" && !c.Now().Before(snap.Pair.ExpiresAt) {
 				label, button, colors = "配对码已过期，重新生成后即可配对", "重新生成", caution
 			}
 			ink, background := colors.colors(c)
@@ -459,7 +497,7 @@ func (a *App) pairCodeCard(c *native.Context, snap state.AppSnapshot, active, ge
 				AlignItems(native.Center).Background(background).Border(1, paletteOf(c).Line).Radius(theme.Control).Children(func() {
 				text(c, label).FontSize(theme.Small).TextColor(ink).Grow(1).MinWidth(0)
 				if action(c, button, iconRefresh, true, generateDisabled) {
-					a.store.CreatePair()
+					a.store.CreatePairWithScope(a.selectedPairScope())
 				}
 			})
 		}
@@ -519,7 +557,7 @@ func (a *App) pairCommandCard(c *native.Context, snap state.AppSnapshot, active,
 			native.Row(c).FillWidth().AlignItems(native.Center).Gap(theme.Space2).Children(func() {
 				muted(c, "生成有效配对码后可复制加入命令").Grow(1).MinWidth(0)
 				if action(c, "生成新码", iconRefresh, true, generateDisabled) {
-					a.store.CreatePair()
+					a.store.CreatePairWithScope(hub.PairScopeWorker)
 				}
 			})
 		})
@@ -531,18 +569,36 @@ func (a *App) pairCommandCard(c *native.Context, snap state.AppSnapshot, active,
 		CopyID: "pair-command", CopyLabel: "复制加入命令", CopyToast: "已复制加入命令", CopyDisabled: snap.Busy || a.pairAddress == "",
 	})
 	muted(c, "需在目标 Linux 主机安装 banyan、curl 和 jq").FontSize(12)
+	if strings.HasPrefix(a.pairAddress, "https://") {
+		muted(c, "使用自定义 CA 时，在 Linux 上设置 BANYAN_TLS_CA 为 CA 证书路径。").FontSize(12)
+	}
 }
 
 func linuxJoin(address, code string) string {
 	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
-	return fmt.Sprintf(
-		"hub=%s\n"+
-			"if [ ! -e banyan.json ] && token=$(curl -fsS \\\n"+
-			"  -H 'Content-Type: application/json' \\\n"+
-			"  -d '%s' \"$hub/api/pair/claim\" \\\n"+
-			"  | jq -er .token) && [ -n \"$token\" ]; then\n"+
-			"  banyan init --preset linux-server \\\n"+
-			"    --hub-url \"$hub\" --token \"$token\" &&\n"+
-			"  (unset token; banyan worker --config banyan.json)\n"+
-			"fi\nunset token", quote(strings.TrimRight(address, "/")), fmt.Sprintf(`{"code":"%s"}`, code))
+	return fmt.Sprintf(`(
+  hub=%s
+  code=%s
+  ca=${BANYAN_TLS_CA:-}
+  [ ! -e banyan.json ] || exit 1
+  node_id=$(hostname) || exit
+  body=$(jq -nc --arg code "$code" \
+    --arg node_id "$node_id" \
+    '{$code, scope:"worker", $node_id}') || exit
+  claim=$(curl -fsS ${ca:+--cacert "$ca"} \
+    -H 'Content-Type: application/json' \
+    -d "$body" "$hub/api/pair/claim") || exit
+  token=$(jq -er \
+    'select(.scope == "worker") | .token' \
+    <<<"$claim") || exit
+  node_id=$(jq -er .node_id <<<"$claim") || exit
+  [ -n "$token" ] && [ -n "$node_id" ] || exit 1
+  unset claim
+  banyan init --preset linux-server \
+    --hub-url "$hub" --token "$token" \
+    --node-id "$node_id" \
+    ${ca:+--tls-ca "$ca"} || exit
+  unset token
+  banyan worker --config banyan.json
+)`, quote(strings.TrimRight(address, "/")), quote(code))
 }

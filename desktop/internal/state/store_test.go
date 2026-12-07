@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"log"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -142,6 +144,7 @@ func TestPhase2SubmissionSelectionAndArtifacts(t *testing.T) {
 
 func TestPhase2ReloadPluginsAndSaveSettings(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
+	offloadTestHome(t)
 	paths, _ := host.ConfigPaths(filepath.Join(t.TempDir(), "banyan.json"))
 	s := New(paths, nil)
 	defer s.Close()
@@ -155,6 +158,12 @@ func TestPhase2ReloadPluginsAndSaveSettings(t *testing.T) {
 		node, _ := s.LocalNode()
 		return !s.Busy && node.Online && strings.Contains(strings.Join(node.Plugins, ","), "docker")
 	})
+	offload := config.OffloadConfig{Mode: config.OffloadAggressive, CustomRules: "先检查副机能力"}
+	s.SaveOffload(offload)
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Busy && s.Settings.Offload == offload })
+	if active := s.runtime.Config().Offload; active != offload {
+		t.Fatalf("runtime policy was not updated: %+v", active)
+	}
 	settings := FullSettings{CoreSettings: initial.Settings, StartOnLogin: true, StartMinimized: true, CloseToTray: false}
 	settings.NodeName, settings.WorkspaceRoot = "已改名设备", filepath.Join(filepath.Dir(paths.Core), "new work")
 	settings.MaxConcurrentJobs, settings.WorkstationMaxCPU, settings.WorkstationMinFreeMemMB = 2, 62.5, 2048
@@ -175,11 +184,165 @@ func TestPhase2ReloadPluginsAndSaveSettings(t *testing.T) {
 		len(core.CodexArgs) != 2 || core.CodexArgs[1] != "with space" ||
 		core.Agents["claude"].Bin != "claude-custom" || core.Agents["claude"].Env["KEEP"] != "original" ||
 		core.WorkstationMaxCPU != 62.5 || core.WorkstationMinFreeMemMB != 2048 || core.MaxConcurrentJobs != 2 ||
-		!prefs.StartOnLogin || !prefs.StartMinimized || prefs.CloseToTray {
+		!prefs.StartOnLogin || !prefs.StartMinimized || prefs.CloseToTray || core.Offload != offload {
 		t.Fatalf("configured settings not persisted: %+v, %+v, %v", host.SettingsFrom(core), prefs, err)
 	}
 	s.TestHubConnection()
 	waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Busy && s.HubTest.Message == "主机已连通" })
+}
+
+func TestSaveOffloadPersistsAndSyncsDefaultClients(t *testing.T) {
+	home := offloadTestHome(t)
+	paths := testConfigPaths(t)
+	core := config.Defaults()
+	core.NodeName = "分流测试设备"
+	core.WorkspaceRoot, core.DataDir = t.TempDir(), t.TempDir()
+	core.Agents = map[string]config.AgentConfig{"claude": {Bin: "custom-claude"}}
+	prefs := host.DesktopConfig{SchemaVersion: 1, CloseToTray: true}
+	if err := paths.Save(core, prefs); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	custom := filepath.Join(t.TempDir(), "custom-mcp.json")
+	for client, path := range map[host.MCPClient]string{host.Antigravity: "", host.Codex: "", host.Cursor: custom} {
+		if _, err := host.InstallMCP(client, path, paths.Core, exe); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installedCore, installedPrefs, err := paths.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	desktopRaw, err := os.ReadFile(paths.Desktop)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := New(paths, nil)
+	defer s.Close()
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return s.Ready && !s.Busy })
+	s.ChooseMCPPath(host.Cursor, custom)
+	waitSnapshot(t, s, func(s AppSnapshot) bool { return s.MCP[host.Cursor].Configured && !s.MCP[host.Cursor].Busy })
+	codexUnavailable := true
+	var calls []host.MCPClient
+	s.offloadRuleSyncer = func(client host.MCPClient, path string, cfg config.OffloadConfig) (host.OffloadRuleSyncResult, error) {
+		if rel, err := filepath.Rel(home, path); err != nil || !filepath.IsLocal(rel) {
+			return host.OffloadRuleSyncResult{}, errors.New("unexpected rule outside test home")
+		}
+		calls = append(calls, client)
+		if client == host.Codex && codexUnavailable {
+			return host.OffloadRuleSyncResult{}, errors.New("测试规则不可用")
+		}
+		return host.SyncClientOffloadRule(client, path, cfg)
+	}
+	waitSaved := func() AppSnapshot {
+		return waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.Busy && s.Notice.Message != "" })
+	}
+	syncRules := true
+	offload := config.OffloadConfig{Mode: config.OffloadAggressive, SyncClientRules: &syncRules,
+		Categories: config.OffloadCategories{Docker: config.OffloadActionLocal}, CustomRules: "先核对环境"}
+	s.SaveOffload(offload)
+	snap := waitSaved()
+	if !snap.Notice.Error || !strings.Contains(snap.Notice.Message, "已同步至 Antigravity") ||
+		!strings.Contains(snap.Notice.Message, "Codex（测试规则不可用）") ||
+		!reflect.DeepEqual(calls, []host.MCPClient{host.Antigravity, host.Codex}) {
+		t.Fatalf("unexpected feedback or sync callbacks: %+v, %v", snap.Notice, calls)
+	}
+	if path := host.DefaultOffloadRulePath(host.Antigravity); !strings.HasPrefix(path, home+string(filepath.Separator)) {
+		t.Fatalf("rule path escaped test home: %s", path)
+	} else if raw, err := os.ReadFile(path); err != nil || !strings.Contains(string(raw), offload.CustomRules) {
+		t.Fatalf("saved policy was not sent to the client: %q, %v", raw, err)
+	}
+	installedCore.Offload = offload
+	savedCore, savedPrefs, err := paths.Load()
+	if err != nil || !reflect.DeepEqual(savedCore, installedCore) || savedPrefs != installedPrefs ||
+		!reflect.DeepEqual(snap.Settings.Offload, offload) {
+		t.Fatalf("wrong config after policy save: %+v, %+v, %v", savedCore.Offload, savedPrefs, err)
+	}
+	assertFileBytes(t, paths.Desktop, desktopRaw)
+	*snap.Settings.Offload.SyncClientRules = false
+	if !s.Snapshot().Settings.Offload.ShouldSyncClientRules() {
+		t.Fatal("snapshot exposed the stored sync preference pointer")
+	}
+
+	codexUnavailable = false
+	s.SaveOffload(offload)
+	if notice := waitSaved().Notice; notice.Error || !strings.Contains(notice.Message, "Antigravity、Codex") {
+		t.Fatalf("retry did not sync both clients: %+v", notice)
+	}
+	offload.Mode = config.OffloadManual
+	s.SaveOffload(offload)
+	if notice := waitSaved().Notice; notice.Error || !strings.Contains(notice.Message, "已清理受管规则：Antigravity、Codex") {
+		t.Fatalf("manual mode did not clean both clients: %+v", notice)
+	}
+	if _, err := os.Stat(host.DefaultOffloadRulePath(host.Antigravity)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("standalone rule was not removed: %v", err)
+	}
+	assertFileBytes(t, host.DefaultOffloadRulePath(host.Codex), []byte{})
+
+	count := len(calls)
+	s.SaveOffload(config.OffloadConfig{Mode: "invalid"})
+	if failed := waitSaved(); !failed.Notice.Error || failed.Settings.Offload.Mode != config.OffloadManual || len(calls) != count {
+		t.Fatalf("invalid policy changed state or triggered sync: %+v", failed.Notice)
+	}
+	if saved, _, err := paths.Load(); err != nil || !reflect.DeepEqual(saved.Offload, offload) {
+		t.Fatalf("invalid policy changed the core file: %+v, %v", saved.Offload, err)
+	}
+}
+
+func TestDefaultMCPInstallAndUninstallSyncOffloadRules(t *testing.T) {
+	home := offloadTestHome(t)
+	paths := testConfigPaths(t)
+	s := &AppStore{paths: paths, ctx: t.Context(), changes: make(chan struct{}, 1)}
+	defer s.wg.Wait()
+	var calls []string
+	s.offloadRuleSyncer = func(client host.MCPClient, path string, cfg config.OffloadConfig) (host.OffloadRuleSyncResult, error) {
+		if path != filepath.Join(home, ".codex", "AGENTS.md") || client != host.Codex {
+			return host.OffloadRuleSyncResult{}, errors.New("unexpected rule path or client")
+		}
+		calls = append(calls, cfg.Effective().Mode)
+		return host.OffloadRuleSyncResult{}, errors.New("测试规则不可用")
+	}
+	status := func() MCPState {
+		return waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.MCP[host.Codex].Busy }).MCP[host.Codex]
+	}
+	s.InstallMCP(host.Codex, "")
+	if result := status(); !result.Configured || result.InstallError != "" || !strings.Contains(result.OffloadRuleError, "分流规则更新失败") {
+		t.Fatalf("rule sync failure interfered with default install: %+v", result)
+	}
+	s.UninstallMCP(host.Codex, "")
+	if result := status(); result.Configured || !result.Removed || result.InstallError != "" || !strings.Contains(result.OffloadRuleError, "分流规则清理失败") {
+		t.Fatalf("rule sync failure interfered with default uninstall: %+v", result)
+	}
+	custom := filepath.Join(t.TempDir(), "custom.toml")
+	s.InstallMCP(host.Codex, custom)
+	if result := status(); !result.Configured || result.OffloadRuleError != "" {
+		t.Fatalf("custom install touched default rules: %+v", result)
+	}
+	s.UninstallMCP(host.Codex, custom)
+	if result := status(); !result.Removed || result.OffloadRuleError != "" {
+		t.Fatalf("custom uninstall touched default rules: %+v", result)
+	}
+	disabled := false
+	s.core.Offload.SyncClientRules = &disabled
+	s.InstallMCP(host.Codex, filepath.Join(home, ".codex", "config.toml"))
+	if result := status(); !result.Configured || result.OffloadRuleError != "" {
+		t.Fatalf("default install with sync disabled updated rules: %+v", result)
+	}
+	if want := []string{config.OffloadAuto, config.OffloadManual}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("sync callbacks = %v, want %v", calls, want)
+	}
+}
+
+func offloadTestHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	return home
 }
 
 func TestSnapshotIsolationAndStalePoll(t *testing.T) {
@@ -404,6 +567,80 @@ func TestControlPairingAndReset(t *testing.T) {
 	})
 	if joined.Prefs.Mode != host.Worker || joined.Runtime.HubRunning || !joined.Runtime.WorkerRunning {
 		t.Fatalf("unexpected worker state: %+v", joined.Runtime)
+	}
+}
+
+func TestWorkerPairingUsesScopedTokenOverTLS(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir, cfg.NodeName = "private-admin-token", t.TempDir(), "TLS Hub"
+	mesh, err := hub.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mesh.Close()
+	server := httptest.NewTLSServer(mesh)
+	defer server.Close()
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+	dir := t.TempDir()
+	ca := filepath.Join(dir, "first-ca.pem")
+	if err := os.WriteFile(ca, cert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	admin, err := client.NewWithTLS(server.URL, cfg.Token, ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair, err := admin.CreatePairCodeWithScope(t.Context(), hub.PairScopeWorker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := testConfigPaths(t)
+	store := New(paths, nil)
+	t.Cleanup(store.Close)
+	waitSnapshot(t, store, func(s AppSnapshot) bool { return s.Ready && !s.Busy })
+	store.Connect(ConnectionInput{Mode: host.Control, Address: server.URL, Code: pair.Code, TLSCA: ca})
+	refused := waitSnapshot(t, store, func(s AppSnapshot) bool { return !s.Busy && s.Notice.Error })
+	if refused.Notice.Message != "该配对码仅用于副机接入，请在主机生成控制端配对码" {
+		t.Fatalf("unexpected scope error: %s", refused.Notice.Message)
+	}
+	store.Connect(ConnectionInput{Mode: host.Worker, Address: server.URL, Code: pair.Code, TLSCA: ca, NodeName: "TLS 副机"})
+	workerConnected := func(s AppSnapshot) bool {
+		node, found := s.LocalNode()
+		return !s.Busy && s.Connection == Connected && found && node.Online && s.WorkerOnly && !s.AuthFailed
+	}
+	connected := waitSnapshot(t, store, workerConnected)
+	saved, err := config.Load(paths.Core)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if connected.TLSCA != ca || connected.HubName != cfg.NodeName || len(connected.Nodes) != 1 ||
+		saved.TLSCA != ca || saved.Token == cfg.Token || saved.Token == "" || saved.NodeID != connected.Runtime.NodeID {
+		t.Fatal("worker connection did not save its scoped token, node ID and TLS CA")
+	}
+	store.SaveTLSCA(filepath.Join(dir, "missing.pem"))
+	if failed := waitSnapshot(t, store, func(s AppSnapshot) bool { return !s.Busy && s.Notice.Error }); failed.TLSCA != ca {
+		t.Fatal("invalid certificate path replaced the active configuration")
+	}
+	newCA := filepath.Join(dir, "new-ca.pem")
+	if err := os.WriteFile(newCA, cert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store.SaveTLSCA(newCA)
+	waitSnapshot(t, store, func(s AppSnapshot) bool { return workerConnected(s) && s.TLSCA == newCA })
+	store.TestHubConnection()
+	waitSnapshot(t, store, func(s AppSnapshot) bool { return !s.Busy && s.HubTest.Message == "主机已连通" && !s.AuthFailed })
+	store.Close()
+
+	reopened := New(paths, nil)
+	t.Cleanup(reopened.Close)
+	waitSnapshot(t, reopened, func(s AppSnapshot) bool { return workerConnected(s) && s.TLSCA == newCA })
+	if err := mesh.RevokeWorkerToken(saved.NodeID); err != nil {
+		t.Fatal(err)
+	}
+	reopened.refresh()
+	disconnected := waitSnapshot(t, reopened, func(s AppSnapshot) bool { return s.Connection == Disconnected && s.AuthFailed })
+	if !disconnected.WorkerOnly || len(disconnected.Nodes) != 0 {
+		t.Fatalf("revoked worker retained an online view: %+v", disconnected.Nodes)
 	}
 }
 

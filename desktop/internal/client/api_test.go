@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -20,6 +22,43 @@ import (
 	"banyan/internal/sshconn"
 	"banyan/internal/sshhost"
 )
+
+func TestHubClientUsesCustomTLSCA(t *testing.T) {
+	mesh, err := hub.New(config.Config{Token: "test-admin", DataDir: t.TempDir(), NodeName: "TLS Hub"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mesh.Close()
+	server := httptest.NewTLSServer(mesh)
+	defer server.Close()
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api, err := NewWithTLS(strings.TrimPrefix(server.URL, "https://"), "test-admin", ca)
+	if err != nil || api.Address() != server.URL {
+		t.Fatalf("with-CA client: address %s, %v", server.URL, err)
+	}
+	if status, err := api.FetchStatus(t.Context()); err != nil || status.HubName != "TLS Hub" {
+		t.Fatalf("with-CA status: %+v, %v", status, err)
+	}
+	if !IsBanyanHubWithTLS(t.Context(), server.URL, ca) || IsBanyanHub(t.Context(), server.URL) {
+		t.Fatal("HTTPS probing did not verify the custom trust root")
+	}
+	if transport := api.http.Transport.(*http.Transport); transport == sharedTransport || transport.Proxy == nil ||
+		sharedTransport.TLSClientConfig != nil && sharedTransport.TLSClientConfig.RootCAs != nil {
+		t.Fatal("custom trust roots must use a private transport with the local proxy policy")
+	}
+	bad := filepath.Join(t.TempDir(), "invalid.pem")
+	if err := os.WriteFile(bad, []byte("not a PEM certificate"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{bad, bad + ".missing"} {
+		if _, err := NewWithTLS(server.URL, "test-admin", path); err == nil || !strings.Contains(err.Error(), "TLS CA") {
+			t.Fatalf("invalid TLS CA %q error = %v", path, err)
+		}
+	}
+}
 
 func TestSSHHostEndpoints(t *testing.T) {
 	cfg := config.SSHHostConfig{ID: "cloud-1", Host: "cloud.example", Mode: "stdio"}

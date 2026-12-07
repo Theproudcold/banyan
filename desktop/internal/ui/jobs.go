@@ -45,6 +45,7 @@ type tasksView struct {
 	patchBusy                              bool
 	pendingClipboard                       string
 	sessionID, viewMode                    string
+	workflowID                             string
 	sessionTab                             int
 	diffJobID, sessionImageID, executionID string
 	activeAndFailedOnly                    bool
@@ -91,6 +92,7 @@ func (a *App) jobs(c *native.Context, snap state.AppSnapshot) {
 	tasks := &a.tasks
 	tasks.acceptSubmission(snap)
 	sessionMode := snap.TaskViewMode == state.TaskViewSessions
+	workflowMode := snap.TaskViewMode == state.TaskViewWorkflows
 	if tasks.viewMode != snap.TaskViewMode {
 		tasks.viewMode = snap.TaskViewMode
 		tasks.narrowDetail = false
@@ -114,6 +116,12 @@ func (a *App) jobs(c *native.Context, snap state.AppSnapshot) {
 		tasks.fullSize = false
 		tasks.summaryEditor, tasks.diffEditor, tasks.logEditor = codePane{}, codePane{}, codePane{}
 		tasks.pendingClipboard, tasks.patchBusy = "", false
+	}
+	if tasks.workflowID != snap.SelectedWorkflowID {
+		tasks.workflowID = snap.SelectedWorkflowID
+		if workflowMode && tasks.workflowID != "" {
+			tasks.narrowDetail = true
+		}
 	}
 	if tasks.pendingClipboard != "" {
 		a.copyText(c, "diff-copy", tasks.pendingClipboard, "补丁已复制")
@@ -142,30 +150,34 @@ func (a *App) jobs(c *native.Context, snap state.AppSnapshot) {
 	native.Column(c.Key("task-toolbar")).FillWidth().Shrink(0).Gap(theme.Space2).Children(func() {
 		native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
 			heading(c, "任务")
-			mode := 1
-			if sessionMode {
-				mode = 0
-			}
-			if smoothSegmented(c, "task-view-mode", &mode, "任务视图", false, "按会话", "全部调用").Changed() {
+			modes := []string{state.TaskViewSessions, state.TaskViewJobs, state.TaskViewWorkflows}
+			mode := max(0, slices.Index(modes, snap.TaskViewMode))
+			if smoothSegmented(c, "task-view-mode", &mode, "任务视图", false, "按会话", "全部调用", "工作流").Changed() {
 				tasks.narrowDetail = false
-				a.store.SetTaskViewMode([]string{state.TaskViewSessions, state.TaskViewJobs}[mode])
+				a.store.SetTaskViewMode(modes[mode])
 			}
-			if width >= 1340 {
+			if width >= 1540 && !workflowMode {
 				filters()
 			} else {
 				native.Box(c).Grow(1)
+			}
+			if secondary(c, "路由与触发", snap.Connection != state.Connected || snap.Busy) {
+				a.openRouter()
 			}
 			if action(c, "新建任务", iconPlus, true, snap.Connection != state.Connected || snap.Submitting) {
 				a.openTask(snap, "")
 			}
 		})
-		if width < 1340 {
+		if width < 1540 && !workflowMode {
 			native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(filters)
 		}
 	})
 	list, detail, selectedID, listErr := a.jobList, a.jobDetail, snap.SelectedJobID, snap.JobsError
 	if sessionMode {
 		list, detail, selectedID, listErr = a.sessionList, a.sessionDetail, snap.SelectedSessionID, snap.SessionsError
+	}
+	if workflowMode {
+		list, detail, selectedID, listErr = a.workflowList, a.workflowDetail, snap.SelectedWorkflowID, snap.WorkflowsError
 	}
 	if listErr != "" {
 		native.Column(c).FillWidth().Shrink(0).Children(func() { banner(c, listErr, caution) })
@@ -340,7 +352,11 @@ func (a *App) jobDetail(c *native.Context, snap state.AppSnapshot) {
 			subtitle = append(subtitle, "工作区 "+workspace)
 		}
 		muted(c, strings.Join(subtitle, " · ")).Selectable()
-		smoothTabs(c, "detail-tabs", &a.tasks.tab, "摘要", "变更 Diff", "完整日志", "截图原图").FillWidth()
+		logLabel := "完整日志"
+		if !job.Terminal() {
+			logLabel = "实时日志"
+		}
+		smoothTabs(c, "detail-tabs", &a.tasks.tab, "摘要", "变更 Diff", logLabel, "截图原图").FillWidth()
 		native.Column(c.Key(a.tasks.tab)).FillWidth().MinWidth(0).Gap(theme.Space2).Transition(tabContentTransition).Children(func() {
 			switch a.tasks.tab {
 			case diffTab:
@@ -351,6 +367,9 @@ func (a *App) jobDetail(c *native.Context, snap state.AppSnapshot) {
 				a.jobImages(c, snap, *job)
 			default:
 				a.jobSummary(c, *job)
+				if !job.Terminal() {
+					a.liveJobLog(c, snap, *job)
+				}
 			}
 		})
 	})
@@ -482,13 +501,24 @@ func (a *App) readPatch(jobID string, export bool) {
 }
 
 func (a *App) jobLog(c *native.Context, snap state.AppSnapshot, job protocol.JobRecord) {
+	if !job.Terminal() {
+		a.liveJobLog(c, snap, job)
+		return
+	}
 	if job.ArtifactID == "" {
-		muted(c, "这项任务暂无完整日志")
+		if snap.LiveLog.Text == "" {
+			muted(c, "这项任务暂无完整日志")
+		} else {
+			a.liveJobLog(c, snap, job)
+		}
 		return
 	}
 	view, page := &a.tasks, snap.Log
 	if page.ID != job.ArtifactID {
 		busyLine(c, "正在读取日志…")
+		if snap.LiveLog.Text != "" {
+			a.liveJobLog(c, snap, job)
+		}
 		a.store.LoadLogArtifact(job.NodeID, job.ArtifactID, 1, 80, "")
 		return
 	}
@@ -557,7 +587,14 @@ func (a *App) jobLog(c *native.Context, snap state.AppSnapshot, job protocol.Job
 	switch {
 	case page.Busy:
 		busyLine(c, "正在读取日志…")
-	case page.Error == "":
+		if snap.LiveLog.Text != "" {
+			a.liveJobLog(c, snap, job)
+		}
+	case page.Error != "":
+		if snap.LiveLog.Text != "" {
+			a.liveJobLog(c, snap, job)
+		}
+	default:
 		if page.Text != "" {
 			count := strings.Count(page.Text, "\n") + 1
 			if page.Grep == "" {
@@ -578,6 +615,34 @@ func (a *App) jobLog(c *native.Context, snap state.AppSnapshot, job protocol.Job
 			})
 		}
 	}
+}
+
+func (a *App) liveJobLog(c *native.Context, snap state.AppSnapshot, job protocol.JobRecord) {
+	log := snap.LiveLog
+	if log.Text == "" {
+		if log.Connected {
+			muted(c, "等待任务输出…")
+		} else {
+			muted(c, "正在连接实时日志…")
+		}
+		return
+	}
+	switch {
+	case !job.Terminal() && !log.Connected:
+		muted(c, "实时日志已断开，正在重连")
+	case !job.Terminal() && (log.Gap || log.Clipped):
+		muted(c, "仅显示近期输出，任务结束后可查看完整日志")
+	case log.Gap || log.Clipped:
+		muted(c, "仅保留近期输出")
+	}
+	title := "实时日志"
+	if job.Terminal() {
+		title = "最近输出"
+	}
+	a.codeBlock(c, &a.tasks.logEditor, log.Text, codeBlockOptions{
+		Key: "live-log", Title: title, Height: 300, FollowEnd: true,
+		CopyID: "live-log-copy-" + job.JobID, CopyLabel: "复制输出",
+	})
 }
 
 func (a *App) jobImages(c *native.Context, snap state.AppSnapshot, job protocol.JobRecord) {

@@ -1,7 +1,9 @@
 package host
 
 import (
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"log"
@@ -17,9 +19,66 @@ import (
 	"testing"
 	"time"
 
+	"banyan/desktop/internal/client"
 	"banyan/internal/config"
 	"banyan/internal/hub"
 )
+
+func TestRuntimeStartsHTTPSHubAndLocalWorker(t *testing.T) {
+	cfg := testCore(t)
+	cfg.Token = "test-admin"
+	fixture := httptest.NewTLSServer(http.NotFoundHandler())
+	defer fixture.Close()
+	key, err := x509.MarshalPKCS8PrivateKey(fixture.TLS.Certificates[0].PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	cfg.TLSCert, cfg.TLSKey = filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	cfg.TLSCA = cfg.TLSCert
+	for path, block := range map[string]*pem.Block{
+		cfg.TLSCert: {Type: "CERTIFICATE", Bytes: fixture.Certificate().Raw},
+		cfg.TLSKey:  {Type: "PRIVATE KEY", Bytes: key},
+	} {
+		if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	partial := cfg
+	partial.TLSKey = ""
+	runtime := NewRuntime(partial, nil)
+	if err := runtime.StartAsHub(t.Context(), "TLS Hub", "127.0.0.1:0", false); err == nil {
+		runtime.StopLocalServices()
+		t.Fatal("incomplete TLS key pair accepted")
+	}
+	runtime = NewRuntime(cfg, nil)
+	t.Cleanup(runtime.StopLocalServices)
+	if err := runtime.StartAsHub(t.Context(), "TLS Hub", "127.0.0.1:0", true); err != nil {
+		t.Fatal(err)
+	}
+	active, health := runtime.Config(), runtime.LocalHealth()
+	if !strings.HasPrefix(active.HubURL, "https://") || health.HubURL != active.HubURL || !health.HubRunning || !health.WorkerRunning {
+		t.Fatalf("unexpected TLS runtime health: %+v", health)
+	}
+	api, err := client.NewWithTLS(health.HubURL, active.Token, cfg.TLSCA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		status, err := api.FetchStatus(t.Context())
+		if err != nil || status.HubName != "TLS Hub" {
+			t.Fatalf("HTTPS status: %+v, %v", status, err)
+		}
+		if len(status.Nodes) == 1 && status.Nodes[0].NodeID == cfg.NodeID && status.Nodes[0].Online {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("local worker did not register over WSS")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
 
 func testCore(t *testing.T) config.Config {
 	t.Helper()
@@ -101,6 +160,46 @@ func TestChangingAgentSettingsReloadsWorker(t *testing.T) {
 	if err := rt.UpdateSettings(t.Context(), settings, save); err != nil || rt.workerDone == done ||
 		rt.Config().Agents["claude"].Args[0] != "--after" {
 		t.Fatalf("changed agent settings did not reload the worker: %v", err)
+	}
+}
+
+func TestOffloadSettingsUpdateKeepsWorker(t *testing.T) {
+	cfg := testCore(t)
+	syncRules := true
+	cfg.Offload.SyncClientRules = &syncRules
+	rt := NewRuntime(cfg, log.New(io.Discard, "", 0))
+	t.Cleanup(rt.StopLocalServices)
+	if err := rt.StartAsHub(t.Context(), cfg.NodeName, "127.0.0.1:0", true); err != nil {
+		t.Fatal(err)
+	}
+	done := rt.workerDone
+	settings := SettingsFrom(cfg)
+	cloned := settings.Clone()
+	cloned.Offload.Mode = config.OffloadManual
+	*cloned.Offload.SyncClientRules = false
+	if !settings.Offload.ShouldSyncClientRules() || !cfg.Offload.ShouldSyncClientRules() {
+		t.Fatal("changing cloned settings modified the original offload policy")
+	}
+	next, err := cloned.Apply(cfg)
+	if err != nil || !reflect.DeepEqual(next.Offload, cloned.Offload) {
+		t.Fatalf("apply offload policy = %+v, %v", next.Offload, err)
+	}
+	cloned.Offload.Mode = "invalid"
+	if _, err := cloned.Apply(cfg); err == nil {
+		t.Fatal("Apply accepted an invalid offload policy")
+	}
+	failure := errors.New("save failed")
+	if err := rt.UpdateOffload(next.Offload, func(config.Config) error { return failure }); !errors.Is(err, failure) ||
+		rt.workerDone != done || rt.Config().Offload.Mode != cfg.Offload.Mode {
+		t.Fatalf("failed save changed runtime state: %v", err)
+	}
+	if err := rt.UpdateOffload(next.Offload, func(saved config.Config) error {
+		if !reflect.DeepEqual(saved.Offload, next.Offload) {
+			t.Errorf("persisted policy = %+v", saved.Offload)
+		}
+		return nil
+	}); err != nil || rt.workerDone != done || !reflect.DeepEqual(rt.Config().Offload, next.Offload) {
+		t.Fatalf("policy update restarted the worker or lost the update: %v", err)
 	}
 }
 

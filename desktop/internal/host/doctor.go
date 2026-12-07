@@ -24,61 +24,18 @@ type PluginState struct {
 	Enabled                  bool
 }
 
-var standardPlugins = map[string]PluginState{
-	"playwright":  {Label: "浏览器", Description: "通过 Playwright 操作浏览器", Tools: []string{"npx"}},
-	"windows-gui": {Label: "Windows 桌面", Description: "操作交互桌面上的应用", Tools: []string{"uvx"}},
-	"mobile-adb":  {Label: "手机", Description: "操作通过 ADB 连接的手机", Tools: []string{"npx", "adb"}},
-	"docker":      {Label: "Docker 网关", Description: "接入 Docker MCP 工具", Tools: []string{"docker"}},
-	"ego-lite":    {Label: "Ego 浏览器", Description: "通过 Ego 操作浏览器", Tools: []string{"ego-browser"}},
-}
-
 func presetPlugins() []config.PluginConfig {
-	windows, _ := config.GeneratePreset("win-runner", nil, "", "")
-	server, _ := config.GeneratePreset("linux-server", nil, "", "")
-	var plugins []config.PluginConfig
-	for _, plugin := range windows.Plugins {
-		if plugin.Name == "ego-lite" || plugin.Name == "windows-gui" && runtime.GOOS != "windows" {
-			continue
-		}
-		// The Windows preset pins Edge. Other systems use Playwright's default.
-		if plugin.Name == "playwright" && runtime.GOOS != "windows" {
-			plugin.Args = []string{"-y", "@playwright/mcp@latest"}
-		}
-		plugins = append(plugins, plugin)
-	}
-	return append(plugins, server.Plugins...)
+	return config.PresetPlugins(runtime.GOOS)
 }
 
 func ListLocalPlugins(cfg config.Config) []PluginState {
-	current := make(map[string]config.PluginConfig, len(cfg.Plugins))
-	for _, plugin := range cfg.Plugins {
-		current[plugin.Name] = plugin
-	}
-	var result []PluginState
-	add := func(plugin config.PluginConfig) {
-		entry, known := standardPlugins[plugin.Name]
-		if !known {
-			entry = PluginState{Label: plugin.Name, Description: plugin.Description}
-			if plugin.Command != "" && plugin.Command != "@self" {
-				entry.Tools = []string{plugin.Command}
-			}
-		}
-		entry.Name, entry.Enabled = plugin.Name, plugin.Enabled
-		entry.Tools = append([]string(nil), entry.Tools...)
-		result = append(result, entry)
-	}
-	for _, plugin := range presetPlugins() {
-		if existing, ok := current[plugin.Name]; ok {
-			plugin = existing
-		}
-		add(plugin)
-		delete(current, plugin.Name)
-	}
-	for _, plugin := range cfg.Plugins {
-		if existing, ok := current[plugin.Name]; ok {
-			add(existing)
-			delete(current, plugin.Name)
-		}
+	settings := config.ListPluginSettings(runtime.GOOS, cfg.Plugins)
+	result := make([]PluginState, 0, len(settings))
+	for _, setting := range settings {
+		result = append(result, PluginState{
+			Name: setting.Name, Label: setting.Label, Description: setting.Description,
+			Tools: setting.Tools, Enabled: setting.Enabled,
+		})
 	}
 	return result
 }

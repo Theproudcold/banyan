@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"fmt"
+
 	"banyan/desktop/assets"
 	"banyan/desktop/internal/host"
 	"banyan/desktop/internal/state"
@@ -43,7 +45,7 @@ func (t *Tray) Close() { t.tray.Destroy() }
 func (t *Tray) Sync(snap state.AppSnapshot) {
 	label, icon, _ := trayStatus(snap)
 	node, found := snap.LocalNode()
-	enabled := snap.Connection == state.Connected && !snap.Busy
+	enabled := snap.Connection == state.Connected && !snap.Busy && !snap.WorkerOnly
 	next := trayView{label: label, icon: icon, globalEnabled: enabled,
 		localEnabled: enabled && found && node.Online, paused: snap.Paused, localPaused: node.Paused}
 	if next == t.last {
@@ -97,6 +99,8 @@ func trayStatus(snap state.AppSnapshot) (string, trayIcon, tone) {
 		return "正在启动", warningIcon, caution
 	case !snap.Prefs.Onboarded:
 		return "等待设置", warningIcon, caution
+	case !snap.WorkerOnly && snap.Connection == state.Connected && snap.UnackedAlerts > 0:
+		return fmt.Sprintf("%d 条未确认告警", snap.UnackedAlerts), warningIcon, caution
 	case snap.Paused && snap.Connection == state.Connected:
 		return "已暂停全部接单", pausedIcon, bad
 	case snap.Connection == state.Connecting:

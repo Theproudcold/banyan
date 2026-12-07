@@ -66,6 +66,7 @@ func runMCP(path string, explicit bool) error {
 	if err != nil {
 		return fmt.Errorf("无法启动 MCP 服务，请检查主机地址与 Token：%w", err)
 	}
+	server.SetOffload(cfg.Offload)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	if err := server.Serve(ctx, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {

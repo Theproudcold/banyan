@@ -981,7 +981,7 @@ func TestPairingCopyFeedback(t *testing.T) {
 	snap := desktopFixture()
 	snap.HubURL = "http://192.168.150.18:7788"
 	snap.Runtime.Addresses = []string{snap.HubURL}
-	snap.Pair = hub.PairCode{Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
+	snap.Pair = hub.PairCode{Scope: hub.PairScopeWorker, Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
 	app.pairOpen = true
 	tester := shellTester(app, snap, 1080, 780)
 	requireText(t, tester, "剩余")
@@ -1043,14 +1043,49 @@ func TestLinuxJoinContinuations(t *testing.T) {
 			t.Errorf("joining command has a line longer than 51 characters: %q", line)
 		}
 	}
-	const want = `hub='http://192.168.150.18:7788'
-if [ ! -e banyan.json ] && token=$(curl -fsS -H 'Content-Type: application/json' -d '{"code":"217483"}' "$hub/api/pair/claim" | jq -er .token) && [ -n "$token" ]; then
-  banyan init --preset linux-server --hub-url "$hub" --token "$token" &&
-  (unset token; banyan worker --config banyan.json)
-fi
-unset token`
-	if logical := strings.NewReplacer("\\\n    ", "", "\\\n  ", "").Replace(command); logical != want {
-		t.Fatalf("continuations changed the joining command:\n%s", logical)
+	logical := strings.ReplaceAll(command, "\\\n    ", "")
+	for _, want := range []string{
+		`hub='http://192.168.150.18:7788'`, `code='217483'`, `node_id=$(hostname) || exit`,
+		`jq -nc --arg code "$code" --arg node_id "$node_id" '{$code, scope:"worker", $node_id}'`,
+		`curl -fsS ${ca:+--cacert "$ca"} -H 'Content-Type: application/json' -d "$body" "$hub/api/pair/claim"`,
+		`jq -er 'select(.scope == "worker") | .token' <<<"$claim") || exit`,
+		`node_id=$(jq -er .node_id <<<"$claim") || exit`,
+		`banyan init --preset linux-server --hub-url "$hub" --token "$token" --node-id "$node_id" ${ca:+--tls-ca "$ca"} || exit`,
+	} {
+		if !strings.Contains(logical, want) {
+			t.Errorf("joining command missing %q", want)
+		}
+	}
+}
+
+func TestLinuxPairingRequiresWorkerCode(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := desktopFixture()
+	snap.Pair = hub.PairCode{Scope: hub.PairScopeAdmin, Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
+	app.pairOpen, app.pairScope = true, hub.PairScopeAdmin
+	tester := shellTester(app, snap, 1080, 780)
+	requireText(t, tester, "控制端接入（完整管理权限）")
+	requireText(t, tester, snap.Pair.Code)
+	clickControl(t, tester, native.RoleRadio, "Linux 命令行加入")
+	if _, ok := tester.AccessByRole(native.RoleButton, "复制加入命令"); ok {
+		t.Fatal("Linux pairing displayed a command for an admin code")
+	}
+	requireText(t, tester, "生成有效配对码后可复制加入命令")
+}
+
+func TestWorkerOnlyViewHidesAdminActions(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := desktopFixture()
+	snap.Prefs.Mode, snap.WorkerOnly = host.Worker, true
+	snap.Nodes = snap.Nodes[:1]
+	app.page = jobsPage
+	tester := shellTester(app, snap, 1080, 780)
+	requireText(t, tester, "仅执行权限")
+	requireText(t, tester, snap.Nodes[0].Name)
+	for _, label := range []string{"任务", "添加设备", "全部暂停", "派发任务", "刷新能力", "暂停接单"} {
+		if _, ok := tester.AccessByRole(native.RoleButton, label); ok {
+			t.Errorf("worker view exposes %q", label)
+		}
 	}
 }
 
@@ -1070,7 +1105,7 @@ func TestPairingDialogLayout(t *testing.T) {
 			snap := desktopFixture()
 			snap.HubURL = tc.address
 			snap.Runtime.Addresses = []string{snap.HubURL}
-			snap.Pair = hub.PairCode{Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
+			snap.Pair = hub.PairCode{Scope: hub.PairScopeWorker, Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
 			app.pairOpen, app.pairTab = true, 1
 			tester := native.NewTester(func(c *native.Context) {
 				c.SetTheme(app.nativeTheme(false))
@@ -1172,7 +1207,7 @@ func TestPairingMultipleAddresses(t *testing.T) {
 	snap := desktopFixture()
 	const first, second = "http://192.168.1.18:7788", "http://10.0.0.18:7788"
 	snap.Runtime.Addresses = []string{first, second}
-	snap.Pair = hub.PairCode{Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
+	snap.Pair = hub.PairCode{Scope: hub.PairScopeWorker, Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
 	app.pairOpen, app.pairAddress = true, "http://old-address:7788"
 	tester := shellTester(app, snap, 1080, 780)
 	requireText(t, tester, "2 个可用地址")
@@ -1207,7 +1242,7 @@ func TestPairingMultipleAddresses(t *testing.T) {
 func TestPairingExpiredAndGenerating(t *testing.T) {
 	app := New(&state.AppStore{}, nil, nil)
 	snap := desktopFixture()
-	snap.Pair = hub.PairCode{Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
+	snap.Pair = hub.PairCode{Scope: hub.PairScopeWorker, Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
 	app.pairOpen = true
 	tester := native.NewTester(func(c *native.Context) {
 		c.SetTheme(app.nativeTheme(false))
@@ -1250,8 +1285,8 @@ func TestPairingExpiredAndGenerating(t *testing.T) {
 }
 
 func TestPairingRegeneratesExpiredCode(t *testing.T) {
-	expired := hub.PairCode{Code: "217483", ExpiresAt: time.Now().Add(-time.Minute)}
-	fresh := hub.PairCode{Code: "618359", ExpiresAt: time.Now().Add(time.Minute)}
+	expired := hub.PairCode{Scope: hub.PairScopeWorker, Code: "217483", ExpiresAt: time.Now().Add(-time.Minute)}
+	fresh := hub.PairCode{Scope: hub.PairScopeWorker, Code: "618359", ExpiresAt: time.Now().Add(time.Minute)}
 	responses := make(chan hub.PairCode, 2)
 	responses <- expired
 	responses <- fresh
@@ -2080,5 +2115,68 @@ func TestSettingsSaveMultipleAgents(t *testing.T) {
 		core.CodexBin != "codex-tool" || codex.Bin != core.CodexBin ||
 		!slices.Equal(core.CodexArgs, []string{"--codex-flag"}) || !slices.Equal(codex.Args, core.CodexArgs) {
 		t.Fatalf("saved Agent settings = %+v, Codex = %q %v: %v", core.Agents, core.CodexBin, core.CodexArgs, err)
+	}
+}
+
+func TestSettingsEditAndSaveOffloadPolicy(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	store, paths := newUIStore(t)
+	app := New(store, nil, nil)
+	app.page, app.settings = settingsPage, newSettingsForm(store.Snapshot())
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.nativeTheme(false))
+		app.shell(c, store.Snapshot())
+	}, 1040, 2300)
+	for _, label := range []string{"任务自动分流", "智能自动", "副机优先", "仅手动",
+		"同步分流规则到已接入的 AI 客户端", "自定义分流规则", "保存分流策略"} {
+		requireText(t, tester, label)
+	}
+	if radio, ok := tester.AccessByRole(native.RoleRadio, "智能自动"); !ok || !radio.Checked ||
+		!app.settings.offload.ShouldSyncClientRules() {
+		t.Fatal("legacy config should render automatic mode and enable client sync")
+	}
+	if tester.HasText("默认节点策略") {
+		t.Fatal("custom rules should start collapsed")
+	}
+	clickControl(t, tester, native.RoleRadio, "副机优先")
+	click(t, tester, "切换同步分流规则到已接入的 AI 客户端")
+	click(t, tester, "自定义分流规则")
+	tester.Advance(time.Second)
+	for _, label := range []string{"默认节点策略", "重构建与测试", "Docker 容器", "浏览器与 GUI 自动化",
+		"并行隔离编码", "轻量只读命令", "补充自定义规则（可选）"} {
+		requireText(t, tester, label)
+	}
+	clickControl(t, tester, native.RolePopUpButton, "默认节点策略")
+	click(t, tester, "最低负载")
+	clickControl(t, tester, native.RolePopUpButton, "Docker 容器")
+	click(t, tester, "留在本机")
+	clickControl(t, tester, native.RoleTextField, "补充自定义规则（可选）")
+	tester.Type("先核对副机的工作目录。")
+	click(t, tester, "保存分流策略")
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool {
+		return !s.Busy && s.Notice.Message != ""
+	})
+	saved := store.Snapshot()
+	if saved.Notice.Error || saved.Settings.Offload.Mode != config.OffloadAggressive ||
+		saved.Settings.Offload.ShouldSyncClientRules() || saved.Settings.Offload.DefaultStrategy != protocol.LeastLoaded ||
+		saved.Settings.Offload.Categories.Docker != config.OffloadActionLocal ||
+		saved.Settings.Offload.CustomRules != "先核对副机的工作目录。" {
+		t.Fatalf("offload selection was not saved: %+v, %+v", saved.Settings.Offload, saved.Notice)
+	}
+	tester.Frame()
+	requireText(t, tester, saved.Notice.Message)
+	clickControl(t, tester, native.RoleRadio, "仅手动")
+	click(t, tester, "保存执行设置")
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return !s.Busy && s.Notice.Message == "设置已保存" })
+	tester.Frame()
+	if radio, ok := tester.AccessByRole(native.RoleRadio, "仅手动"); !ok || !radio.Checked {
+		t.Fatal("saving execution settings cleared the unsaved policy draft")
+	}
+	core, _, err := paths.Load()
+	if err != nil || core.Offload.Mode != config.OffloadAggressive || core.Offload.ShouldSyncClientRules() ||
+		core.Offload.CustomRules != saved.Settings.Offload.CustomRules {
+		t.Fatalf("execution settings overwrote saved policy: %+v, %v", core.Offload, err)
 	}
 }

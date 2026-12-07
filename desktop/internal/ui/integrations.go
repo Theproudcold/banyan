@@ -38,7 +38,9 @@ type integrationPath struct {
 func (a *App) plugins(c *native.Context, snap state.AppSnapshot) {
 	heading(c, "插件与接入")
 	a.pluginSettings(c, snap)
-	a.mcpIntegrations(c, snap)
+	if !snap.WorkerOnly {
+		a.mcpIntegrations(c, snap)
+	}
 }
 
 func toolStatus(status host.ToolHealth) (string, tone) {
@@ -532,6 +534,9 @@ func mcpWriteFeedback(c *native.Context, tool mcpIntegration, entry state.MCPSta
 		if showBackup && entry.Install.BackupPath != "" {
 			muted(c, "已自动备份："+host.ShortenHomePath(entry.Install.BackupPath)).Font(theme.Mono).Selectable()
 		}
+	}
+	if !edited {
+		banner(c.Key("offload-rule-error"), entry.OffloadRuleError, caution)
 	}
 }
 

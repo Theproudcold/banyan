@@ -20,6 +20,7 @@ import (
 	"banyan/internal/protocol"
 	"banyan/internal/sshconn"
 	"banyan/internal/sshhost"
+	"banyan/internal/tlsutil"
 )
 
 var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
@@ -62,9 +63,18 @@ type API struct {
 }
 
 func New(address, token string) (*API, error) {
+	return NewWithTLS(address, token, "")
+}
+
+func NewWithTLS(address, token, tlsCA string) (*API, error) {
 	address = strings.TrimSpace(address)
+	tlsCA = strings.TrimSpace(tlsCA)
 	if address != "" && !strings.Contains(address, "://") {
-		address = "http://" + address
+		scheme := "http"
+		if tlsCA != "" {
+			scheme = "https"
+		}
+		address = scheme + "://" + address
 	}
 	base, err := url.Parse(address)
 	if err != nil || base.Hostname() == "" || base.User != nil || base.Fragment != "" || base.RawQuery != "" {
@@ -88,8 +98,17 @@ func New(address, token string) (*API, error) {
 	if path, ok := strings.CutSuffix(strings.TrimRight(base.Path, "/"), "/ws/worker"); ok {
 		base.Path, base.RawPath = path, ""
 	}
+	transport := sharedTransport
+	if tlsCA != "" {
+		tlsConfig, err := tlsutil.ClientConfig(tlsCA)
+		if err != nil {
+			return nil, fmt.Errorf("无法加载自定义 TLS CA 证书：%w", err)
+		}
+		transport = sharedTransport.Clone()
+		transport.TLSClientConfig = tlsConfig
+	}
 	return &API{base: base, token: strings.TrimSpace(token), http: &http.Client{
-		Transport:     sharedTransport,
+		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
 }
@@ -175,9 +194,12 @@ func (a *API) requestWithin(ctx context.Context, timeout time.Duration, method, 
 			message = "设备暂时离线，请等待设备重新连接"
 		}
 		switch resp.StatusCode {
-		case http.StatusBadRequest, http.StatusConflict, http.StatusBadGateway:
+		case http.StatusForbidden, http.StatusBadRequest, http.StatusConflict, http.StatusBadGateway:
 			var detail struct{ Error string }
 			if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&detail) == nil && detail.Error != "" {
+				if public && path == "api/pair/claim" && detail.Error == "this pairing code only permits worker access" {
+					return nil, &HTTPError{resp.StatusCode, "该配对码仅用于副机接入，请在主机生成控制端配对码"}
+				}
 				if a.token != "" {
 					detail.Error = strings.ReplaceAll(detail.Error, a.token, "［凭据已隐藏］")
 				}
@@ -222,6 +244,12 @@ func (a *API) FetchStatus(ctx context.Context) (hub.Status, error) {
 	var status hub.Status
 	_, err := a.request(ctx, http.MethodGet, "api/status", nil, nil, &status, false)
 	return status, err
+}
+
+func (a *API) FetchWorkerSelf(ctx context.Context) (hub.WorkerSelf, error) {
+	var self hub.WorkerSelf
+	_, err := a.request(ctx, http.MethodGet, "api/worker/self", nil, nil, &self, false)
+	return self, err
 }
 
 type SSHHostsResponse struct {
@@ -300,7 +328,11 @@ func sshHostPath(id string) string {
 
 // IsBanyanHub checks the status endpoint without sending any credentials.
 func IsBanyanHub(ctx context.Context, address string) bool {
-	api, err := New(address, "")
+	return IsBanyanHubWithTLS(ctx, address, "")
+}
+
+func IsBanyanHubWithTLS(ctx context.Context, address, tlsCA string) bool {
+	api, err := NewWithTLS(address, "", tlsCA)
 	if err != nil {
 		return false
 	}
@@ -515,18 +547,37 @@ func (a *API) RefreshNode(ctx context.Context, nodeID string, deep bool) (protoc
 }
 
 func (a *API) CreatePairCode(ctx context.Context) (hub.PairCode, error) {
+	return a.CreatePairCodeWithScope(ctx, "")
+}
+
+func (a *API) CreatePairCodeWithScope(ctx context.Context, scope string) (hub.PairCode, error) {
 	var code hub.PairCode
-	_, err := a.request(ctx, http.MethodPost, "api/pair/create", nil, nil, &code, false)
+	var payload any
+	if scope != "" {
+		payload = map[string]string{"scope": scope}
+	}
+	_, err := a.request(ctx, http.MethodPost, "api/pair/create", nil, payload, &code, false)
 	return code, err
 }
 
 func (a *API) ClaimPairCode(ctx context.Context, code string) (hub.ClaimResult, error) {
+	return a.ClaimPairCodeWithOptions(ctx, code, "", "")
+}
+
+func (a *API) ClaimPairCodeWithOptions(ctx context.Context, code, scope, nodeID string) (hub.ClaimResult, error) {
 	var claim hub.ClaimResult
 	code = strings.TrimSpace(code)
 	if len(code) != 6 || strings.Trim(code, "0123456789") != "" {
 		return claim, errors.New("请输入 6 位数字配对码")
 	}
-	_, err := a.request(ctx, http.MethodPost, "api/pair/claim", nil, map[string]string{"code": code}, &claim, true)
+	payload := map[string]string{"code": code}
+	if scope != "" {
+		payload["scope"] = scope
+	}
+	if nodeID != "" {
+		payload["node_id"] = nodeID
+	}
+	_, err := a.request(ctx, http.MethodPost, "api/pair/claim", nil, payload, &claim, true)
 	if err == nil && claim.Token == "" {
 		err = errors.New("主机未返回配对凭据，请生成新码")
 	}

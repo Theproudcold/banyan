@@ -45,9 +45,11 @@ type App struct {
 	editingRole                              bool
 	settings                                 settingsForm
 	tasks                                    tasksView
+	cluster                                  clusterView
 	integrations                             integrationsView
 	pairOpen                                 bool
 	pairTab                                  int
+	pairScope                                string
 	deviceTab                                int
 	sshForm                                  *sshHostForm
 	sshLogOpen, sshRemoveOpen                bool
@@ -183,6 +185,7 @@ func (a *App) View(c *native.Context) {
 			a.form = connectionForm{}
 			a.page = nodesPage
 			a.tasks = tasksView{}
+			a.cluster = clusterView{}
 			a.integrations = integrationsView{}
 		}
 	}
@@ -232,6 +235,12 @@ func windowChromeTop(bar native.TitleBar) (dragHeight, contentTop float32) {
 }
 
 func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
+	if snap.WorkerOnly {
+		if a.page == jobsPage {
+			a.page, a.tasks.form.open = nodesPage, false
+		}
+		a.pairOpen, a.sshLogOpen, a.sshRemoveOpen = false, false, false
+	}
 	width, _ := c.Size()
 	bar := c.TitleBar()
 	dragHeight, contentTop := windowChromeTop(bar)
@@ -287,6 +296,9 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 			}
 			native.Box(c).Height(theme.Space1)
 			for _, item := range navigation {
+				if snap.WorkerOnly && item.page == jobsPage {
+					continue
+				}
 				selected := a.page == item.page
 				button := rowButton(c.Key(item.page), string(item.page), false).MinHeight(42).Gap(theme.Space2).Checked(selected)
 				bg, ink, accent := palette.SidebarBg, rowTitleColor(c, selected), palette.SidebarBg
@@ -395,6 +407,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 	})
 	a.pairDialog(c, snap)
 	a.sshHostDialogs(c, snap)
+	a.clusterDialogs(c, snap)
 	if a.page == jobsPage {
 		a.newTaskDialog(c, snap)
 	}
@@ -467,7 +480,7 @@ func connectionStatus(snap state.AppSnapshot) (string, tone) {
 }
 
 func (a *App) navigate(next page, snap state.AppSnapshot) {
-	if a.page == next {
+	if a.page == next || snap.WorkerOnly && next == jobsPage {
 		return
 	}
 	a.page = next
@@ -478,13 +491,15 @@ func (a *App) navigate(next page, snap state.AppSnapshot) {
 		if !a.integrations.started {
 			a.integrations.started = true
 			a.store.CheckDoctor()
-			a.store.RefreshMCP()
+			if !snap.WorkerOnly {
+				a.store.RefreshMCP()
+			}
 		}
 	}
 }
 
 func (a *App) openTask(snap state.AppSnapshot, target string) {
-	if snap.Connection != state.Connected || snap.Submitting {
+	if snap.WorkerOnly || snap.Connection != state.Connected || snap.Submitting {
 		return
 	}
 	a.navigate(jobsPage, snap)
@@ -534,6 +549,8 @@ func jobStatus(status string) (string, tone) {
 		return "失败", bad
 	case protocol.Cancelled:
 		return "已取消", neutral
+	case protocol.Skipped:
+		return "已跳过", neutral
 	default:
 		return "状态未知", neutral
 	}

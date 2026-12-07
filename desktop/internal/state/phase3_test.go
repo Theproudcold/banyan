@@ -310,7 +310,9 @@ func TestMCPChannelAndLegacyClientTest(t *testing.T) {
 	s.TestMCPChannel()
 	snap := waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.MCPChannel.Busy && s.MCPChannel.Test.Stage != "" })
 	want := host.MCPTestResult{Stage: host.MCPReady, OnlineNodes: 2}
-	if snap.MCPChannel.Test != want || snap.MCPChannel.Error != "" || requests.Load() != 1 {
+	// Initialization probes the Hub for its instructions, then cluster_status checks the connection.
+	const requestsPerTest = 2
+	if snap.MCPChannel.Test != want || snap.MCPChannel.Error != "" || requests.Load() != requestsPerTest {
 		t.Fatalf("unexpected global test: %+v (%d requests)", snap.MCPChannel, requests.Load())
 	}
 	if snap.MCPChannel.Command == "" || snap.MCPChannel.Snippet == "" ||
@@ -324,7 +326,7 @@ func TestMCPChannelAndLegacyClientTest(t *testing.T) {
 	s.TestMCP(host.Codex, filepath.Join(filepath.Dir(paths.Core), "other.toml"))
 	snap = waitSnapshot(t, s, func(s AppSnapshot) bool { return s.MCP[host.Codex].Test.Stage != "" })
 	if client := snap.MCP[host.Codex]; client.Test != want || client.TestError != "" || client.CLI == "" ||
-		snap.MCPChannel.Test != client.Test || snap.MCPChannel.Error != client.TestError || requests.Load() != 2 {
+		snap.MCPChannel.Test != client.Test || snap.MCPChannel.Error != client.TestError || requests.Load() != 2*requestsPerTest {
 		t.Fatalf("client and channel test diverged: %+v / %+v", client, snap.MCPChannel)
 	}
 	cfg.Token = "wrong-token"
@@ -354,8 +356,22 @@ func TestMCPRefreshBatchUpdateAndUninstall(t *testing.T) {
 		}
 		s.ChooseMCPPath(client, path)
 	}
+	clients := host.AllMCPClients()
+	for _, client := range clients {
+		if _, ok := custom[client]; !ok {
+			s.ChooseMCPPath(client, filepath.Join(filepath.Dir(paths.Core), string(client)+"-empty.json"))
+		}
+	}
 	waitSnapshot(t, s, func(s AppSnapshot) bool {
-		return len(s.MCP) == len(custom) && !s.MCP[host.Codex].Busy && !s.MCP[host.ClaudeCode].Busy
+		if len(s.MCP) != len(clients) {
+			return false
+		}
+		for _, entry := range s.MCP {
+			if entry.Busy {
+				return false
+			}
+		}
+		return true
 	})
 	s.RefreshMCP()
 	snap := waitSnapshot(t, s, func(s AppSnapshot) bool {

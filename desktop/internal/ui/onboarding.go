@@ -7,21 +7,22 @@ import (
 	"banyan/desktop/internal/host"
 	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
+	"github.com/egoist/mygo"
 	native "github.com/egoist/mygo/ui"
 )
 
 type connectionForm struct {
-	mode                               host.Mode
-	name, listen, address, code, token string
-	localWorker, manualToken, useSaved bool
-	advanced                           bool
-	submitted                          bool
-	submittedAt                        uint64
+	mode                                      host.Mode
+	name, listen, address, code, token, tlsCA string
+	localWorker, manualToken, useSaved        bool
+	advanced                                  bool
+	submitted                                 bool
+	submittedAt                               uint64
 }
 
 func (a *App) editConnection(snap state.AppSnapshot, reconnect bool) {
 	a.form = connectionForm{
-		mode: snap.Prefs.Mode, name: snap.NodeName, listen: snap.ListenAddr, address: snap.HubURL,
+		mode: snap.Prefs.Mode, name: snap.NodeName, listen: snap.ListenAddr, address: snap.HubURL, tlsCA: snap.TLSCA,
 		localWorker: snap.Prefs.LocalWorker, useSaved: !reconnect && !snap.AuthFailed && snap.HubURL != "",
 	}
 	a.editingRole = true
@@ -93,6 +94,7 @@ func (a *App) onboarding(c *native.Context, snap state.AppSnapshot) {
 							input := state.ConnectionInput{
 								Mode: a.form.mode, NodeName: a.form.name, ListenAddr: a.form.listen,
 								Address: a.form.address, LocalWorker: a.form.localWorker, UseSaved: a.form.useSaved,
+								TLSCA: a.form.tlsCA,
 							}
 							if a.form.manualToken {
 								input.Token = a.form.token
@@ -157,6 +159,9 @@ func (a *App) roleCard(c *native.Context, snap state.AppSnapshot, mode host.Mode
 		} else {
 			if a.form.address == "" && snap.Prefs.Mode != host.Host && (a.editingRole || snap.Prefs.Mode != "") {
 				a.form.address, a.form.useSaved = snap.HubURL, !snap.AuthFailed && snap.HubURL != ""
+			}
+			if a.form.tlsCA == "" && !a.editingRole {
+				a.form.tlsCA = snap.TLSCA
 			}
 			a.store.Discover()
 		}
@@ -225,4 +230,20 @@ func (a *App) remoteFields(c *native.Context, snap state.AppSnapshot) {
 		strings.TrimSpace(a.form.code) == "" && strings.TrimSpace(a.form.token) == "" {
 		muted(c, "留空将沿用已保存的连接凭据")
 	}
+	native.Collapsible(c, "高级连接设置", &a.form.advanced, func() {
+		a.tlsCAField(c, &a.form.tlsCA, snap.Busy, func() bool {
+			return a.form.mode != "" && a.form.mode != host.Host
+		})
+	})
+}
+
+func (a *App) tlsCAField(c *native.Context, value *string, disabled bool, editable func() bool) {
+	a.pathField(c, "自定义 TLS CA 证书（可选）", value, disabled, func() {
+		a.pickPath("选择 TLS CA 证书", *value, false,
+			[]mygo.FileFilter{{Name: "PEM 证书", Extensions: []string{"pem", "crt", "cer"}}}, func(path string) {
+				if editable() {
+					*value = path
+				}
+			})
+	})
 }

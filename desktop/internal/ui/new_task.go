@@ -29,12 +29,13 @@ type taskForm struct {
 	nextStep                                          int
 	submitted, reply                                  uint64
 	error                                             string
+	workflow                                          workflowForm
 }
 
 func newTaskForm() taskForm {
 	return taskForm{
 		open: true, kind: protocol.RemoteAgent, agent: "codex", sandbox: "workspace-write", timeout: "600",
-		steps: []taskStep{{id: 1}}, nextStep: 2,
+		steps: []taskStep{{id: 1}}, nextStep: 2, workflow: newWorkflowForm(),
 	}
 }
 
@@ -55,7 +56,9 @@ var sandboxes = []choice{
 	{"workspace-write", "仅工作区可写"}, {"read-only", "只读"}, {"danger-full-access", "完全权限"},
 }
 
-var taskKinds = []string{protocol.RemoteAgent, protocol.Pipeline, protocol.Command}
+const taskKindWorkflow = "workflow"
+
+var taskKinds = []string{protocol.RemoteAgent, taskKindWorkflow, protocol.Pipeline, protocol.Command}
 
 var builtinAgentNames = []string{"codex", "claude", "gemini", "opencode", "aider", "qwen", "kimi"}
 
@@ -104,18 +107,22 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 		native.Column(c).Width(min(640, width-64)).Gap(theme.Space3).Children(func() {
 			subheading(c, "新建任务")
 			kind := max(0, slices.Index(taskKinds, form.kind))
-			if smoothSegmented(c, "task-kind", &kind, "任务类型", snap.Submitting, "远程 Agent", "流水线", "单条命令（调试）").Changed() {
+			if smoothSegmented(c, "task-kind", &kind, "任务类型", snap.Submitting, "远程 Agent", "工作流", "流水线", "单条命令").Changed() {
 				form.kind = taskKinds[kind]
 			}
 			banner(c, form.error, bad)
 			native.Scroll(c).FillWidth().Height(min(620, max(0, height-230))).Children(func() {
 				native.Column(c).FillWidth().Gap(theme.Space3).Padding(0, 8).Children(func() {
-					text(c, "目标设备")
-					if target, changed := selectValue(c, "目标设备", form.target, deviceChoices(snap, "自动选择设备", form.target, true), snap.Submitting); changed {
-						form.target = target
+					if form.kind != taskKindWorkflow {
+						text(c, "目标设备")
+						if target, changed := selectValue(c, "目标设备", form.target, deviceChoices(snap, "自动选择设备", form.target, true), snap.Submitting); changed {
+							form.target = target
+						}
 					}
 					native.Column(c.Key(form.kind)).FillWidth().Gap(theme.Space3).Children(func() {
 						switch form.kind {
+						case taskKindWorkflow:
+							a.workflowFields(c, snap)
 						case protocol.Pipeline:
 							a.taskRepository(c, snap, &form.pipelineRepo)
 							native.Checkbox(c, &form.overlay, "带上未提交改动").Disabled(snap.Submitting)
@@ -231,6 +238,16 @@ func (a *App) pipelineSteps(c *native.Context, snap state.AppSnapshot) {
 func (a *App) submitTask(snap state.AppSnapshot) {
 	form := &a.tasks.form
 	form.error = ""
+	if form.kind == taskKindWorkflow {
+		req, err := form.workflow.request(snap.Nodes)
+		if err != nil {
+			form.error = err.Error()
+			return
+		}
+		a.store.SubmitWorkflow(req)
+		form.submitted = snap.Revision
+		return
+	}
 	selector := protocol.ScheduleSelector{TargetNode: form.target}
 	if form.target != "" && !slices.ContainsFunc(snap.Nodes, func(node state.Node) bool {
 		return node.ID == form.target && node.Online

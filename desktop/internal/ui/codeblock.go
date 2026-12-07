@@ -23,6 +23,7 @@ type codeBlockOptions struct {
 	Label        string
 	Language     *editor.Language
 	LineNumbers  bool
+	FollowEnd    bool
 	Height       float32
 	MaxHeight    float32
 	CopyID       string
@@ -56,6 +57,9 @@ func (pane *codePane) prepare(c *native.Context, content string, opts codeBlockO
 		pane.text, pane.language = content, opts.Language
 		pane.lineNumbers, pane.fitContent, pane.dark = opts.LineNumbers, fitContent, dark
 		pane.editor = newCodeEditor(c, pane)
+		if opts.FollowEnd {
+			pane.editor.ScrollTo(pane.editor.Buffer.LineCount())
+		}
 	}
 	pane.editor.Label = cmp.Or(opts.Label, opts.Title)
 	return height

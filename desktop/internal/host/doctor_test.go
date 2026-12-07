@@ -124,6 +124,18 @@ func TestLocalPluginPresetsAndSave(t *testing.T) {
 	if got := slices.ContainsFunc(plugins, func(plugin PluginState) bool { return plugin.Name == "windows-gui" }); got != (runtime.GOOS == "windows") {
 		t.Errorf("Windows desktop preset availability = %t", got)
 	}
+	var chromeCount int
+	for _, plugin := range plugins {
+		if plugin.Name == "chrome-devtools" {
+			chromeCount++
+			if plugin.Label != "Chrome DevTools" || !slices.Equal(plugin.Tools, []string{"npx"}) {
+				t.Errorf("unexpected Chrome DevTools preset: %+v", plugin)
+			}
+		}
+	}
+	if chromeCount != 1 {
+		t.Errorf("listed %d Chrome DevTools presets, want 1", chromeCount)
+	}
 	rt := NewRuntime(cfg, nil)
 	t.Cleanup(rt.StopLocalServices)
 	if err := rt.StartAsHub(t.Context(), "插件测试", "127.0.0.1:0", true); err != nil {
@@ -131,7 +143,7 @@ func TestLocalPluginPresetsAndSave(t *testing.T) {
 	}
 	paths, _ := ConfigPaths(filepath.Join(t.TempDir(), "banyan.json"))
 	oldDone := rt.workerDone
-	if err := rt.ApplyPlugins(t.Context(), map[string]bool{"docker": true, "playwright": false, "custom": false}, paths.SaveCore); err != nil {
+	if err := rt.ApplyPlugins(t.Context(), map[string]bool{"docker": true, "chrome-devtools": true, "playwright": false, "custom": false}, paths.SaveCore); err != nil {
 		t.Fatal(err)
 	}
 	if oldDone == rt.workerDone || !rt.LocalHealth().WorkerRunning {
@@ -141,15 +153,26 @@ func TestLocalPluginPresetsAndSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(next.Plugins) != 3 || next.Plugins[0].Enabled || next.Plugins[0].Env["KEEP"] != "unchanged" ||
-		next.Plugins[1].Enabled || next.Plugins[1].Command != "my-browser" ||
-		next.Plugins[2].Name != "docker" || !next.Plugins[2].Enabled || next.Plugins[2].Command != "docker" {
+	if len(next.Plugins) != 4 || next.Plugins[0].Enabled || next.Plugins[0].Env["KEEP"] != "unchanged" ||
+		next.Plugins[1].Enabled || next.Plugins[1].Command != "my-browser" {
 		t.Fatalf("unexpected persisted plugins: %+v", next.Plugins)
+	}
+	dockerIndex := slices.IndexFunc(next.Plugins[2:], func(plugin config.PluginConfig) bool {
+		return plugin.Name == "docker" && plugin.Enabled && plugin.Command == "docker"
+	})
+	if dockerIndex < 0 {
+		t.Fatalf("missing enabled Docker preset: %+v", next.Plugins)
+	}
+	if !slices.ContainsFunc(next.Plugins[2:], func(plugin config.PluginConfig) bool {
+		return plugin.Name == "chrome-devtools" && plugin.Enabled && plugin.GUIExclusive &&
+			plugin.Command == "npx" && slices.Equal(plugin.Args, []string{"-y", "chrome-devtools-mcp@latest"})
+	}) {
+		t.Fatalf("missing enabled interactive Chrome DevTools preset: %+v", next.Plugins)
 	}
 	done := rt.workerDone
 	fail := errors.New("save failed")
 	err = rt.ApplyPlugins(t.Context(), map[string]bool{"docker": false}, func(config.Config) error { return fail })
-	if !errors.Is(err, fail) || rt.workerDone != done || !rt.Config().Plugins[2].Enabled {
+	if !errors.Is(err, fail) || rt.workerDone != done || !rt.Config().Plugins[2+dockerIndex].Enabled {
 		t.Fatalf("failed save changed the running worker: %v", err)
 	}
 }

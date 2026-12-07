@@ -30,8 +30,9 @@ const JobsPerPage = 30
 const SessionsPerPage = 30
 
 const (
-	TaskViewSessions = "sessions"
-	TaskViewJobs     = "jobs"
+	TaskViewSessions  = "sessions"
+	TaskViewJobs      = "jobs"
+	TaskViewWorkflows = "workflows"
 )
 
 const (
@@ -118,7 +119,8 @@ type AppSnapshot struct {
 	NodeName, ListenAddr             string
 	Connection                       Connection
 	HubURL, HubName, ConnectionError string
-	AuthFailed                       bool
+	TLSCA                            string
+	AuthFailed, WorkerOnly           bool
 	LastSuccess                      time.Time
 	Runtime                          host.LocalRuntimeStatus
 	Nodes                            []Node
@@ -162,12 +164,18 @@ type AppSnapshot struct {
 	SSHTestResult                    *sshhost.TestResult
 	SSHTestError                     string
 	Notice                           Notice
+	ClusterFeatures
 }
 
 type ConnectionInput struct {
-	Mode                                       host.Mode
-	NodeName, ListenAddr, Address, Code, Token string
-	LocalWorker, UseSaved                      bool
+	Mode                                              host.Mode
+	NodeName, ListenAddr, Address, Code, Token, TLSCA string
+	LocalWorker, UseSaved                             bool
+}
+
+type claimedPair struct {
+	address, code, tlsCA, scope, nodeID string
+	result                              hub.ClaimResult
 }
 
 type AppStore struct {
@@ -202,14 +210,17 @@ type AppStore struct {
 	sshTestRevision   uint64
 	cancelSSHTest     context.CancelFunc
 
-	// configMu 串行处理窗口偏好写入与其他配置操作。
-	configMu sync.Mutex
-	paths    host.Paths
-	core     config.Config
-	runtime  *host.Runtime
-	logger   *log.Logger
-	logs     diagnosticLog
-	claimed  struct{ address, code, token, name string }
+	// configMu 串行处理配置写入和客户端规则同步。
+	configMu            sync.Mutex
+	paths               host.Paths
+	core                config.Config
+	runtime             *host.Runtime
+	logger              *log.Logger
+	logs                diagnosticLog
+	claimed             claimedPair
+	offloadRuleSyncer   func(host.MCPClient, string, config.OffloadConfig) (host.OffloadRuleSyncResult, error)
+	streams             liveStreams
+	tokenSecretRevision uint64
 }
 
 func New(paths host.Paths, logger *log.Logger) *AppStore {
@@ -219,7 +230,8 @@ func New(paths host.Paths, logger *log.Logger) *AppStore {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &AppStore{paths: paths, ctx: ctx, cancel: cancel, windowVisible: true,
 		snap:    AppSnapshot{TaskViewMode: TaskViewSessions, SessionFilter: client.SessionFilter{Limit: SessionsPerPage}},
-		changes: make(chan struct{}, 1), wake: make(chan struct{}, 1), visibilityChanged: make(chan struct{}, 1)}
+		changes: make(chan struct{}, 1), wake: make(chan struct{}, 1), visibilityChanged: make(chan struct{}, 1),
+		streams: liveStreams{events: make(chan struct{}, 1), cadence: make(chan struct{}, 1)}}
 	s.logs.remember(os.Getenv("BANYAN_TOKEN"))
 	s.logger = log.New(diagnosticWriter{&s.logs, logger}, "", 0)
 	s.run(s.load)
@@ -255,6 +267,7 @@ func (s *AppStore) Snapshot() AppSnapshot {
 	s.clonePhase2(&snap)
 	snap.Discovered = copySlice(snap.Discovered)
 	cloneSSH(&snap)
+	snap.ClusterFeatures = snap.ClusterFeatures.clone()
 	return snap
 }
 
@@ -269,6 +282,7 @@ func cloneAgentStatuses(items []protocol.AgentStatus) []protocol.AgentStatus {
 }
 
 func (s *AppStore) changedLocked() {
+	s.reconcileStreamsLocked()
 	s.snap.Revision++
 	select {
 	case s.changes <- struct{}{}:
@@ -408,6 +422,7 @@ func (s *AppStore) run(operation func() error) {
 			s.wg.Go(s.saveTheme)
 		}
 		s.changedLocked()
+		s.requestTopicsLocked(s.streams.pending)
 		s.mu.Unlock()
 		s.refresh()
 	})
@@ -417,6 +432,7 @@ func (s *AppStore) Close() {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		s.closing = true
+		s.stopStreamsLocked()
 		s.cancel()
 		s.mu.Unlock()
 		s.wg.Wait()
@@ -456,7 +472,7 @@ func (s *AppStore) load() error {
 	runtime, api, err := s.start(core, prefs)
 	if err == nil {
 		active := runtime.Config()
-		if prefs.Mode == host.Host && (active.HubURL != core.HubURL || active.Token != core.Token) {
+		if prefs.Mode == host.Host && (active.HubURL != core.HubURL || active.Token != core.Token || active.TLSCA != core.TLSCA) {
 			err = s.paths.SaveCore(active)
 			if err != nil {
 				runtime.StopLocalServices()
@@ -481,7 +497,7 @@ func (s *AppStore) load() error {
 func (s *AppStore) connectOnFirstLaunch(prefs host.DesktopConfig) bool {
 	prefs.Onboarded, prefs.LocalWorker = true, false
 	for cfg, sourcePath := range s.hubConfigs {
-		address := s.probeHub(cfg.Token, cfg.HubURL, host.LoopbackHubURL(cfg.ListenAddr))
+		address := s.probeHub(cfg.Token, cfg.TLSCA, cfg.HubURL, localHubURL(cfg.ListenAddr, cfg.TLSCert != "" || cfg.TLSCA != ""))
 		if address == "" {
 			continue
 		}
@@ -545,15 +561,16 @@ func (s *AppStore) hubConfigs(yield func(config.Config, string) bool) {
 			s.logs.remember(token)
 			cfg := s.core
 			cfg.HubURL, cfg.Token = address, token
+			cfg.TLSCA = cmp.Or(strings.TrimSpace(os.Getenv("BANYAN_TLS_CA")), cfg.TLSCA)
 			yield(cfg, "")
 		}
 	}
 }
 
-func (s *AppStore) probeHub(token string, addresses ...string) string {
+func (s *AppStore) probeHub(token, tlsCA string, addresses ...string) string {
 	seen := make(map[string]bool, len(addresses))
 	for _, address := range addresses {
-		api, err := client.New(address, token)
+		api, err := client.NewWithTLS(address, token, tlsCA)
 		if err != nil {
 			continue
 		}
@@ -572,6 +589,14 @@ func (s *AppStore) probeHub(token string, addresses ...string) string {
 	return ""
 }
 
+func localHubURL(listenAddr string, useTLS bool) string {
+	address := host.LoopbackHubURL(listenAddr)
+	if useTLS && address != "" {
+		return "https://" + strings.TrimPrefix(address, "http://")
+	}
+	return address
+}
+
 func (s *AppStore) findExistingHubOnAddr(listenAddr string, cores ...*config.Config) (config.Config, string, bool) {
 	loopback := host.LoopbackHubURL(listenAddr)
 	if !host.IsLocalHubURL(loopback) {
@@ -579,10 +604,11 @@ func (s *AppStore) findExistingHubOnAddr(listenAddr string, cores ...*config.Con
 	}
 	port := hubURLPort(loopback)
 	probe := func(cfg config.Config) string {
-		if api, err := client.New(cfg.HubURL, ""); err == nil && host.IsLocalHubURL(api.Address()) && hubURLPort(api.Address()) == port {
-			return s.probeHub(cfg.Token, api.Address(), loopback)
+		local := localHubURL(listenAddr, cfg.TLSCert != "" || cfg.TLSCA != "")
+		if api, err := client.NewWithTLS(cfg.HubURL, "", cfg.TLSCA); err == nil && host.IsLocalHubURL(api.Address()) && hubURLPort(api.Address()) == port {
+			return s.probeHub(cfg.Token, cfg.TLSCA, api.Address(), local)
 		}
-		return s.probeHub(cfg.Token, loopback)
+		return s.probeHub(cfg.Token, cfg.TLSCA, local)
 	}
 	for _, core := range cores {
 		if strings.TrimSpace(core.Token) != "" {
@@ -623,7 +649,7 @@ func (s *AppStore) start(core config.Config, prefs host.DesktopConfig) (*host.Ru
 	var api *client.API
 	var err error
 	if prefs.Mode != host.Host {
-		api, err = client.New(core.HubURL, core.Token)
+		api, err = client.NewWithTLS(core.HubURL, core.Token, core.TLSCA)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -645,7 +671,7 @@ func (s *AppStore) start(core config.Config, prefs host.DesktopConfig) (*host.Ru
 	}
 	if err == nil && api == nil {
 		current := runtime.Config()
-		api, err = client.New(current.HubURL, current.Token)
+		api, err = client.NewWithTLS(current.HubURL, current.Token, current.TLSCA)
 	}
 	if err != nil {
 		runtime.StopLocalServices()
@@ -665,6 +691,7 @@ func (s *AppStore) publish(core config.Config, prefs host.DesktopConfig, runtime
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.stopStreamsLocked()
 	s.api, s.runtime = api, runtime
 	s.clearSSHTestLocked()
 	s.sshRevision++
@@ -677,7 +704,7 @@ func (s *AppStore) publish(core config.Config, prefs host.DesktopConfig, runtime
 	}
 	snap := AppSnapshot{
 		Revision: s.snap.Revision, Ready: true, Busy: s.snap.Busy, Prefs: s.preservePendingTheme(prefs),
-		NodeName: core.NodeName, ListenAddr: core.ListenAddr,
+		NodeName: core.NodeName, ListenAddr: core.ListenAddr, TLSCA: core.TLSCA,
 		Connection: connection, HubURL: core.HubURL, HubName: hubName,
 		Runtime: health, Plugins: host.ListLocalPlugins(core), Settings: host.SettingsFrom(core),
 		JobFilter:    client.JobFilter{Limit: JobsPerPage},
@@ -699,7 +726,7 @@ func (s *AppStore) Connect(input ConnectionInput) {
 			}
 		} else {
 			var err error
-			core.HubURL, core.Token, hubName, err = s.verify(input)
+			hubName, err = s.verify(input, &core)
 			if err != nil {
 				return err
 			}
@@ -711,14 +738,14 @@ func (s *AppStore) Connect(input ConnectionInput) {
 		if err := s.reconfigure(core, prefs, hubName, true); err != nil {
 			return err
 		}
-		s.claimed.address, s.claimed.code, s.claimed.token, s.claimed.name = "", "", "", ""
+		s.claimed = claimedPair{}
 		return nil
 	})
 }
 
 func (s *AppStore) startExternalHub(core config.Config, prefs host.DesktopConfig) (*host.Runtime, *client.API, error) {
 	s.logs.rememberConfig(core)
-	api, err := client.New(core.HubURL, core.Token)
+	api, err := client.NewWithTLS(core.HubURL, core.Token, core.TLSCA)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -731,61 +758,120 @@ func (s *AppStore) startExternalHub(core config.Config, prefs host.DesktopConfig
 
 func (s *AppStore) attachExistingHub(core config.Config, prefs host.DesktopConfig, portErr *host.PortInUseError) (*host.Runtime, *client.API, error) {
 	if found, address, ok := s.findExistingHubOnAddr(core.ListenAddr, &core, &s.core); ok {
-		core.HubURL, core.Token = address, found.Token
+		core.HubURL, core.Token, core.TLSCA = address, found.Token, found.TLSCA
 		return s.startExternalHub(core, prefs)
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, hubProbeTimeout)
 	defer cancel()
-	if address := host.LoopbackHubURL(core.ListenAddr); host.IsLocalHubURL(address) && client.IsBanyanHub(ctx, address) {
+	if address := localHubURL(core.ListenAddr, core.TLSCert != "" || core.TLSCA != ""); host.IsLocalHubURL(address) &&
+		client.IsBanyanHubWithTLS(ctx, address, core.TLSCA) {
 		return nil, nil, fmt.Errorf("端口 %d 上已有运行中的 Banyan 主机，但未找到有效凭据。请检查本机 Banyan 配置，或使用配对码连接", portErr.Port)
 	}
 	return nil, nil, portErr
 }
 
-func (s *AppStore) verify(input ConnectionInput) (address, token, name string, err error) {
-	api, err := client.New(input.Address, "")
+func (s *AppStore) verify(input ConnectionInput, core *config.Config) (string, error) {
+	core.TLSCA = strings.TrimSpace(input.TLSCA)
+	api, err := client.NewWithTLS(input.Address, "", core.TLSCA)
 	if err != nil {
-		return "", "", "", err
+		return "", err
 	}
-	address = api.Address()
+	address := api.Address()
 	code := strings.TrimSpace(input.Code)
-	token = strings.TrimSpace(input.Token)
+	token := strings.TrimSpace(input.Token)
+	name := ""
 	s.logs.remember(code, token)
 	switch {
 	case code != "":
-		if s.claimed.address == address && s.claimed.code == code {
-			token, name = s.claimed.token, s.claimed.name
-		} else {
-			claim, err := api.ClaimPairCode(s.ctx, code)
+		scope, nodeID := hub.PairScopeAdmin, ""
+		if input.Mode == host.Worker {
+			scope, nodeID = hub.PairScopeWorker, core.NodeID
+		}
+		claim := s.claimed
+		if claim.address != address || claim.code != code || claim.tlsCA != core.TLSCA || claim.scope != scope || claim.nodeID != nodeID {
+			result, err := api.ClaimPairCodeWithOptions(s.ctx, code, scope, nodeID)
 			if err != nil {
-				return "", "", "", err
+				return "", err
 			}
-			token, name = claim.Token, claim.HubName
-			s.logs.remember(token)
-			s.claimed.address, s.claimed.code, s.claimed.token, s.claimed.name = address, code, token, name
+			s.logs.remember(result.Token)
+			claim = claimedPair{address: address, code: code, tlsCA: core.TLSCA, scope: scope, nodeID: nodeID, result: result}
+			s.claimed = claim
+		}
+		if input.Mode == host.Control && claim.result.Scope == hub.PairScopeWorker {
+			return "", errors.New("该配对码仅用于副机接入，请在主机生成控制端配对码")
+		}
+		if input.Mode == host.Worker && claim.result.Scope != hub.PairScopeWorker {
+			return "", errors.New("主机未签发副机凭据，请升级主机并重新生成配对码")
+		}
+		token, name = claim.result.Token, claim.result.HubName
+		if claim.result.NodeID != "" {
+			core.NodeID = claim.result.NodeID
 		}
 	case token == "" && input.UseSaved:
-		previous, err := client.New(s.core.HubURL, "")
+		previous, err := client.NewWithTLS(s.core.HubURL, "", core.TLSCA)
 		if err == nil && address == previous.Address() {
 			token = s.core.Token
 		}
 	}
 	if token == "" {
-		return "", "", "", errors.New("请输入 6 位配对码或 Token")
+		return "", errors.New("请输入 6 位配对码或 Token")
 	}
-	api, err = client.New(address, token)
+	api, err = client.NewWithTLS(address, token, core.TLSCA)
 	if err != nil {
-		return "", "", "", err
+		return "", err
 	}
-	_, err = api.FetchStatus(s.ctx)
-	var denied *client.HTTPError
-	if errors.As(err, &denied) && denied.Status == 401 && s.claimed.token == token {
-		s.claimed.address, s.claimed.code, s.claimed.token, s.claimed.name = "", "", "", ""
+	status, selfID, err := fetchConnectionStatus(s.ctx, api, input.Mode, false)
+	if err != nil {
+		if authFailed(err) && s.claimed.result.Token == token {
+			s.claimed = claimedPair{}
+		}
+		return "", err
 	}
-	return address, token, name, err
+	core.HubURL, core.Token = address, token
+	if selfID != "" {
+		core.NodeID = selfID
+	}
+	return cmp.Or(name, status.HubName), nil
+}
+
+func fetchConnectionStatus(ctx context.Context, api *client.API, mode host.Mode, workerOnly bool) (hub.Status, string, error) {
+	if mode != host.Worker && !workerOnly {
+		status, err := api.FetchStatus(ctx)
+		return status, "", err
+	}
+	var status hub.Status
+	var statusErr error
+	if !workerOnly {
+		status, statusErr = api.FetchStatus(ctx)
+		if !authFailed(statusErr) {
+			return status, "", statusErr
+		}
+	}
+	self, err := api.FetchWorkerSelf(ctx)
+	if err != nil {
+		if denied, ok := errors.AsType[*client.HTTPError](err); ok && denied.Status == http.StatusNotFound && statusErr != nil {
+			err = statusErr
+		}
+		return hub.Status{}, "", err
+	}
+	if self.NodeID == "" {
+		if workerOnly {
+			return hub.Status{}, "", errors.New("主机未返回本机设备标识")
+		}
+		status, err := api.FetchStatus(ctx)
+		return status, "", err
+	}
+	status = hub.Status{HubName: self.HubName, GlobalPaused: self.GlobalPaused}
+	if self.Node != nil && self.Node.NodeID == self.NodeID {
+		status.Nodes = []protocol.NodeInfo{*self.Node}
+	}
+	return status, self.NodeID, nil
 }
 
 func (s *AppStore) reconfigure(core config.Config, prefs host.DesktopConfig, name string, save bool) error {
+	s.mu.Lock()
+	s.stopStreamsLocked()
+	s.mu.Unlock()
 	old := s.Snapshot()
 	oldCore := s.core
 	if s.runtime != nil {
@@ -833,8 +919,10 @@ func (s *AppStore) verifyRuntime(core config.Config, prefs host.DesktopConfig, a
 	defer cancel()
 	timer := time.NewTicker(150 * time.Millisecond)
 	defer timer.Stop()
+	workerOnly := false
 	for {
-		status, err := api.FetchStatus(ctx)
+		status, selfID, err := fetchConnectionStatus(ctx, api, prefs.Mode, workerOnly)
+		workerOnly = selfID != ""
 		if err != nil && ctx.Err() == nil {
 			return err
 		}
@@ -864,7 +952,7 @@ func (s *AppStore) Reset() {
 		if s.runtime != nil {
 			s.runtime.StopLocalServices()
 		}
-		s.claimed.address, s.claimed.code, s.claimed.token, s.claimed.name = "", "", "", ""
+		s.claimed = claimedPair{}
 		s.publish(s.core, prefs, nil, nil, "")
 		return nil
 	})
@@ -930,6 +1018,10 @@ func (s *AppStore) CancelJob(id string) {
 }
 
 func (s *AppStore) CreatePair() {
+	s.CreatePairWithScope("")
+}
+
+func (s *AppStore) CreatePairWithScope(scope string) {
 	s.run(func() error {
 		if s.api == nil {
 			return errors.New("请先连接主机")
@@ -938,7 +1030,10 @@ func (s *AppStore) CreatePair() {
 		s.snap.Pair = hub.PairCode{}
 		s.changedLocked()
 		s.mu.Unlock()
-		pair, err := s.api.CreatePairCode(s.ctx)
+		pair, err := s.api.CreatePairCodeWithScope(s.ctx, scope)
+		if err == nil && scope == hub.PairScopeWorker && pair.Scope != scope {
+			return errors.New("主机版本不支持副机配对码，请先升级主机")
+		}
 		if err == nil {
 			s.logs.remember(pair.Code)
 			s.mu.Lock()
@@ -1011,7 +1106,13 @@ func (s *AppStore) pollInterval() time.Duration {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.windowVisible {
+		if s.snap.SSEConnected {
+			return 30 * time.Second
+		}
 		return visiblePollInterval
+	}
+	if s.snap.SSEConnected {
+		return 60 * time.Second
 	}
 	return hiddenPollInterval
 }
@@ -1019,14 +1120,29 @@ func (s *AppStore) pollInterval() time.Duration {
 func (s *AppStore) pollLoop(poll func()) {
 	ticker := time.NewTicker(s.pollInterval())
 	defer ticker.Stop()
+	var debounce <-chan time.Time
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
+		case <-s.streams.cadence:
+			ticker.Reset(s.pollInterval())
+			continue
+		case <-s.streams.events:
+			if debounce == nil {
+				debounce = time.After(75 * time.Millisecond)
+			}
+			continue
+		case <-debounce:
+			debounce = nil
+			s.pollEvents()
+			continue
 		case <-s.visibilityChanged:
-			interval := s.pollInterval()
-			ticker.Reset(interval)
-			if interval == hiddenPollInterval {
+			ticker.Reset(s.pollInterval())
+			s.mu.RLock()
+			visible := s.windowVisible
+			s.mu.RUnlock()
+			if !visible {
 				continue
 			}
 			// 恢复显示时，已有刷新请求可合并到这一轮。
@@ -1052,12 +1168,48 @@ func (s *AppStore) poll() {
 	s.cancelPoll = cancel
 	id, selected := s.snap.SelectedJobID, s.snap.SelectedJob
 	sessionMode, sessionFilter := s.snap.TaskViewMode == TaskViewSessions, s.snap.SessionFilter
+	workflowMode := s.snap.TaskViewMode == TaskViewWorkflows
 	sessionID, session := s.snap.SelectedSessionID, s.snap.SelectedSession
 	sshRevision := s.sshRevision
+	mode, workerOnly := s.snap.Prefs.Mode, s.snap.WorkerOnly
 	s.mu.Unlock()
 	defer cancel()
 	var status hub.Status
 	var err, jobsErr, selectionErr error
+	if mode == host.Worker || workerOnly {
+		var selfID string
+		status, selfID, err = fetchConnectionStatus(ctx, api, mode, workerOnly)
+		if selfID != "" || err != nil {
+			var health host.LocalRuntimeStatus
+			if runtime != nil {
+				health = runtime.LocalHealth()
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if revision != s.responseRevision || s.closing {
+				return
+			}
+			if selfID != "" && !s.snap.WorkerOnly {
+				s.snap.WorkerOnly = true
+				s.snap.Jobs, s.snap.Sessions, s.snap.SSHHosts = nil, nil, nil
+				s.snap.JobsTotal, s.snap.SessionsTotal = 0, 0
+				s.snap.JobsError, s.snap.SessionsError = "", ""
+				s.snap.Pair = hub.PairCode{}
+				s.stopStreamsLocked()
+				s.snap.ClusterFeatures = ClusterFeatures{}
+				s.snap.Submitting, s.snap.Submission = false, Submission{}
+				if s.snap.TaskViewMode == TaskViewWorkflows {
+					s.snap.TaskViewMode = TaskViewSessions
+				}
+				s.selectSessionLocked("")
+			}
+			if !s.applyStatusLocked(status, err, health) && s.snap.WorkerOnly {
+				s.snap.Nodes = nil
+			}
+			s.changedLocked()
+			return
+		}
+	}
 	var page client.JobPage
 	var selection *protocol.JobRecord
 	var sessions client.SessionPage
@@ -1072,21 +1224,23 @@ func (s *AppStore) poll() {
 	}
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		status, err = api.FetchStatus(ctx)
+		if mode != host.Worker {
+			status, err = api.FetchStatus(ctx)
+		}
 		if err == nil {
 			s.pollSSHHosts(ctx, api, revision, sshRevision)
 		}
 	})
 	if sessionMode {
 		wg.Go(func() { sessions, sessionsErr = api.FetchSessions(ctx, sessionFilter) })
-	} else {
+	} else if !workflowMode {
 		wg.Go(func() { page, jobsErr = api.FetchJobs(ctx, filter) })
 	}
 	fetchSessionNow := sessionMode && sessionID != "" && (session == nil || !sessionTerminal(session.Status))
 	if fetchSessionNow {
 		wg.Go(fetchSession)
 	}
-	if (!sessionMode || sessionID == "") && id != "" && (selected == nil || !selected.Terminal()) {
+	if !workflowMode && (!sessionMode || sessionID == "") && id != "" && (selected == nil || !selected.Terminal()) {
 		wg.Go(func() {
 			job, err := api.GetJob(ctx, id)
 			if err == nil {
@@ -1106,8 +1260,20 @@ func (s *AppStore) poll() {
 	}
 	if sessionMode {
 		s.applySessionPoll(revision, status, err, sessions, sessionsErr, health, sessionID, detail, sessionErr, id, selection, selectionErr)
-	} else {
+	} else if !workflowMode {
 		s.applyPollResult(revision, status, err, page, jobsErr, health, id, selection, selectionErr)
+	} else {
+		s.mu.Lock()
+		if revision == s.responseRevision && !s.closing {
+			if s.applyStatusLocked(status, err, health) {
+				s.snap.WorkerOnly = false
+			}
+			s.changedLocked()
+		}
+		s.mu.Unlock()
+	}
+	if err == nil {
+		s.pollAdmin(ctx, api, revision, topicAdmin)
 	}
 }
 
@@ -1124,28 +1290,33 @@ func (s *AppStore) applyPollResult(revision uint64, status hub.Status, err error
 	}
 	s.applyJobSelectionLocked(id, selected, selectionErr)
 	if s.applyStatusLocked(status, err, health) {
-		if jobsErr != nil {
-			s.snap.JobsError = jobsErr.Error()
-		} else {
-			s.snap.JobsError = ""
-			s.snap.JobsTotal = page.Total
-			s.snap.Jobs = make([]Job, 0, len(page.Items))
-			for _, job := range page.Items {
-				s.snap.Jobs = append(s.snap.Jobs, Job{
-					ID: job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Status: job.Status,
-					Agent: job.Agent, Model: job.Model,
-					Command: job.Request.Command, CommandSummary: JobCommandSummary(job),
-					CreatedAt: job.CreatedAt, Terminal: job.Terminal(),
-				})
-			}
-		}
+		s.snap.WorkerOnly = false
+		s.applyJobPageLocked(page, jobsErr)
 	}
 	s.changedLocked()
 }
 
+func (s *AppStore) applyJobPageLocked(page client.JobPage, jobsErr error) {
+	if jobsErr != nil {
+		s.snap.JobsError = jobsErr.Error()
+	} else {
+		s.snap.JobsError = ""
+		s.snap.JobsTotal = page.Total
+		s.snap.Jobs = make([]Job, 0, len(page.Items))
+		for _, job := range page.Items {
+			s.snap.Jobs = append(s.snap.Jobs, Job{
+				ID: job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Status: job.Status,
+				Agent: job.Agent, Model: job.Model,
+				Command: job.Request.Command, CommandSummary: JobCommandSummary(job),
+				CreatedAt: job.CreatedAt, Terminal: job.Terminal(),
+			})
+		}
+	}
+}
+
 func (s *AppStore) applyJobSelectionLocked(id string, selected *protocol.JobRecord, selectionErr error) {
 	if id != "" && id == s.snap.SelectedJobID {
-		if selected != nil {
+		if selected != nil && newerJob(s.snap.SelectedJob, selected) {
 			s.snap.SelectedJob, s.snap.SelectedJobError = selected, ""
 		} else if selectionErr != nil {
 			s.snap.SelectedJobError = selectionErr.Error()

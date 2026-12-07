@@ -50,6 +50,13 @@ func jsonMCPLabel(client MCPClient) string {
 	}
 }
 
+func (client MCPClient) Label() string {
+	if client == Codex {
+		return "Codex"
+	}
+	return jsonMCPLabel(client)
+}
+
 type MCPClientStatus struct {
 	Client                         MCPClient
 	Path, Command, CorePath, Error string
@@ -102,6 +109,11 @@ func defaultMCPPath(client MCPClient) string {
 	default:
 		return ""
 	}
+}
+
+func IsDefaultMCPPath(client MCPClient, path string) bool {
+	defaultPath := defaultMCPPath(client)
+	return path != "" && defaultPath != "" && sameConfigPath(path, defaultPath)
 }
 
 func DetectMCPClients(coreConfigPath, exePath string) []MCPClientStatus {

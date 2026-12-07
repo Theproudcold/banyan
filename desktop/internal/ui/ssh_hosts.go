@@ -142,7 +142,7 @@ func (a *App) openSSHHost(snap state.AppSnapshot, host sshhost.HostView) {
 }
 
 func sshDisabled(snap state.AppSnapshot) bool {
-	return snap.Connection != state.Connected || snap.Busy || snap.SSHBusy
+	return snap.WorkerOnly || snap.Connection != state.Connected || snap.Busy || snap.SSHBusy
 }
 
 func (a *App) sshDeviceForm(c *native.Context, snap state.AppSnapshot) {

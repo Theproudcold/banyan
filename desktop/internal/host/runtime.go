@@ -3,6 +3,7 @@ package host
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
@@ -23,6 +24,7 @@ import (
 	"banyan/internal/config"
 	"banyan/internal/hub"
 	"banyan/internal/metrics"
+	"banyan/internal/tlsutil"
 	"banyan/internal/worker"
 )
 
@@ -64,6 +66,7 @@ func NewRuntime(cfg config.Config, logger *log.Logger) *Runtime {
 	if logger == nil {
 		logger = log.Default()
 	}
+	cfg.Offload = cloneOffload(cfg.Offload)
 	return &Runtime{cfg: cfg, logger: logger}
 }
 
@@ -73,6 +76,19 @@ func (r *Runtime) StartAsHub(ctx context.Context, nodeName, listenAddr string, e
 	r.stopLocked()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if err := tlsutil.ValidateServerPair(r.cfg.TLSCert, r.cfg.TLSKey); err != nil {
+		return err
+	}
+	scheme := "http"
+	var tlsConfig *tls.Config
+	if r.cfg.TLSCert != "" {
+		cert, err := tls.LoadX509KeyPair(r.cfg.TLSCert, r.cfg.TLSKey)
+		if err != nil {
+			return fmt.Errorf("无法加载主机 TLS 证书和私钥：%w", err)
+		}
+		tlsConfig = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+		scheme = "https"
 	}
 	listenAddr = strings.TrimSpace(listenAddr)
 	listenHost, _, err := net.SplitHostPort(listenAddr)
@@ -102,11 +118,14 @@ func (r *Runtime) StartAsHub(ctx context.Context, nodeName, listenAddr string, e
 			ip = "::1"
 		}
 	}
+	if tlsConfig != nil && listenHost != "" && net.ParseIP(listenHost) == nil && !strings.Contains(listenHost, ":") {
+		ip = listenHost
+	}
 	port := strconv.Itoa(bound.Port)
 	if addr.Port == 0 {
 		r.cfg.ListenAddr = net.JoinHostPort(listenHost, port)
 	}
-	r.cfg.HubURL = "http://" + net.JoinHostPort(ip, port)
+	r.cfg.HubURL = scheme + "://" + net.JoinHostPort(ip, port)
 	mesh, err := hub.New(r.cfg, hub.WithLogger(r.logger))
 	if err != nil {
 		_ = listener.Close()
@@ -114,17 +133,21 @@ func (r *Runtime) StartAsHub(ctx context.Context, nodeName, listenAddr string, e
 	}
 	r.mesh = mesh
 	r.server = &http.Server{Handler: mesh, ReadHeaderTimeout: 5 * time.Second}
+	var servingListener net.Listener = listener
+	if tlsConfig != nil {
+		servingListener = tls.NewListener(listener, tlsConfig)
+	}
 	server := r.server
 	done := make(chan struct{})
 	r.httpDone = done
 	go func() {
 		defer close(done)
-		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := server.Serve(servingListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			r.logger.Printf("主机 HTTP 服务停止：%v", err)
 		}
 	}()
-	r.discovery, err = hub.StartDiscoveryResponder(net.JoinHostPort("0.0.0.0", strconv.Itoa(hub.DiscoverPort)),
-		mesh.HubName(), bound.Port, mesh.OnlineNodeCount, r.logger)
+	r.discovery, err = hub.StartDiscoveryResponderWithTLS(net.JoinHostPort("0.0.0.0", strconv.Itoa(hub.DiscoverPort)),
+		mesh.HubName(), bound.Port, tlsConfig != nil, mesh.OnlineNodeCount, r.logger)
 	if err != nil {
 		r.logger.Printf("局域网发现应答器启动失败，仍可使用主机地址连接：%v", err)
 	}
@@ -132,7 +155,7 @@ func (r *Runtime) StartAsHub(ctx context.Context, nodeName, listenAddr string, e
 		HubRunning: true, ListenAddr: bound.String(), HubURL: r.cfg.HubURL}
 	if bound.IP.IsUnspecified() {
 		for _, address := range ListLocalAddresses() {
-			r.status.Addresses = append(r.status.Addresses, "http://"+net.JoinHostPort(address, port))
+			r.status.Addresses = append(r.status.Addresses, scheme+"://"+net.JoinHostPort(address, port))
 		}
 	} else if !bound.IP.IsLoopback() {
 		r.status.Addresses = []string{r.cfg.HubURL}
@@ -395,7 +418,9 @@ func (r *Runtime) LocalHealth() LocalRuntimeStatus {
 func (r *Runtime) Config() config.Config {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.cfg
+	cfg := r.cfg
+	cfg.Offload = cloneOffload(cfg.Offload)
+	return cfg
 }
 
 type CoreSettings struct {
@@ -405,6 +430,7 @@ type CoreSettings struct {
 	WorkstationMinFreeMemMB           uint64
 	CodexArgs                         []string
 	Agents                            map[string]config.AgentConfig
+	Offload                           config.OffloadConfig
 }
 
 func SettingsFrom(cfg config.Config) CoreSettings {
@@ -416,12 +442,13 @@ func SettingsFrom(cfg config.Config) CoreSettings {
 	return CoreSettings{
 		NodeName: cfg.NodeName, WorkspaceRoot: cfg.WorkspaceRoot, CodexBin: cmp.Or(codex.Bin, cfg.CodexBin),
 		MaxConcurrentJobs: cfg.MaxConcurrentJobs, WorkstationMaxCPU: cfg.WorkstationMaxCPU,
-		WorkstationMinFreeMemMB: cfg.WorkstationMinFreeMemMB, CodexArgs: args, Agents: cfg.Agents,
+		WorkstationMinFreeMemMB: cfg.WorkstationMinFreeMemMB, CodexArgs: args, Agents: cfg.Agents, Offload: cfg.Offload,
 	}.Clone()
 }
 
 func (settings CoreSettings) Clone() CoreSettings {
 	settings.CodexArgs = slices.Clone(settings.CodexArgs)
+	settings.Offload = cloneOffload(settings.Offload)
 	settings.Agents = maps.Clone(settings.Agents)
 	for name, entry := range settings.Agents {
 		entry.Args = slices.Clone(entry.Args)
@@ -440,6 +467,14 @@ func (settings CoreSettings) Clone() CoreSettings {
 	return settings
 }
 
+func cloneOffload(offload config.OffloadConfig) config.OffloadConfig {
+	if offload.SyncClientRules != nil {
+		syncRules := *offload.SyncClientRules
+		offload.SyncClientRules = &syncRules
+	}
+	return offload
+}
+
 func (settings CoreSettings) Apply(cfg config.Config) (config.Config, error) {
 	cfg.NodeName = strings.TrimSpace(settings.NodeName)
 	if cfg.NodeName == "" {
@@ -455,6 +490,9 @@ func (settings CoreSettings) Apply(cfg config.Config) (config.Config, error) {
 	if math.IsNaN(settings.WorkstationMaxCPU) || settings.WorkstationMaxCPU < 0 || settings.WorkstationMaxCPU > 100 {
 		return cfg, errors.New("CPU 保护上限须在 0 到 100 之间")
 	}
+	if err := settings.Offload.Validate(); err != nil {
+		return cfg, err
+	}
 	cfg.MaxConcurrentJobs, cfg.WorkstationMaxCPU = settings.MaxConcurrentJobs, settings.WorkstationMaxCPU
 	cfg.WorkstationMinFreeMemMB = settings.WorkstationMinFreeMemMB
 	previousCodex := cfg.Agents["codex"]
@@ -464,6 +502,7 @@ func (settings CoreSettings) Apply(cfg config.Config) (config.Config, error) {
 	}
 	settings = settings.Clone()
 	cfg.Agents = settings.Agents
+	cfg.Offload = settings.Offload
 	cfg.CodexBin, cfg.CodexArgs = strings.TrimSpace(settings.CodexBin), settings.CodexArgs
 	if codex, ok := cfg.Agents["codex"]; ok {
 		// An edited override takes precedence. Otherwise the legacy editor can
@@ -485,6 +524,22 @@ func (settings CoreSettings) Apply(cfg config.Config) (config.Config, error) {
 		cfg.Agents["codex"] = codex
 	}
 	return cfg, nil
+}
+
+// UpdateOffload persists the policy while the local services keep running.
+func (r *Runtime) UpdateOffload(offload config.OffloadConfig, save func(config.Config) error) error {
+	if err := offload.Validate(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	next := r.cfg
+	next.Offload = cloneOffload(offload)
+	if err := save(next); err != nil {
+		return err
+	}
+	r.cfg.Offload = next.Offload
+	return nil
 }
 
 func (r *Runtime) UpdateSettings(ctx context.Context, settings CoreSettings, save func(config.Config) error) error {

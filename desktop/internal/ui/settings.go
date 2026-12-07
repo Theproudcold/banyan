@@ -12,15 +12,20 @@ import (
 	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
 	"banyan/internal/config"
+	"banyan/internal/protocol"
 	native "github.com/egoist/mygo/ui"
 )
 
 type settingsForm struct {
 	name, workspace, concurrency, cpu, memory, codex, codexArgs string
 	saving, advanced, testing                                   bool
+	tlsCA                                                       string
+	tlsAdvanced, tlsSaving                                      bool
 	error                                                       string
 	agent                                                       string
 	agents                                                      map[string]*agentSettingsForm
+	offload                                                     config.OffloadConfig
+	offloadAdvanced, offloadSaving                              bool
 }
 
 type agentSettingsForm struct {
@@ -43,10 +48,12 @@ func agentMode(enabled *bool) string {
 func newSettingsForm(snap state.AppSnapshot) settingsForm {
 	cfg := snap.Settings
 	form := settingsForm{
-		name: cfg.NodeName, workspace: cfg.WorkspaceRoot, codex: cfg.CodexBin, codexArgs: strings.Join(cfg.CodexArgs, "\n"),
+		tlsCA: snap.TLSCA,
+		name:  cfg.NodeName, workspace: cfg.WorkspaceRoot, codex: cfg.CodexBin, codexArgs: strings.Join(cfg.CodexArgs, "\n"),
 		concurrency: strconv.Itoa(cfg.MaxConcurrentJobs), cpu: strconv.FormatFloat(cfg.WorkstationMaxCPU, 'f', -1, 64),
 		memory: strconv.FormatUint(cfg.WorkstationMinFreeMemMB, 10),
 		agent:  "claude", agents: make(map[string]*agentSettingsForm),
+		offload: cfg.Offload.Effective(),
 	}
 	for name, entry := range cfg.Agents {
 		form.agents[name] = &agentSettingsForm{bin: entry.Bin, args: strings.Join(entry.Args, "\n"), mode: agentMode(entry.Enabled)}
@@ -129,17 +136,31 @@ func (form *settingsForm) agentConfigs(previous host.CoreSettings) map[string]co
 
 func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 	form := &a.settings
+	if form.offload.SyncClientRules == nil {
+		form.offload = snap.Settings.Offload.Effective()
+	}
 	if form.saving && !snap.Busy {
 		form.saving = false
 		if !snap.Notice.Error {
 			advanced, agent := form.advanced, form.agent
+			tlsCA, tlsAdvanced := form.tlsCA, form.tlsAdvanced
+			offload, offloadAdvanced := form.offload, form.offloadAdvanced
 			*form = newSettingsForm(snap)
 			form.advanced, form.agent = advanced, agent
+			form.tlsCA, form.tlsAdvanced = tlsCA, tlsAdvanced
+			form.offload, form.offloadAdvanced = offload, offloadAdvanced
 		}
 	}
 	heading(c, "设置")
 	if !snap.Busy {
 		form.testing = false
+		form.offloadSaving = false
+		if form.tlsSaving {
+			form.tlsSaving = false
+			if !snap.Notice.Error {
+				form.tlsCA = snap.TLSCA
+			}
+		}
 	}
 	card(c.Key("connection-settings")).FillWidth().Children(func() {
 		native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
@@ -163,6 +184,22 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 			if secondary(c, "切换角色或连接", snap.Busy || snap.Submitting) {
 				a.editConnection(snap, false)
 				c.Invalidate()
+			}
+		})
+		native.Collapsible(c, "高级连接设置", &form.tlsAdvanced, func() {
+			a.tlsCAField(c, &form.tlsCA, snap.Busy, func() bool {
+				return a.page == settingsPage && !a.editingRole
+			})
+			if secondary(c, "保存 TLS CA 证书设置", snap.Busy || strings.TrimSpace(form.tlsCA) == snap.TLSCA) {
+				save := func() {
+					form.tlsSaving = true
+					a.store.SaveTLSCA(form.tlsCA)
+				}
+				if snap.Runtime.WorkerRunning || snap.Runtime.HubRunning && !snap.Runtime.ExternalHub {
+					a.confirm("更新 TLS CA 证书", "保存后会重启本机服务，正在执行的本机任务将被取消。", "保存并重启", save)
+				} else {
+					save()
+				}
 			}
 		})
 		colors := good
@@ -229,6 +266,65 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 			a.saveFileWith("导出诊断信息", "banyan-diagnostics.json", "诊断信息已保存", a.store.ExportDiagnostics)
 		}
 	})
+	a.offloadSettings(c, snap.Busy)
+}
+
+var offloadStrategies = []choice{
+	{protocol.Auto, "自动（默认）"},
+	{protocol.PreferNonWorkstation, "优先非工作站"},
+	{protocol.LeastLoaded, "最低负载"},
+}
+
+var offloadActions = []choice{
+	{config.OffloadActionOffload, "优先副机"},
+	{config.OffloadActionAuto, "自动判断"},
+	{config.OffloadActionLocal, "留在本机"},
+}
+
+func (a *App) offloadSettings(c *native.Context, busy bool) {
+	form := &a.settings
+	offload := &form.offload
+	card(c.Key("offload-settings")).FillWidth().Children(func() {
+		subheading(c, "任务自动分流")
+		modes := [...]string{config.OffloadAuto, config.OffloadAggressive, config.OffloadManual}
+		selected := max(0, slices.Index(modes[:], offload.Mode))
+		if smoothSegmented(c, "offload-mode", &selected, "任务分流模式", busy, "智能自动", "副机优先", "仅手动").Changed() {
+			offload.Mode = modes[selected]
+			c.Invalidate()
+		}
+		muted(c, "选择按任务类型分流、优先使用副机，或由你手动派发。")
+		preferenceSwitch(c.Key("offload-sync"), "同步分流规则到已接入的 AI 客户端",
+			"关闭同步或选择仅手动时，会清理客户端中的受管规则。", offload.SyncClientRules, busy)
+		native.Collapsible(c, "自定义分流规则", &form.offloadAdvanced, func() {
+			native.Column(c).FillWidth().Gap(theme.Space2).Children(func() {
+				text(c, "默认节点策略")
+				offload.DefaultStrategy, _ = selectValue(c.Key("offload-strategy"), "默认节点策略", offload.DefaultStrategy, offloadStrategies, busy)
+				for _, field := range []struct {
+					label string
+					value *string
+				}{
+					{"重构建与测试", &offload.Categories.HeavyBuildTest},
+					{"Docker 容器", &offload.Categories.Docker},
+					{"浏览器与 GUI 自动化", &offload.Categories.BrowserGUI},
+					{"并行隔离编码", &offload.Categories.ParallelAgent},
+					{"轻量只读命令", &offload.Categories.LightShell},
+				} {
+					text(c, field.label)
+					*field.value, _ = selectValue(c.Key(field.label), field.label, *field.value, offloadActions, busy)
+				}
+				formArea(c, "补充自定义规则（可选）", &offload.CustomRules, 108, busy)
+			})
+		})
+		native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
+			if form.offloadSaving {
+				busyLine(c, "正在保存分流策略…")
+			}
+			if primary(c, "保存分流策略", busy) {
+				form.offloadSaving = true
+				a.store.SaveOffload(*offload)
+			}
+		})
+	})
 }
 
 func (a *App) themePreference(c *native.Context, mode host.ThemeMode) {
@@ -291,7 +387,7 @@ func (a *App) saveSettings(snap state.AppSnapshot) {
 	core := host.CoreSettings{
 		NodeName: strings.TrimSpace(form.name), WorkspaceRoot: strings.TrimSpace(form.workspace), CodexBin: strings.TrimSpace(form.codex),
 		MaxConcurrentJobs: concurrency, WorkstationMaxCPU: cpu, WorkstationMinFreeMemMB: memory, CodexArgs: args,
-		Agents: form.agentConfigs(snap.Settings),
+		Agents: form.agentConfigs(snap.Settings), Offload: snap.Settings.Offload,
 	}
 	prefs := snap.Prefs
 	settings := state.FullSettings{CoreSettings: core, StartOnLogin: prefs.StartOnLogin, StartMinimized: prefs.StartMinimized, CloseToTray: prefs.CloseToTray}
