@@ -196,7 +196,6 @@ func (worker *Worker) updateNodeConfig(ctx context.Context, state runtimeConfig,
 	// Finish applying a saved update even if its request disconnects during the write.
 	statuses, fingerprintChanged, _ := watcher.scan(context.WithoutCancel(ctx), false, agents, env)
 	worker.mu.Lock()
-	worker.plugins.Reconcile(next)
 	worker.cfg = next
 	worker.configRevision++
 	worker.workspaces = state.workspaces
@@ -205,6 +204,7 @@ func (worker *Worker) updateNodeConfig(ctx context.Context, state runtimeConfig,
 	watcher.agents = agents
 	watcher.publishLocked(statuses, env, changedAgents, true)
 	worker.mu.Unlock()
+	worker.plugins.Reconcile(next)
 	if fingerprintChanged {
 		signalDiscovery(watcher.probeNow)
 	}
