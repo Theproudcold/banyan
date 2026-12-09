@@ -26,6 +26,8 @@ type settingsForm struct {
 	agents                                                      map[string]*agentSettingsForm
 	offload                                                     config.OffloadConfig
 	offloadAdvanced, offloadSaving                              bool
+	remoteRevision                                              uint64
+	remoteBase                                                  host.CoreSettings
 }
 
 type agentSettingsForm struct {
@@ -53,7 +55,9 @@ func newSettingsForm(snap state.AppSnapshot) settingsForm {
 		concurrency: strconv.Itoa(cfg.MaxConcurrentJobs), cpu: strconv.FormatFloat(cfg.WorkstationMaxCPU, 'f', -1, 64),
 		memory: strconv.FormatUint(cfg.WorkstationMinFreeMemMB, 10),
 		agent:  "claude", agents: make(map[string]*agentSettingsForm),
-		offload: cfg.Offload.Effective(),
+		offload:        cfg.Offload.Effective(),
+		remoteRevision: snap.RuntimeConfigRevision,
+		remoteBase:     cfg,
 	}
 	for name, entry := range cfg.Agents {
 		form.agents[name] = &agentSettingsForm{bin: entry.Bin, args: strings.Join(entry.Args, "\n"), mode: agentMode(entry.Enabled)}
@@ -150,6 +154,9 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 			form.tlsCA, form.tlsAdvanced = tlsCA, tlsAdvanced
 			form.offload, form.offloadAdvanced = offload, offloadAdvanced
 		}
+	}
+	if form.remoteRevision != snap.RuntimeConfigRevision {
+		form.syncRemoteSettings(snap)
 	}
 	heading(c, "设置")
 	if !snap.Busy {
@@ -361,22 +368,48 @@ func preferenceSwitch(c *native.Context, label, description string, value *bool,
 	return changed
 }
 
+func (form *settingsForm) syncRemoteSettings(snap state.AppSnapshot) {
+	original := newSettingsForm(state.AppSnapshot{Settings: form.remoteBase})
+	latest := newSettingsForm(snap)
+	form.name = keepEdit(form.name, original.name, latest.name)
+	form.workspace = keepEdit(form.workspace, original.workspace, latest.workspace)
+	form.concurrency = keepEdit(form.concurrency, original.concurrency, latest.concurrency)
+	form.cpu = keepEdit(form.cpu, original.cpu, latest.cpu)
+	form.memory = keepEdit(form.memory, original.memory, latest.memory)
+	form.codex = keepEdit(form.codex, original.codex, latest.codex)
+	form.codexArgs = keepEdit(form.codexArgs, original.codexArgs, latest.codexArgs)
+	for name, fields := range form.agents {
+		next := mergeAgentEdits(fields, original.agents[name], latest.agents[name])
+		if next != (agentSettingsForm{}) || latest.agents[name] != nil {
+			latest.agents[name] = &next
+		}
+	}
+	form.agents = latest.agents
+	form.remoteRevision, form.remoteBase = latest.remoteRevision, latest.remoteBase
+}
+
+func parseExecutionSettings(name, workspace, jobsText, cpuText, memoryText string) (int, float64, uint64, string) {
+	concurrency, concurrencyErr := strconv.Atoi(strings.TrimSpace(jobsText))
+	cpu, cpuErr := strconv.ParseFloat(strings.TrimSpace(cpuText), 64)
+	memory, memoryErr := strconv.ParseUint(strings.TrimSpace(memoryText), 10, 64)
+	var message string
+	switch {
+	case strings.TrimSpace(name) == "" || strings.TrimSpace(workspace) == "":
+		message = "请填写设备名称和工作目录"
+	case concurrencyErr != nil || concurrency < 0:
+		message = "最大并发任务数须为非负整数"
+	case cpuErr != nil || !(cpu >= 0 && cpu <= 100):
+		message = "CPU 保护上限须在 0 到 100 之间"
+	case memoryErr != nil:
+		message = "最低可用内存须为非负整数"
+	}
+	return concurrency, cpu, memory, message
+}
+
 func (a *App) saveSettings(snap state.AppSnapshot) {
 	form := &a.settings
-	form.error = ""
-	concurrency, concurrencyErr := strconv.Atoi(strings.TrimSpace(form.concurrency))
-	cpu, cpuErr := strconv.ParseFloat(strings.TrimSpace(form.cpu), 64)
-	memory, memoryErr := strconv.ParseUint(strings.TrimSpace(form.memory), 10, 64)
-	switch {
-	case strings.TrimSpace(form.name) == "" || strings.TrimSpace(form.workspace) == "":
-		form.error = "请填写设备名称和工作目录"
-	case concurrencyErr != nil || concurrency < 0:
-		form.error = "最大并发任务数须为非负整数"
-	case cpuErr != nil || !(cpu >= 0 && cpu <= 100):
-		form.error = "CPU 保护上限须在 0 到 100 之间"
-	case memoryErr != nil:
-		form.error = "最低可用内存须为非负整数"
-	}
+	concurrency, cpu, memory, message := parseExecutionSettings(form.name, form.workspace, form.concurrency, form.cpu, form.memory)
+	form.error = message
 	if form.error != "" {
 		return
 	}

@@ -193,17 +193,16 @@ func (a *API) requestWithin(ctx context.Context, timeout time.Duration, method, 
 		case http.StatusServiceUnavailable:
 			message = "设备暂时离线，请等待设备重新连接"
 		}
-		switch resp.StatusCode {
-		case http.StatusForbidden, http.StatusBadRequest, http.StatusConflict, http.StatusBadGateway:
+		switch {
+		case strings.HasPrefix(path, "api/nodes/") && strings.HasSuffix(path, "/config"),
+			resp.StatusCode == http.StatusForbidden, resp.StatusCode == http.StatusBadRequest,
+			resp.StatusCode == http.StatusConflict, resp.StatusCode == http.StatusBadGateway:
 			var detail struct{ Error string }
 			if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&detail) == nil && detail.Error != "" {
 				if public && path == "api/pair/claim" && detail.Error == "this pairing code only permits worker access" {
 					return nil, &HTTPError{resp.StatusCode, "该配对码仅用于副机接入，请在主机生成控制端配对码"}
 				}
-				if a.token != "" {
-					detail.Error = strings.ReplaceAll(detail.Error, a.token, "［凭据已隐藏］")
-				}
-				message += "：" + detail.Error
+				message += "：" + a.redactError(detail.Error)
 			}
 		}
 		return nil, &HTTPError{resp.StatusCode, message}
@@ -527,23 +526,86 @@ func (a *API) SetPause(ctx context.Context, nodeID string, paused bool) error {
 
 func (a *API) RefreshNode(ctx context.Context, nodeID string, deep bool) (protocol.NodeInfo, error) {
 	var node protocol.NodeInfo
+	path, err := nodeAPIPath(nodeID)
+	if err != nil {
+		return node, err
+	}
+	body := struct {
+		Deep bool `json:"deep"`
+	}{Deep: deep}
+	_, err = a.requestWithin(ctx, 30*time.Second, http.MethodPost, path+"/refresh", nil, body, &node, false)
+	if err == nil && node.NodeID != nodeID {
+		err = errors.New("主机返回的设备编号不匹配")
+	}
+	return node, err
+}
+
+func nodeAPIPath(nodeID string) (string, error) {
 	if strings.TrimSpace(nodeID) == "" {
-		return node, errors.New("请输入设备编号")
+		return "", errors.New("请输入设备编号")
 	}
 	segment := url.PathEscape(nodeID)
 	// JoinPath cleans literal dot segments. Keep them as node IDs.
 	if nodeID == "." || nodeID == ".." {
 		segment = strings.ReplaceAll(segment, ".", "%2E")
 	}
-	path := "api/nodes/" + segment + "/refresh"
-	body := struct {
-		Deep bool `json:"deep"`
-	}{Deep: deep}
-	_, err := a.requestWithin(ctx, 30*time.Second, http.MethodPost, path, nil, body, &node, false)
-	if err == nil && node.NodeID != nodeID {
-		err = errors.New("主机返回的设备编号不匹配")
+	return "api/nodes/" + segment, nil
+}
+
+const nodeConfigTimeout = 35 * time.Second
+
+func (a *API) GetNodeConfig(ctx context.Context, nodeID string, includeTools bool) (protocol.NodeConfigSnapshot, error) {
+	var result protocol.NodeConfigSnapshot
+	path, err := nodeAPIPath(nodeID)
+	if err != nil {
+		return result, err
 	}
-	return node, err
+	tools := "0"
+	if includeTools {
+		tools = "1"
+	}
+	_, err = a.requestWithin(ctx, nodeConfigTimeout, http.MethodGet, path+"/config", url.Values{"tools": {tools}}, nil, &result, false)
+	if err == nil {
+		err = a.nodeConfigError(result.Error, result.NodeID, nodeID)
+	}
+	return result, err
+}
+
+func (a *API) UpdateNodeConfig(ctx context.Context, nodeID string, req protocol.UpdateNodeConfigRequest) (protocol.UpdateNodeConfigResponse, error) {
+	var result protocol.UpdateNodeConfigResponse
+	path, err := nodeAPIPath(nodeID)
+	if err != nil {
+		return result, err
+	}
+	_, err = a.requestWithin(ctx, nodeConfigTimeout, http.MethodPut, path+"/config", nil, req, &result, false)
+	if err == nil {
+		detail := result.Error
+		if detail == "" && result.Config != nil {
+			detail = result.Config.Error
+		}
+		err = a.nodeConfigError(detail, result.NodeID, nodeID)
+		if err == nil && (result.Config != nil && result.Config.NodeID != nodeID || result.Node != nil && result.Node.NodeID != nodeID) {
+			err = errors.New("主机返回的设备编号不匹配")
+		}
+	}
+	return result, err
+}
+
+func (a *API) nodeConfigError(detail, actualID, expectedID string) error {
+	if detail != "" {
+		return errors.New(a.redactError(detail))
+	}
+	if actualID != expectedID {
+		return errors.New("主机返回的设备编号不匹配")
+	}
+	return nil
+}
+
+func (a *API) redactError(detail string) string {
+	if a.token != "" {
+		return strings.ReplaceAll(detail, a.token, "［凭据已隐藏］")
+	}
+	return detail
 }
 
 func (a *API) CreatePairCode(ctx context.Context) (hub.PairCode, error) {

@@ -239,6 +239,81 @@ func TestRefreshNode(t *testing.T) {
 	}
 }
 
+func TestNodeConfigRequests(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mesh/api/nodes/{id}/config", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if r.Header.Get("Authorization") != "Bearer credential" {
+			t.Errorf("missing auth for %q", id)
+		}
+		if id == "offline" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "设备已断开"})
+			return
+		}
+		config := protocol.NodeConfigSnapshot{NodeID: id, NodeName: "副机", Writable: true}
+		detail := ""
+		if id == "failed" {
+			detail = "保存失败 credential"
+		}
+		switch r.Method {
+		case http.MethodGet:
+			want := "1"
+			if id == ".." {
+				want = "0"
+			}
+			if r.URL.Query().Get("tools") != want {
+				t.Errorf("tools for %q = %q, want %q", id, r.URL.RawQuery, want)
+			}
+			config.Error = detail
+			_ = json.NewEncoder(w).Encode(config)
+		case http.MethodPut:
+			var req protocol.UpdateNodeConfigRequest
+			if r.Header.Get("Content-Type") != "application/json" || r.URL.RawQuery != "" {
+				t.Errorf("unexpected PUT headers or query: %v %s", r.Header, r.URL.RawQuery)
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.Plugins["demo"] || !req.ReplaceAgents {
+				t.Errorf("unexpected update: %+v, %v", req, err)
+			}
+			_ = json.NewEncoder(w).Encode(protocol.UpdateNodeConfigResponse{
+				NodeID: id, Config: &config, Node: &protocol.NodeInfo{NodeID: id}, Changed: true, Error: detail,
+			})
+		default:
+			t.Errorf("unexpected method %s", r.Method)
+		}
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	api, _ := New(server.URL+"/mesh", "credential")
+	req := protocol.UpdateNodeConfigRequest{Plugins: map[string]bool{"demo": true}, ReplaceAgents: true}
+	for _, id := range []string{"上海 / 一号?#%", ".", ".."} {
+		config, err := api.GetNodeConfig(t.Context(), id, id != "..")
+		if err != nil || config.NodeID != id || !config.Writable {
+			t.Fatalf("get %q = %+v, %v", id, config, err)
+		}
+		update, err := api.UpdateNodeConfig(t.Context(), id, req)
+		if err != nil || update.Config == nil || update.Config.NodeID != id || !update.Changed {
+			t.Fatalf("update %q = %+v, %v", id, update, err)
+		}
+	}
+	for _, call := range []func(string) error{
+		func(id string) error { _, err := api.GetNodeConfig(t.Context(), id, true); return err },
+		func(id string) error { _, err := api.UpdateNodeConfig(t.Context(), id, req); return err },
+	} {
+		if err := call(" \t"); err == nil || err.Error() != "请输入设备编号" {
+			t.Fatalf("blank ID error = %v", err)
+		}
+		var httpErr *HTTPError
+		if err := call("offline"); !errors.As(err, &httpErr) || httpErr.Status != http.StatusServiceUnavailable ||
+			!strings.Contains(err.Error(), "设备已断开") {
+			t.Fatalf("offline error = %v", err)
+		}
+		if err := call("failed"); err == nil || err.Error() != "保存失败 ［凭据已隐藏］" {
+			t.Fatalf("response body error = %v", err)
+		}
+	}
+}
+
 func TestRESTAgainstRealHub(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Token, cfg.DataDir, cfg.NodeName = "local-test-token", t.TempDir(), "工作室"

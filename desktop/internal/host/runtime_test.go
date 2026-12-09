@@ -16,12 +16,14 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"banyan/desktop/internal/client"
 	"banyan/internal/config"
 	"banyan/internal/hub"
+	"banyan/internal/protocol"
 )
 
 func TestRuntimeStartsHTTPSHubAndLocalWorker(t *testing.T) {
@@ -86,6 +88,98 @@ func testCore(t *testing.T) config.Config {
 	cfg := config.Defaults()
 	cfg.DataDir, cfg.WorkspaceRoot = filepath.Join(dir, "data"), filepath.Join(dir, "work")
 	return cfg
+}
+
+func TestRuntimePersistsRemoteWorkerConfig(t *testing.T) {
+	hubConfig := testCore(t)
+	hubConfig.Token = "remote-admin"
+	mesh, err := hub.New(hubConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mesh.Close()
+	server := httptest.NewServer(mesh)
+	defer server.Close()
+	cfg := testCore(t)
+	cfg.NodeID, cfg.NodeName = "remote-worker", "原副机"
+	cfg.HubURL, cfg.Token = server.URL, hubConfig.Token
+	cfg.Offload = config.OffloadConfig{Mode: config.OffloadManual, SyncClientRules: new(false)}
+	cfg.Plugins = []config.PluginConfig{{Name: "demo", Command: "demo-tool", Capabilities: []string{"demo"}}}
+	paths, err := ConfigPaths(filepath.Join(t.TempDir(), "banyan.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := paths.SaveCore(cfg); err != nil {
+		t.Fatal(err)
+	}
+	runtime := NewRuntime(cfg, nil)
+	defer runtime.StopLocalServices()
+	var reject atomic.Bool
+	applied := make(chan LocalRuntimeStatus, 2)
+	runtime.SetWorkerConfigHooks(nil, func(next config.Config) error {
+		if reject.Load() {
+			return errors.New("配置文件不可写")
+		}
+		return paths.SaveCore(next)
+	}, func(next config.Config) {
+		health := runtime.LocalHealth()
+		if health.NodeName != next.NodeName {
+			t.Errorf("notification preceded runtime update: %+v", health)
+		}
+		applied <- health
+	})
+	if err := runtime.JoinAsWorker(t.Context(), cfg.HubURL, cfg.Token, cfg.NodeName, ""); err != nil {
+		t.Fatal(err)
+	}
+	api, _ := client.New(cfg.HubURL, cfg.Token)
+	waitConfig := func(name string) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for {
+			snapshot, err := api.GetNodeConfig(t.Context(), cfg.NodeID, false)
+			if err == nil && snapshot.NodeName == name && snapshot.Writable {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("worker configuration %q unavailable: %+v, %v", name, snapshot, err)
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	waitConfig(cfg.NodeName)
+	reject.Store(true)
+	req := protocol.UpdateNodeConfigRequest{NodeName: new("远程改名"), Plugins: map[string]bool{"demo": true}, MaxConcurrentJobs: new(3)}
+	if _, err := api.UpdateNodeConfig(t.Context(), cfg.NodeID, req); err == nil || !strings.Contains(err.Error(), "配置文件不可写") {
+		t.Fatalf("save error = %v", err)
+	}
+	if runtime.Config().NodeName != cfg.NodeName || len(applied) != 0 {
+		t.Fatal("failed save changed running configuration")
+	}
+	settings := SettingsFrom(cfg)
+	settings.NodeName = "本机改名"
+	if err := runtime.UpdateSettings(t.Context(), settings, paths.SaveCore); err != nil {
+		t.Fatal(err)
+	}
+	waitConfig(settings.NodeName)
+	reject.Store(false)
+	result, err := api.UpdateNodeConfig(t.Context(), cfg.NodeID, req)
+	if err != nil || result.Config == nil || !result.Config.Writable || !result.Changed {
+		t.Fatalf("remote update = %+v, %v", result, err)
+	}
+	persisted, err := config.Load(paths.Core)
+	if err != nil || persisted.NodeName != *req.NodeName || persisted.MaxConcurrentJobs != 3 ||
+		len(persisted.Plugins) != 1 || !persisted.Plugins[0].Enabled || persisted.Token != cfg.Token ||
+		persisted.HubURL != cfg.HubURL || !reflect.DeepEqual(persisted.Offload, cfg.Offload) {
+		t.Fatalf("persisted worker config = %+v, %v", persisted, err)
+	}
+	select {
+	case health := <-applied:
+		if health.NodeName != *req.NodeName || !health.WorkerRunning {
+			t.Fatalf("unexpected notification: %+v", health)
+		}
+	default:
+		t.Fatal("missing applied notification")
+	}
 }
 
 func TestAgentSettingsRoundTrip(t *testing.T) {

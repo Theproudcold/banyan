@@ -48,6 +48,8 @@ type App struct {
 	cluster                                  clusterView
 	integrations                             integrationsView
 	pairOpen                                 bool
+	nodeConfigOpen                           bool
+	nodeConfig                               nodeConfigForm
 	pairTab                                  int
 	pairScope                                string
 	deviceTab                                int
@@ -240,6 +242,9 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 			a.page, a.tasks.form.open = nodesPage, false
 		}
 		a.pairOpen, a.sshLogOpen, a.sshRemoveOpen = false, false, false
+		if a.nodeConfigOpen {
+			a.closeNodeConfig()
+		}
 	}
 	width, _ := c.Size()
 	bar := c.TitleBar()
@@ -252,7 +257,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 	if width < 980 {
 		navWidth = 164
 	}
-	if !a.confirmOpen && !a.pairOpen && !a.tasks.form.open && !a.sshLogOpen && !a.sshRemoveOpen {
+	if !a.confirmOpen && !a.pairOpen && !a.nodeConfigOpen && !a.tasks.form.open && !a.sshLogOpen && !a.sshRemoveOpen {
 		for _, item := range navigation {
 			if c.Shortcut(native.Cmd, item.key) {
 				a.navigate(item.page, snap)
@@ -406,6 +411,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 		})
 	})
 	a.pairDialog(c, snap)
+	a.nodeConfigDialog(c, snap)
 	a.sshHostDialogs(c, snap)
 	a.clusterDialogs(c, snap)
 	if a.page == jobsPage {

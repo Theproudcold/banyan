@@ -125,6 +125,7 @@ type AppSnapshot struct {
 	Runtime                          host.LocalRuntimeStatus
 	Nodes                            []Node
 	RefreshingNodes                  map[string]bool
+	NodeConfig                       RemoteNodeConfigState
 	Paused                           bool
 	SavedBytes, ReturnedBytes        uint64
 	TaskViewMode                     string
@@ -151,6 +152,7 @@ type AppSnapshot struct {
 	MCP                              map[host.MCPClient]MCPState
 	MCPChannel                       MCPChannelState
 	Settings                         host.CoreSettings
+	RuntimeConfigRevision            uint64
 	HubTest                          Notice
 	Discovering                      bool
 	Discovered                       []hub.DiscoveredHub
@@ -199,6 +201,8 @@ type AppStore struct {
 	pendingTheme      bool
 	api               *client.API
 	sessionRevision   uint64
+	nodeConfigRequest uint64
+	cancelNodeConfig  context.CancelFunc
 	selectionContext  context.Context
 	cancelSelection   context.CancelFunc
 	artifactRevision  [3]uint64
@@ -259,6 +263,7 @@ func (s *AppStore) Snapshot() AppSnapshot {
 		snap.Nodes[i] = node
 	}
 	snap.RefreshingNodes = maps.Clone(snap.RefreshingNodes)
+	snap.NodeConfig.Snapshot = cloneNodeConfig(snap.NodeConfig.Snapshot)
 	snap.Jobs = copySlice(snap.Jobs)
 	snap.Plugins = copySlice(snap.Plugins)
 	for i := range snap.Plugins {
@@ -645,7 +650,7 @@ func (s *AppStore) start(core config.Config, prefs host.DesktopConfig) (*host.Ru
 		core.Token = config.GenerateToken()
 	}
 	s.logs.rememberConfig(core)
-	runtime := host.NewRuntime(core, s.logger)
+	runtime := s.newRuntime(core)
 	var api *client.API
 	var err error
 	if prefs.Mode != host.Host {
@@ -693,6 +698,7 @@ func (s *AppStore) publish(core config.Config, prefs host.DesktopConfig, runtime
 	defer s.mu.Unlock()
 	s.stopStreamsLocked()
 	s.api, s.runtime = api, runtime
+	s.clearNodeConfigLocked()
 	s.clearSSHTestLocked()
 	s.sshRevision++
 	s.sshConfigRevision++
@@ -707,8 +713,10 @@ func (s *AppStore) publish(core config.Config, prefs host.DesktopConfig, runtime
 		NodeName: core.NodeName, ListenAddr: core.ListenAddr, TLSCA: core.TLSCA,
 		Connection: connection, HubURL: core.HubURL, HubName: hubName,
 		Runtime: health, Plugins: host.ListLocalPlugins(core), Settings: host.SettingsFrom(core),
-		JobFilter:    client.JobFilter{Limit: JobsPerPage},
-		TaskViewMode: s.snap.TaskViewMode, SessionFilter: client.SessionFilter{Limit: SessionsPerPage},
+		NodeConfig:            s.snap.NodeConfig,
+		RuntimeConfigRevision: s.snap.RuntimeConfigRevision,
+		JobFilter:             client.JobFilter{Limit: JobsPerPage},
+		TaskViewMode:          s.snap.TaskViewMode, SessionFilter: client.SessionFilter{Limit: SessionsPerPage},
 	}
 	s.snap = snap
 	s.changedLocked()
@@ -749,7 +757,7 @@ func (s *AppStore) startExternalHub(core config.Config, prefs host.DesktopConfig
 	if err != nil {
 		return nil, nil, err
 	}
-	runtime := host.NewRuntime(core, s.logger)
+	runtime := s.newRuntime(core)
 	if err := runtime.AttachExternalHub(s.ctx, core.HubURL, core.Token, core.NodeName, core.ListenAddr, prefs.LocalWorker); err != nil {
 		return nil, nil, err
 	}
@@ -1195,6 +1203,7 @@ func (s *AppStore) poll() {
 				s.snap.JobsTotal, s.snap.SessionsTotal = 0, 0
 				s.snap.JobsError, s.snap.SessionsError = "", ""
 				s.snap.Pair = hub.PairCode{}
+				s.clearNodeConfigLocked()
 				s.stopStreamsLocked()
 				s.snap.ClusterFeatures = ClusterFeatures{}
 				s.snap.Submitting, s.snap.Submission = false, Submission{}

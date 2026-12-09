@@ -58,8 +58,13 @@ type Runtime struct {
 	httpDone   chan struct{}
 	stopWorker context.CancelFunc
 	workerDone chan struct{}
+	executor   *worker.Worker
 	collector  metrics.Collector
 	logger     *log.Logger
+
+	workerConfigLock sync.Locker
+	saveWorkerConfig func(config.Config) error
+	onWorkerConfig   func(config.Config)
 }
 
 func NewRuntime(cfg config.Config, logger *log.Logger) *Runtime {
@@ -68,6 +73,15 @@ func NewRuntime(cfg config.Config, logger *log.Logger) *Runtime {
 	}
 	cfg.Offload = cloneOffload(cfg.Offload)
 	return &Runtime{cfg: cfg, logger: logger}
+}
+
+// SetWorkerConfigHooks installs persistence for subsequently launched workers.
+// configLock, when supplied, covers both callbacks and precedes the runtime lock.
+// onApplied runs after the runtime lock is released.
+func (r *Runtime) SetWorkerConfigHooks(configLock sync.Locker, save func(config.Config) error, onApplied func(config.Config)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.workerConfigLock, r.saveWorkerConfig, r.onWorkerConfig = configLock, save, onApplied
 }
 
 func (r *Runtime) StartAsHub(ctx context.Context, nodeName, listenAddr string, enableLocalWorker bool) error {
@@ -332,7 +346,7 @@ func (r *Runtime) startWorkerLocked(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	executor, err := worker.New(r.cfg, worker.WithLogger(r.logger))
+	executor, err := r.newWorkerLocked(r.cfg)
 	if err != nil {
 		return fmt.Errorf("无法启动本机执行，请检查主机地址、凭据和工作目录：%w", err)
 	}
@@ -340,10 +354,51 @@ func (r *Runtime) startWorkerLocked(ctx context.Context) error {
 	return nil
 }
 
+func (r *Runtime) newWorkerLocked(cfg config.Config) (*worker.Worker, error) {
+	options := []worker.Option{worker.WithLogger(r.logger)}
+	var executor *worker.Worker
+	if save := r.saveWorkerConfig; save != nil {
+		configLock, onApplied := r.workerConfigLock, r.onWorkerConfig
+		options = append(options, worker.WithConfigSaver(func(next config.Config) error {
+			if configLock != nil {
+				configLock.Lock()
+				defer configLock.Unlock()
+			}
+			merged, err := r.persistWorkerConfig(executor, next, save)
+			if err == nil && onApplied != nil {
+				onApplied(merged)
+			}
+			return err
+		}))
+	}
+	var err error
+	executor, err = worker.New(cfg, options...)
+	return executor, err
+}
+
+func (r *Runtime) persistWorkerConfig(executor *worker.Worker, next config.Config, save func(config.Config) error) (config.Config, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.executor != executor || !r.workerRunning() {
+		return config.Config{}, errors.New("本机执行已更换，请刷新设备配置")
+	}
+	merged := r.cfg
+	merged.NodeName, merged.WorkspaceRoot = next.NodeName, next.WorkspaceRoot
+	merged.MaxConcurrentJobs = next.MaxConcurrentJobs
+	merged.WorkstationMaxCPU, merged.WorkstationMinFreeMemMB = next.WorkstationMaxCPU, next.WorkstationMinFreeMemMB
+	merged.CodexBin, merged.CodexArgs = next.CodexBin, next.CodexArgs
+	merged.Agents, merged.Plugins = next.Agents, next.Plugins
+	if err := save(merged); err != nil {
+		return config.Config{}, err
+	}
+	r.publishConfigLocked(merged)
+	return merged, nil
+}
+
 func (r *Runtime) launchWorkerLocked(ctx context.Context, executor *worker.Worker) {
 	lifetime, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
-	r.stopWorker, r.workerDone = stop, done
+	r.stopWorker, r.workerDone, r.executor = stop, done, executor
 	go func() {
 		defer close(done)
 		_ = executor.Run(lifetime)
@@ -354,7 +409,7 @@ func (r *Runtime) stopWorkerLocked() {
 	if r.stopWorker != nil {
 		r.stopWorker()
 		<-r.workerDone
-		r.stopWorker, r.workerDone = nil, nil
+		r.stopWorker, r.workerDone, r.executor = nil, nil, nil
 	}
 }
 
@@ -597,7 +652,7 @@ func (r *Runtime) applyConfigLocked(ctx context.Context, next config.Config, rel
 	var executor *worker.Worker
 	if reload && r.workerRunning() {
 		var err error
-		executor, err = worker.New(next, worker.WithLogger(r.logger))
+		executor, err = r.newWorkerLocked(next)
 		if err != nil {
 			return fmt.Errorf("无法重载本机执行，请检查工作目录及设备配置：%w", err)
 		}
@@ -608,6 +663,14 @@ func (r *Runtime) applyConfigLocked(ctx context.Context, next config.Config, rel
 	if executor != nil {
 		r.stopWorkerLocked()
 	}
+	r.publishConfigLocked(next)
+	if executor != nil {
+		r.launchWorkerLocked(ctx, executor)
+	}
+	return nil
+}
+
+func (r *Runtime) publishConfigLocked(next config.Config) {
 	if next.NodeName != r.cfg.NodeName && r.mesh != nil {
 		r.mesh.SetHubName(next.NodeName)
 		if r.discovery != nil {
@@ -618,10 +681,6 @@ func (r *Runtime) applyConfigLocked(ctx context.Context, next config.Config, rel
 	if r.status.Mode == Host || r.status.Mode == Worker {
 		r.status.NodeName = next.NodeName
 	}
-	if executor != nil {
-		r.launchWorkerLocked(ctx, executor)
-	}
-	return nil
 }
 
 func ListLocalAddresses() []string {

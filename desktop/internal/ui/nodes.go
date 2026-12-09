@@ -210,7 +210,11 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 	devicePanel(c, local).Children(func() {
 		native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Children(func() {
 			native.Icon(c, iconDesktop).Size(16, 16).Shrink(0).TextColor(paletteOf(c).Forest)
-			subheading(c, cmp.Or(node.Name, node.ID)).Shrink(1).MinWidth(0).MaxLines(1)
+			name := cmp.Or(node.Name, node.ID)
+			if local {
+				name = cmp.Or(snap.Runtime.NodeName, name)
+			}
+			subheading(c, name).Shrink(1).MinWidth(0).MaxLines(1)
 			if local {
 				badge(c, "本机", good)
 			} else {
@@ -219,6 +223,12 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 			native.Box(c).Grow(1).MinWidth(0)
 			if local {
 				a.localMenu(c, snap, node, current)
+			} else if !snap.WorkerOnly {
+				if native.Button(c.Key("manage-capabilities"), "管理能力").MinHeight(30).FontSize(12).
+					Disabled(!current || snap.Busy).Clicked() {
+					a.openNodeConfig(node)
+					c.Invalidate()
+				}
 			}
 			if sshHost != nil {
 				a.sshHostMenu(c, snap, *sshHost)

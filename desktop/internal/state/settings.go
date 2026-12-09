@@ -42,6 +42,41 @@ type FullSettings struct {
 	StartOnLogin, StartMinimized, CloseToTray bool
 }
 
+func (s *AppStore) newRuntime(core config.Config) *host.Runtime {
+	runtime := host.NewRuntime(core, s.logger)
+	var paused bool
+	// Both callbacks run under configMu, in the same order as local settings saves.
+	runtime.SetWorkerConfigHooks(&s.configMu, func(cfg config.Config) error {
+		s.mu.RLock()
+		stale := s.closing || s.runtime != runtime
+		if s.snap.Runtime.HubRunning && !s.snap.Runtime.ExternalHub && !s.snap.LastSuccess.IsZero() {
+			cfg.GlobalPaused = s.snap.Paused
+		}
+		s.mu.RUnlock()
+		if stale {
+			return errors.New("本机服务已更换，请刷新设备配置")
+		}
+		paused = cfg.GlobalPaused
+		return s.paths.SaveCore(cfg)
+	}, func(cfg config.Config) {
+		cfg.GlobalPaused = paused
+		s.core = cfg
+		plugins, settings := host.ListLocalPlugins(cfg), host.SettingsFrom(cfg)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		renamed := s.snap.NodeName != cfg.NodeName
+		s.snap.NodeName, s.snap.Runtime.NodeName = cfg.NodeName, cfg.NodeName
+		s.snap.Plugins, s.snap.Settings = plugins, settings
+		s.snap.RuntimeConfigRevision++
+		if renamed && s.snap.Runtime.Mode == host.Host && !s.snap.Runtime.ExternalHub {
+			s.snap.HubName = cfg.NodeName
+		}
+		s.invalidatePollLocked()
+		s.changedLocked()
+	})
+	return runtime
+}
+
 func (s *AppStore) RefreshNodeCapabilities(nodeID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
