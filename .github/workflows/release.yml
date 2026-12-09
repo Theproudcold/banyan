@@ -28,8 +28,8 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || !inputs.skip_tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -46,8 +46,8 @@ jobs:
     env:
       CGO_ENABLED: '0'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: desktop/go.mod
           cache: true
@@ -62,8 +62,8 @@ jobs:
     if: always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -98,7 +98,7 @@ jobs:
             fi
             GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "$output" ./cmd/banyan
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: core-binaries
           path: dist/banyan-*
@@ -110,8 +110,8 @@ jobs:
     if: always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: desktop/go.mod
           cache: true
@@ -151,7 +151,7 @@ jobs:
             fi
             GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "$output" .
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: desktop-binaries
           path: dist/banyan-desktop-*
@@ -164,11 +164,15 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
         with:
           name: core-binaries
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: desktop-binaries
           path: dist
@@ -197,7 +201,7 @@ jobs:
           export LC_ALL=C
           LC_ALL=C sha256sum banyan-* | sort -k2 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: banyan-release-bundle
           path: |
@@ -215,12 +219,106 @@ jobs:
           else
             echo 'prerelease=false' >> "$GITHUB_OUTPUT"
           fi
-      - uses: softprops/action-gh-release@v2
+      - name: Generate release notes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          python3 - <<'EOF'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+
+          def git(*args):
+              res = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+              return res.stdout.strip() if res.returncode == 0 else ""
+
+          tag_msg = git("tag", "-l", "--format=%(contents)", tag)
+          tags = [t for t in git("tag", "--list", "v*", "--sort=-v:refname").splitlines() if t and t != tag]
+          prev_tag = tags[0] if tags else ""
+          rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+          raw_commits = [line for line in git("log", "--no-merges", "--pretty=format:%s (%h)", rev_range).splitlines() if line.strip()]
+
+          groups = [
+              ("### ✨ 新特性", []),
+              ("### 🐛 问题修复", []),
+              ("### ⚡ 性能与重构", []),
+              ("### 📦 构建、测试与文档", []),
+          ]
+          prefix_re = re.compile(r"^([a-z]+)(\([^)]+\))?:\s*")
+
+          for line in raw_commits:
+              m = prefix_re.match(line)
+              ctype = m.group(1) if m else ""
+              if ctype == "feat":
+                  groups[0][1].append(line)
+              elif ctype == "fix":
+                  groups[1][1].append(line)
+              elif ctype in ("perf", "refactor"):
+                  groups[2][1].append(line)
+              else:
+                  groups[3][1].append(line)
+
+          lines = [f"# Banyan {tag}", ""]
+          if tag_msg:
+              lines.extend(["## 发布说明", "", tag_msg, ""])
+
+          lines.append("## 变更日志")
+          lines.append("")
+          if prev_tag:
+              lines.append(f"对比 `{prev_tag}` 到 `{tag}` 的主要变更：")
+              lines.append("")
+          if raw_commits:
+              for heading, items in groups:
+                  if items:
+                      lines.append(heading)
+                      lines.append("")
+                      for item in items:
+                          lines.append(f"- {item}")
+                      lines.append("")
+          else:
+              lines.extend(["- 初始版本发布。", ""])
+
+          lines.extend([
+              "## 下载产物与校验",
+              "",
+              "| 平台 | 命令行内核（CLI） | 桌面客户端（Desktop） |",
+              "| --- | --- | --- |",
+              "| Windows (amd64) | `banyan-windows-amd64.exe` | `banyan-desktop-windows-amd64.exe` |",
+              "| Linux (amd64) | `banyan-linux-amd64` | `banyan-desktop-linux-amd64` |",
+              "| Linux (arm64) | `banyan-linux-arm64` | `banyan-desktop-linux-arm64` |",
+              "| macOS (amd64) | `banyan-darwin-amd64` | `banyan-desktop-darwin-amd64` |",
+              "| macOS (arm64) | `banyan-darwin-arm64` | `banyan-desktop-darwin-arm64` |",
+              "",
+              "> Linux / macOS 下载后请先执行 `chmod +x <二进制文件名>` 赋予可执行权限。",
+              "",
+              "### 校验 SHA-256",
+              "",
+              "```bash",
+              "# Linux / macOS",
+              "sha256sum -c --ignore-missing SHA256SUMS.txt",
+              "```",
+              "",
+              "```powershell",
+              "# Windows PowerShell",
+              "Get-FileHash .\\banyan-windows-amd64.exe -Algorithm SHA256",
+              "```",
+              "",
+          ])
+
+          Path("dist/RELEASE_NOTES.md").write_text("\n".join(lines), encoding="utf-8")
+          EOF
+      - uses: softprops/action-gh-release@v3
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         with:
+          name: Banyan ${{ github.ref_name }}
+          body_path: dist/RELEASE_NOTES.md
           files: |
             dist/banyan-*
             dist/SHA256SUMS.txt
-          generate_release_notes: true
+          generate_release_notes: false
+          overwrite_files: true
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           fail_on_unmatched_files: true

@@ -42,13 +42,13 @@ Banyan 把局域网里的 Windows、Linux 和 macOS 设备组成一个任务集�
 - Go 标准库内核可在 Windows、Linux 和 macOS 上以零 CGO 运行，采集原生 CPU、内存指标。macOS 可检测 Aqua 桌面会话。
 - Admin Token 与单节点 Worker Token 分层鉴权。动态签发的 Token 仅以 SHA-256 哈希落盘，支持轮换、吊销即时断连和认证失败限流。
 - Hub 原生支持 HTTPS/WSS，CLI 支持自定义 CA。`version`、`doctor` 和 `service` 用于版本检查、诊断和后台服务管理。
-- 桌面客户端提供跨平台构建脚本，命令行内核由 GitHub Actions 跨平台打包并发布校验和。
+- 命令行内核与桌面客户端均由 GitHub Actions 跨平台打包并发布 `SHA256SUMS.txt` 校验和，同时保留本地桌面构建脚本。
 
 ## 获取与构建
 
 ### 预编译发布包
 
-命令行内核的发布目标为 `windows/amd64`、`linux/amd64`、`linux/arm64`、`darwin/amd64` 和 `darwin/arm64`，随包提供 `SHA256SUMS.txt`。下载入口见 [GitHub Releases](https://github.com/Theproudcold/banyan/releases)。
+命令行内核（`banyan-*`）与桌面客户端（`banyan-desktop-*`）的发布目标均为 `windows/amd64`、`linux/amd64`、`linux/arm64`、`darwin/amd64` 和 `darwin/arm64`，随包提供 `SHA256SUMS.txt`。下载入口见 [GitHub Releases](https://github.com/Theproudcold/banyan/releases)。
 
 ### 源码构建命令行内核
 
