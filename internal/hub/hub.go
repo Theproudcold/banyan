@@ -987,12 +987,16 @@ func (hub *Hub) trackInflight(job protocol.JobRecord) {
 	hub.inflight[job.NodeID][job.JobID] = job.Request.GUIExclusive
 }
 
-func (hub *Hub) untrackInflight(job protocol.JobRecord) {
+func (hub *Hub) untrackInflight(job protocol.JobRecord) bool {
 	jobs := hub.inflight[job.NodeID]
+	if _, tracked := jobs[job.JobID]; !tracked {
+		return false
+	}
 	delete(jobs, job.JobID)
 	if len(jobs) == 0 {
 		delete(hub.inflight, job.NodeID)
 	}
+	return true
 }
 
 func (hub *Hub) schedulingNodes() []protocol.NodeInfo {

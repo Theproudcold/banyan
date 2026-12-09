@@ -186,6 +186,48 @@ func TestDispatchAccountsForInflightBeforeHeartbeat(t *testing.T) {
 	}
 }
 
+func TestDispatchFreesSlotAfterHeartbeatAndResult(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir = "scheduler-heartbeat-test", t.TempDir()
+	mesh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(mesh)
+	t.Cleanup(server.Close)
+	t.Cleanup(mesh.Close)
+	conn, _ := registerTestWorker(t, server, cfg.Token, protocol.NodeInfo{
+		NodeID: "a", Role: protocol.Runner, MaxConcurrentJobs: 2,
+	})
+	first, _, err := mesh.dispatch(protocol.JobRequest{Command: "fixture"}, "", sessionInput{})
+	if err != nil || first.NodeID != "a" {
+		t.Fatalf("first dispatch = %q, %v", first.NodeID, err)
+	}
+	second, _, err := mesh.dispatch(protocol.JobRequest{Command: "fixture"}, "", sessionInput{})
+	if err != nil || second.NodeID != "a" {
+		t.Fatalf("second dispatch = %q, %v", second.NodeID, err)
+	}
+	sendTestWorker(t, conn, protocol.Heartbeat, "", "a", protocol.NodeMetrics{ActiveJobs: 2})
+	waitUntil(t, "worker heartbeat updates active jobs", func() bool {
+		nodes := mesh.Status().Nodes
+		return len(nodes) == 1 && nodes[0].Metrics.ActiveJobs == 2
+	})
+	for _, job := range []protocol.JobRecord{first, second} {
+		sendTestWorker(t, conn, protocol.JobResultMessage, job.JobID, "a", protocol.JobResult{JobID: job.JobID, Status: protocol.Succeeded})
+	}
+	waitUntil(t, "both jobs reach terminal state", func() bool {
+		j1, _ := mesh.store.Get(first.JobID)
+		j2, _ := mesh.store.Get(second.JobID)
+		return j1.Terminal() && j2.Terminal()
+	})
+	for i := range 2 {
+		job, _, err := mesh.dispatch(protocol.JobRequest{Command: "fixture"}, "", sessionInput{})
+		if err != nil || job.NodeID != "a" {
+			t.Fatalf("post-result dispatch %d = %q, %v", i, job.NodeID, err)
+		}
+	}
+}
+
 func TestWorkerRestartReconcilesOrphanedJobs(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Token, cfg.DataDir = "restart-test", t.TempDir()

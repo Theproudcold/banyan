@@ -93,7 +93,12 @@ func (hub *Hub) finishTerminalJobLocked(job protocol.JobRecord) {
 		}
 	}
 	delete(hub.jobTelemetry, job.JobID)
-	hub.untrackInflight(job)
+	if hub.untrackInflight(job) {
+		if node, ok := hub.nodes[job.NodeID]; ok && node.Metrics.ActiveJobs > 0 {
+			node.Metrics.ActiveJobs--
+			hub.nodes[job.NodeID] = node
+		}
+	}
 	hub.onJobTerminalLocked(job)
 	hub.jobChangedLocked(job)
 }
