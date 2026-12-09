@@ -536,11 +536,18 @@ func TestOnboardingRoleCard(t *testing.T) {
 	for _, role := range []string{"主机模式", "副机模式", "远程控制"} {
 		requireText(t, tester, role)
 	}
-	for _, description := range []string{
+	var rowY float32
+	for i, description := range []string{
 		"在这台电脑调度并执行任务", "加入已有主机，分担任务执行", "连接已有主机，管理设备与任务",
 	} {
-		if bounds, ok := tester.Find(description); !ok || bounds.H > 24 {
-			t.Errorf("role description %q: found = %t, height = %v, want one line", description, ok, bounds.H)
+		bounds, ok := tester.Find(description)
+		if !ok || bounds.W < 150 || bounds.H <= 0 || bounds.H > 48 {
+			t.Errorf("role description %q: found = %t, bounds = %+v, want compact card description", description, ok, bounds)
+		}
+		if i == 0 {
+			rowY = bounds.Y
+		} else if bounds.Y < rowY-2 || bounds.Y > rowY+2 {
+			t.Errorf("role description %q Y = %v, want horizontal row near %v", description, bounds.Y, rowY)
 		}
 	}
 	click(t, tester, "手动输入 Token")
@@ -1097,7 +1104,7 @@ func TestPairingDialogLayout(t *testing.T) {
 		wantOverflow  bool
 	}{
 		{"normal", address, 1080, false},
-		{"narrow", address, 424, true},
+		{"narrow", "http://banyan-workstation-01.studio.local.test:7788", 424, true},
 		{"long address", "https://" + strings.Repeat("long-hostname.", 6) + "example.test:7788", 1080, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
