@@ -390,7 +390,20 @@ func (a *App) tokensPanel(c *native.Context, snap state.AppSnapshot) {
 		native.Row(c.Key(token.NodeID + "/" + token.Source)).FillWidth().Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
 			text(c, token.NodeID).Grow(1).Selectable()
 			if token.Source == "store" {
-				badge(c, "动态签发", good)
+				role := token.Scope
+				if token.MobileUntil != 0 {
+					role = "手机 · " + role
+				}
+				if role == "" {
+					role = "动态签发"
+				}
+				badge(c, role, good)
+				if token.Target != "" {
+					muted(c, "限 "+token.Target)
+				}
+				if len(token.DevicePin) >= 12 {
+					muted(c, token.DevicePin[:12]+"…").Selectable()
+				}
 				if !token.CreatedAt.IsZero() {
 					muted(c, token.CreatedAt.Local().Format("01-02 15:04"))
 				}

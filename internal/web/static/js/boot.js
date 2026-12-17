@@ -37,11 +37,23 @@
   });
   by('open-tokens').addEventListener('click', () => {
     tokenVisit = {};
+    by('invite-hub').value = location.origin;
+    by('invite-type').value = 'device';
+    by('invite-mobile').disabled = !status?.mobile_url;
+    by('invite-mobile').textContent = status?.mobile_url ? '手机浏览器' : '手机浏览器（需先配置 HTTPS）';
+    by('invite-role').value = 'worker';
+    updateInviteType();
+    by('host-fingerprint').textContent = '主机指纹 ' + (status?.hub_pin || '—');
     by('token-hub-url').value = by('hub-url').value.trim() || location.origin;
     by('token-error').textContent = by('token-feedback').textContent = '';
     tokenModal.showModal();
     void loadTokens();
   });
+  by('invite-form').addEventListener('submit', event => {event.preventDefault(); void issueInvite();});
+  by('invite-form').addEventListener('input', updateInviteType);
+  by('copy-invite').addEventListener('click', event => void copyText(event.currentTarget, inviteLink, by('invite-feedback')));
+  by('drain-all').addEventListener('click', () => void setPause(null, '', status?.global_drain ? 'resume' : 'drain'));
+  by('stop-all').addEventListener('click', () => void setPause(null, '', 'stop'));
   by('token-form').addEventListener('submit', event => {
     event.preventDefault();
     void issueToken(event.currentTarget);

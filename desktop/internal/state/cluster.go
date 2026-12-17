@@ -142,6 +142,9 @@ func (s *AppStore) pollAdmin(ctx context.Context, api *client.API, revision uint
 		return
 	}
 	mode, id, offset := s.snap.TaskViewMode, s.snap.SelectedWorkflowID, s.snap.WorkflowsOffset
+	if s.snap.Access.Scope == "viewer" || s.snap.Access.Scope == "operator" {
+		topics &^= topicRouter | topicTokens
+	}
 	s.mu.Unlock()
 
 	var reads []clusterRead

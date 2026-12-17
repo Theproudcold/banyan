@@ -2,6 +2,7 @@ package ui
 
 import (
 	"cmp"
+	"encoding/base64"
 	"fmt"
 	"net/url"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"banyan/desktop/internal/host"
 	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
+	"banyan/internal/bridge"
 	"banyan/internal/hub"
 	"banyan/internal/protocol"
 	"banyan/internal/sshhost"
@@ -53,6 +55,10 @@ func (a *App) nodes(c *native.Context, snap state.AppSnapshot) {
 				badge(c, "仅执行权限", neutral)
 				return
 			}
+			if snap.Access.Scope == "viewer" || snap.Access.Scope == "operator" {
+				badge(c, snap.Access.Scope, neutral)
+				return
+			}
 			disabled := snap.Connection != state.Connected || snap.Busy
 			if secondary(c, fmt.Sprintf("告警（%d）", snap.UnackedAlerts), disabled) {
 				a.cluster.watchdogOpen = true
@@ -74,6 +80,39 @@ func (a *App) nodes(c *native.Context, snap state.AppSnapshot) {
 		})
 	})
 	hasLocal := snap.Prefs.Mode == host.Host || snap.Prefs.Mode == host.Worker
+	if !snap.WorkerOnly && snap.Access.Scope != "viewer" && snap.Access.Scope != "operator" {
+		native.Row(c).FillWidth().Wrap().AlignItems(native.Center).Gap(theme.Space2).Children(func() {
+			if snap.BridgeAddr != "" || len(snap.Regions) > 0 {
+				if snap.BridgeReady {
+					badge(c, "中继就绪", good)
+				} else {
+					badge(c, "等待中继", caution)
+				}
+			}
+			if snap.HubPin != "" {
+				muted(c, "主机指纹 "+snap.HubPin[:min(len(snap.HubPin), 12)]+"…").Grow(1)
+				if secondary(c, "复制指纹", false) {
+					a.copyText(c, "hub-pin", snap.HubPin, "已复制主机指纹")
+				}
+			}
+			a.maintenanceButtons(c, snap, "", snap.GlobalDrain, snap.Drained)
+		})
+		if len(snap.Regions) > 0 {
+			native.Row(c).FillWidth().Wrap().Gap(theme.Space2).Children(func() {
+				for _, region := range snap.Regions {
+					label := fmt.Sprintf("%s · %d ms", region.Name, region.HandshakeMS)
+					if !region.Ready {
+						badge(c, region.Name+" · 等待连接", caution)
+						continue
+					}
+					if region.MobileReady {
+						label += " · 手机就绪"
+					}
+					badge(c, label, good)
+				}
+			})
+		}
+	}
 	if total == 0 && !hasLocal {
 		card(c).FillWidth().Children(func() {
 			muted(c, "设备注册后会显示在这里")
@@ -124,6 +163,25 @@ func (a *App) nodes(c *native.Context, snap state.AppSnapshot) {
 	})
 }
 
+func localConnectionNote(c *native.Context, snap state.AppSnapshot) {
+	s := snap.Runtime.Connection
+	if s.LastReason == "" || !snap.Runtime.WorkerRunning {
+		return
+	}
+	label := fmt.Sprintf("%s · 已重试 %d 次", s.LastReason, s.Retries)
+	switch {
+	case s.Connected:
+		label = "已恢复 · 上次断开原因为" + label
+	case !s.NextRetry.IsZero():
+		label += " · 下次重试 " + s.NextRetry.Local().Format("15:04:05")
+	case s.Stopped:
+		label += " · 自动重连已停止"
+	default:
+		label += " · 正在重连"
+	}
+	muted(c, label)
+}
+
 func (a *App) localServiceCard(c *native.Context, snap state.AppSnapshot) {
 	devicePanel(c, true).Children(func() {
 		native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Children(func() {
@@ -150,6 +208,7 @@ func (a *App) localServiceCard(c *native.Context, snap state.AppSnapshot) {
 				}
 			}
 		})
+		localConnectionNote(c, snap)
 		if snap.Runtime.ListenAddr != "" {
 			muted(c, snap.Runtime.ListenAddr).Font(theme.Mono).Selectable()
 		}
@@ -259,10 +318,30 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 			if node.Role != "" {
 				badge(c, schedulerRole(node.Role), neutral)
 			}
+			if node.Draining {
+				if node.Drained {
+					statusPill(c, "可维护", good)
+				} else {
+					statusPill(c, "正在排空", caution)
+				}
+			}
 			if node.Paused || snap.Paused {
 				statusPill(c, "已暂停", bad)
 			}
 		})
+		if local {
+			localConnectionNote(c, snap)
+		}
+		if n := node.Network; n.Path != "" {
+			hint := fmt.Sprintf("%s · RTT %.1f ms · 10 分钟重连 %d 次", n.Path, n.RTTMillis, n.Reconnects)
+			if n.Region != "" {
+				hint = n.Region + " · " + hint
+			}
+			if n.ToWorker > 0 || n.ToHub > 0 {
+				hint += fmt.Sprintf(" · 下行 %s/s · 上行 %s/s", bytesLabel(n.ToWorker), bytesLabel(n.ToHub))
+			}
+			muted(c, hint)
+		}
 		sample := node.Metrics
 		progress(c, "CPU", fmt.Sprintf("%.0f%%", sample.CPUPercent), sample.CPUPercent, current)
 		mem := 100 * float64(sample.MemUsedMB) / float64(max(1, sample.MemTotalMB))
@@ -312,9 +391,15 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 				a.navigate(jobsPage, snap)
 				c.Invalidate()
 			}
-			if action(c, "派发任务", iconArrow, false, !current || snap.Busy || snap.Submitting) {
+			if snap.Access.Scope == "viewer" {
+				return
+			}
+			if action(c, "派发任务", iconArrow, false, !current || node.Draining || snap.Busy || snap.Submitting || (snap.Access.Scope == "operator" && snap.Access.Target != "*" && snap.Access.Target != node.ID)) {
 				a.openTask(snap, node.ID)
 				c.Invalidate()
+			}
+			if snap.Access.Scope == "operator" {
+				return
 			}
 			refreshing := snap.RefreshingNodes[node.ID]
 			refreshLabel := "刷新能力"
@@ -331,8 +416,33 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 			if action(c, label, icon, false, !current || snap.Busy || local && !snap.Runtime.WorkerRunning) {
 				a.toggleNode(snap, node)
 			}
+			a.maintenanceButtons(c, snap, node.ID, node.NodeDrain, node.Drained)
 		})
 	})
+}
+
+func (a *App) maintenanceButtons(c *native.Context, s state.AppSnapshot, id string, drain, ready bool) {
+	prefix := ""
+	if id == "" {
+		prefix = "全局"
+	}
+	disabled := s.Busy || s.Connection != state.Connected
+	label, op := "进入维护", "drain"
+	if drain {
+		label, op = "退出维护", "resume"
+		if ready {
+			badge(c, "已排空", good)
+		} else {
+			badge(c, "等待任务完成", caution)
+		}
+	}
+	if secondary(c, prefix+label, disabled) {
+		a.store.Maintenance(id, op)
+	}
+	if danger(c, prefix+"紧急停止", disabled) {
+		target := cmp.Or(id, "整个集群")
+		a.confirm("紧急停止", "将暂停 "+target+" 的派发，并取消所有未完成任务。", "停止并取消", func() { a.store.Maintenance(id, "stop") })
+	}
 }
 
 func (a *App) toggleGlobal(snap state.AppSnapshot) {
@@ -365,6 +475,7 @@ func (a *App) openPair(snap state.AppSnapshot) {
 	}
 	a.page, a.pairOpen, a.pairTab = nodesPage, true, 0
 	a.pairScope = hub.PairScopeWorker
+	a.inviteScope, a.inviteTarget = "worker", ""
 	a.deviceTab, a.sshForm = 0, nil
 	a.store.ClearSSHTest()
 	a.pairCommandPane = codePane{}
@@ -431,7 +542,11 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 				banner(c, snap.Notice.Message, bad)
 			}
 			a.deviceTabs(c, snap)
-			smoothSegmented(c, "pair-mode", &a.pairTab, "加入方式", false, "桌面端配对", "Linux 命令行加入").AlignSelf(native.Start)
+			smoothSegmented(c, "pair-mode", &a.pairTab, "加入方式", false, "桌面端配对", "Linux 命令行加入", "安全邀请").AlignSelf(native.Start)
+			if a.pairTab == 2 {
+				a.invitePanel(c, snap, generateDisabled)
+				return
+			}
 			native.Column(c.Key(a.pairTab)).FillWidth().Gap(theme.Space3).Children(func() {
 				if a.pairTab == 0 {
 					if scope, changed := selectValue(c, "配对权限", a.selectedPairScope(), pairScopes, generateDisabled); changed {
@@ -469,6 +584,52 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 			})
 		})
 	})
+}
+
+func (a *App) invitePanel(c *native.Context, s state.AppSnapshot, disabled bool) {
+	choices := []choice{{"worker", "副机 · 仅执行"}, {"viewer", "查看 · 设备和任务"}, {"operator", "操作 · 指定节点命令"}, {"admin", "管理 · 完整权限"}}
+	if s.MobileURL != "" {
+		choices = append(choices, choice{"phone:viewer", "手机 · 只读查看"}, choice{"phone:operator", "手机 · 操作指定节点"}, choice{"phone:admin", "手机 · 管理设备和告警"})
+	}
+	if role, changed := selectValue(c, "邀请权限", a.inviteScope, choices, disabled); changed {
+		a.inviteScope = role
+		a.inviteTarget = ""
+	}
+	scope, phone := strings.CutPrefix(a.inviteScope, "phone:")
+	if scope == "operator" {
+		field(c, "允许执行命令的节点 ID", "输入节点 ID，* 代表所有节点", &a.inviteTarget, false)
+	}
+	if phone {
+		muted(c, "手机浏览器扫码连接 · "+s.MobileURL)
+	} else if len(s.Runtime.Addresses) > 1 {
+		a.pairAddressCard(c, s.Runtime.Addresses)
+	}
+	if secondary(c, "生成一次性邀请", disabled || scope == "operator" && a.inviteTarget == "") {
+		a.store.CreateInvite(a.pairAddress, scope, a.inviteTarget, phone)
+	}
+	if i := s.Invite; i.Link != "" && i.Expires.After(c.Now()) {
+		inv, err := bridge.ParseInvite(i.Link)
+		match := err == nil && !phone && inv.Scope == scope && inv.Target == a.inviteTarget && inv.Hub == strings.TrimRight(a.pairAddress, "/")
+		if match || (phone && i.Mobile && i.Scope == scope && i.Target == a.inviteTarget) {
+			if a.inviteImageKey != i.Link {
+				raw, _ := base64.StdEncoding.DecodeString(i.QR)
+				a.inviteImage, _ = native.DecodeBitmap(raw)
+				a.inviteImageKey = i.Link
+			}
+			if a.inviteImage != nil {
+				native.Image(c, a.inviteImage).Size(224, 224).AlignSelf(native.Center).Label("一次性邀请二维码")
+			}
+			muted(c, "已生成的邀请 · 剩余 "+remainingText(i.Expires.Sub(c.Now()))+" · 请通过可信渠道分享")
+			c.After(time.Second)
+			if secondary(c, "复制邀请链接", disabled) {
+				a.copyText(c, "invite", i.Link, "已复制一次性邀请")
+			}
+		}
+	}
+	if secondary(c, "关闭", false) {
+		a.pairOpen = false
+		c.Invalidate()
+	}
 }
 
 func (a *App) pairCodeCard(c *native.Context, snap state.AppSnapshot, active, generateDisabled bool) {

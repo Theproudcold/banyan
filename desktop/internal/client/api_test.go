@@ -349,7 +349,7 @@ func TestRESTAgainstRealHub(t *testing.T) {
 	}
 	public, _ := New(server.URL, "")
 	claim, err := public.ClaimPairCode(ctx, code.Code)
-	if err != nil || claim.Token != cfg.Token || claim.HubName != cfg.NodeName {
+	if err != nil || claim.Token == "" || claim.Token == cfg.Token || claim.HubName != cfg.NodeName {
 		t.Fatalf("claim failed: %v", err)
 	}
 	var httpErr *HTTPError
