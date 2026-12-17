@@ -575,7 +575,12 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 				banner(c, snap.Notice.Message, bad)
 			}
 			a.deviceTabs(c, snap)
-			smoothSegmented(c, "pair-mode", &a.pairTab, "加入方式", false, "桌面端配对", "Linux 命令行加入", "安全邀请").AlignSelf(native.Start)
+			desktopLabel, linuxLabel := "桌面端配对", "Linux 命令行加入"
+			if modalWidth < 420 {
+				// Leave room for all three methods with wider fallback fonts.
+				desktopLabel, linuxLabel = "桌面配对", "Linux 命令行"
+			}
+			smoothSegmented(c, "pair-mode", &a.pairTab, "加入方式", false, desktopLabel, linuxLabel, "安全邀请").AlignSelf(native.Start)
 			if a.pairTab == 2 {
 				a.invitePanel(c, snap, generateDisabled)
 				return

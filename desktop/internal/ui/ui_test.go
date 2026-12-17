@@ -1146,10 +1146,17 @@ func TestPairingDialogLayout(t *testing.T) {
 				t.Fatalf("preview width = %v, want %v within window %d", preview, wantWidth, tc.width)
 			}
 			track, hasTrack := tester.AccessByRole(native.RoleRadioGroup, "加入方式")
-			linuxTab, hasLinuxTab := tester.AccessByRole(native.RoleRadio, "Linux 命令行加入")
+			desktopLabel, linuxLabel := "桌面端配对", "Linux 命令行加入"
+			if tc.width == 424 {
+				desktopLabel, linuxLabel = "桌面配对", "Linux 命令行"
+			}
+			desktopTab, hasDesktop := tester.AccessByRole(native.RoleRadio, desktopLabel)
+			linuxTab, hasLinuxTab := tester.AccessByRole(native.RoleRadio, linuxLabel)
 			inviteTab, hasInvite := tester.AccessByRole(native.RoleRadio, "安全邀请")
-			if !hasTrack || !hasLinuxTab || !hasInvite || track.Bounds.X != title.X ||
+			if !hasTrack || !hasDesktop || !hasLinuxTab || !hasInvite || track.Bounds.X != title.X ||
+				linuxTab.Bounds.X < desktopTab.Bounds.X+desktopTab.Bounds.W ||
 				inviteTab.Bounds.X < linuxTab.Bounds.X+linuxTab.Bounds.W ||
+				inviteTab.Bounds.X+inviteTab.Bounds.W > track.Bounds.X+track.Bounds.W ||
 				track.Bounds.X+track.Bounds.W-(inviteTab.Bounds.X+inviteTab.Bounds.W) > 4 || track.Bounds.W >= preview.W {
 				t.Fatalf("segmented track should fit all three join methods: track=%+v, last segment=%+v", track.Bounds, inviteTab.Bounds)
 			}
