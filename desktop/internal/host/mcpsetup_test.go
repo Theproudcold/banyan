@@ -97,6 +97,71 @@ func TestMCPWriteNewOrMerge(t *testing.T) {
 	}
 }
 
+func TestMCPDirectoryAliases(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "settings")
+	if err := os.Mkdir(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(real, alias); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("directory symlinks unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	target := filepath.Join(alias, "nested", "mcp.json")
+	physical := filepath.Join(real, "nested", "mcp.json")
+	exe := filepath.Join(root, "banyan")
+	// Neither the file nor its immediate parent exists yet.
+	for _, protected := range []string{physical, physical + ".banyan.bak"} {
+		if _, err := InstallMCP(Cursor, target, protected, exe); err == nil {
+			t.Fatalf("accepted protected path %s", protected)
+		}
+	}
+	if _, err := os.Stat(physical); !os.IsNotExist(err) {
+		t.Fatalf("protected file was touched: %v", err)
+	}
+
+	core := filepath.Join(root, "banyan.json")
+	installed, err := InstallMCP(Cursor, target, core, exe)
+	if err != nil || installed.Path != target || installed.BackupPath != "" {
+		t.Fatalf("install via alias: %+v %v", installed, err)
+	}
+	before, err := os.ReadFile(physical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (Paths{Core: physical + ".banyan.bak"}).UninstallMCP(Cursor, target); err == nil {
+		t.Fatal("accepted protected backup alias")
+	}
+	if _, err := os.Stat(physical + ".banyan.bak"); !os.IsNotExist(err) {
+		t.Fatalf("unexpected backup: %v", err)
+	}
+	removed, err := UninstallMCP(Cursor, target)
+	if err != nil || removed.Path != target || removed.BackupPath != target+".banyan.bak" {
+		t.Fatalf("uninstall via alias: %+v %v", removed, err)
+	}
+	if backup, err := os.ReadFile(removed.BackupPath); err != nil || !bytes.Equal(backup, before) {
+		t.Fatalf("reported backup does not contain original: %v", err)
+	}
+	if sameConfigPath(target, filepath.Join(root, "other", "mcp.json")) {
+		t.Fatal("same name in another directory treated as the same file")
+	}
+
+	link := filepath.Join(root, "linked.json")
+	if err := os.Symlink(physical, link); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := InstallMCP(Cursor, link, core, exe)
+	if err != nil || !sameFile(updated.BackupPath, physical+".banyan.bak") {
+		t.Fatalf("file link backup: %+v %v", updated, err)
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("file link replaced: %v", err)
+	}
+}
+
 func TestDetectMCPClientDefaultPaths(t *testing.T) {
 	home := t.TempDir()
 	homeVariable := "HOME"

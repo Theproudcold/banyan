@@ -117,10 +117,27 @@ func (p Paths) CandidateConfigs() []string {
 func sameConfigPath(a, b string) bool {
 	left, leftErr := filepath.Abs(a)
 	right, rightErr := filepath.Abs(b)
-	if leftErr == nil && rightErr == nil && (left == right || runtime.GOOS == "windows" && strings.EqualFold(left, right)) {
-		return true
+	if leftErr != nil || rightErr != nil {
+		return sameFile(a, b)
 	}
-	return sameFile(a, b)
+	equal := func(x, y string) bool {
+		return x == y || runtime.GOOS == "windows" && strings.EqualFold(x, y)
+	}
+	// A backup or its parent may not exist yet. Compare matching suffixes
+	// until the directory identities can be checked, including junctions.
+	for {
+		if equal(left, right) || sameFile(left, right) {
+			return true
+		}
+		if !equal(filepath.Base(left), filepath.Base(right)) {
+			return false
+		}
+		parentL, parentR := filepath.Dir(left), filepath.Dir(right)
+		if parentL == left || parentR == right {
+			return false
+		}
+		left, right = parentL, parentR
+	}
 }
 
 func sameFile(a, b string) bool {
