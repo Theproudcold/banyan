@@ -117,7 +117,13 @@ func startWorkflowTestWorker(t *testing.T, hub *Hub, server *httptest.Server, cf
 			Env:  map[string]string{"BANYAN_WORKFLOW_TEST_AGENT": name, "BANYAN_WORKFLOW_TEST_GATE": gate},
 		}
 	}
-	client, err := worker.New(cfg)
+	// The fixture executable implements workflow actions, not a version
+	// command. Keep discovery from spawning it or probing the host's tools
+	// while the test is waiting for the actual agent processes to start.
+	client, err := worker.New(cfg, worker.WithCapabilityProbes(
+		func(context.Context, string, []string, map[string]string) (string, error) { return "fixture", nil },
+		func(context.Context) protocol.DeviceCapabilities { return protocol.DeviceCapabilities{} },
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +383,11 @@ func TestWorkflowParallelFanout(t *testing.T) {
 func TestWorkflowCancelAndWait(t *testing.T) {
 	hub, server, cfg := newWorkflowTestHub(t)
 	gate := t.TempDir()
-	startWorkflowTestWorker(t, hub, server, cfg, "local", gate, "claude", "codex")
+	// TestWorkflowParallelFanout covers concurrent worktrees on one worker.
+	// Give each active stage a separate checkout here so that cancellation
+	// tests two live processes without racing initialization of one repository.
+	startWorkflowTestWorker(t, hub, server, cfg, "first-worker", gate, "claude")
+	startWorkflowTestWorker(t, hub, server, cfg, "second-worker", gate, "codex")
 	events := openClusterEvents(t, server, sessionToken)
 	initial := submitWorkflow(t, server, protocol.WorkflowRequest{
 		Mode: protocol.WorkflowFanout, RepoPath: agentFixtureRepo(t), Prompt: "Compare changes", MaxParallel: 2,
@@ -394,6 +404,9 @@ func TestWorkflowCancelAndWait(t *testing.T) {
 	apiRequest(t, server, sessionToken, http.MethodGet, path+"/wait?timeout_sec=1", nil, http.StatusAccepted, &pending)
 	if pending.Status != protocol.Running || pending.Stages[0].JobID == "" || pending.Stages[1].JobID == "" || pending.Stages[2].JobID != "" {
 		t.Fatalf("workflow should still have two active stages and a queued stage: %+v", pending)
+	}
+	if pending.Stages[0].NodeID != "first-worker" || pending.Stages[1].NodeID != "second-worker" {
+		t.Fatalf("unexpected placement for cancellation: %+v", pending.Stages)
 	}
 	var final protocol.WorkflowRecord
 	apiRequest(t, server, sessionToken, http.MethodPost, path+"/cancel", nil, http.StatusOK, &final)
