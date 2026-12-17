@@ -17,6 +17,78 @@ import (
 	"banyan/internal/protocol"
 )
 
+func TestNodeConfigAvailableWhileToolsAreBlocked(t *testing.T) {
+	started, canceled := make(chan struct{}), make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/nodes/worker/config", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("tools") == "1" {
+			close(started)
+			<-r.Context().Done()
+			close(canceled)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.NodeConfigSnapshot{NodeID: "worker", NodeName: "原名称", Writable: true})
+	})
+	mux.HandleFunc("PUT /api/nodes/worker/config", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(protocol.UpdateNodeConfigResponse{NodeID: "worker", Config: &protocol.NodeConfigSnapshot{NodeID: "worker", NodeName: "已保存", Writable: true}})
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	api, err := client.New(server.URL, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &AppStore{ctx: ctx, cancel: cancel, api: api, changes: make(chan struct{}, 1), wake: make(chan struct{}, 1)}
+	defer s.Close()
+	s.LoadNodeConfig("worker", true)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("tool probe did not start")
+	}
+	// The server cannot return a tool result until the client cancels it.
+	loaded := s.Snapshot().NodeConfig
+	if loaded.Loading || !loaded.Probing || loaded.Snapshot == nil || loaded.Snapshot.NodeName != "原名称" {
+		t.Fatalf("tool detection blocked configuration: %+v", loaded)
+	}
+	s.SaveNodeConfig("worker", protocol.UpdateNodeConfigRequest{NodeName: new("已保存")})
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("saving failed to supersede the tool probe")
+	}
+	saved := waitSnapshot(t, s, func(s AppSnapshot) bool { return s.NodeConfig.Revision > loaded.Revision }).NodeConfig
+	if saved.Snapshot.NodeName != "已保存" || saved.Error != "" || saved.Probing || saved.ProbeError != "" {
+		t.Fatalf("save lost to probe: %+v", saved)
+	}
+}
+
+func TestNodeConfigRejectsStaleTools(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply := protocol.NodeConfigSnapshot{NodeID: "worker", ConfigRevision: 1, NodeName: "当前配置"}
+		if r.URL.Query().Get("tools") == "1" {
+			reply.ConfigRevision = 2
+			reply.NodeName = "已更新配置"
+			reply.Tools = []protocol.NodeToolStatus{{Name: "docker", Status: "ready"}}
+		}
+		_ = json.NewEncoder(w).Encode(reply)
+	}))
+	defer server.Close()
+	api, err := client.New(server.URL, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	s := &AppStore{ctx: ctx, cancel: cancel, api: api, changes: make(chan struct{}, 1), wake: make(chan struct{}, 1)}
+	defer s.Close()
+	s.LoadNodeConfig("worker", true)
+	final := waitSnapshot(t, s, func(s AppSnapshot) bool { return !s.NodeConfig.Loading && !s.NodeConfig.Probing }).NodeConfig
+	if final.Error != "" || final.ProbeError == "" || final.Snapshot == nil || final.Snapshot.NodeName != "当前配置" || len(final.Snapshot.Tools) != 0 || final.Revision != 1 {
+		t.Fatalf("probe replaced editable configuration or mixed revisions: %+v", final)
+	}
+}
+
 func TestRemoteNodeConfigState(t *testing.T) {
 	slow, canceled := make(chan struct{}), make(chan struct{})
 	const nodeID = "worker"
@@ -35,10 +107,15 @@ func TestRemoteNodeConfigState(t *testing.T) {
 			<-r.Context().Done()
 			close(canceled)
 		case nodeID:
-			if r.URL.Query().Get("tools") != "1" {
+			response := snapshot
+			switch r.URL.Query().Get("tools") {
+			case "0":
+				response.Tools = nil
+			case "1":
+			default:
 				t.Errorf("unexpected query: %s", r.URL.RawQuery)
 			}
-			_ = json.NewEncoder(w).Encode(snapshot)
+			_ = json.NewEncoder(w).Encode(response)
 		default:
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "副机离线"})
@@ -83,7 +160,7 @@ func TestRemoteNodeConfigState(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("superseded request was not canceled")
 	}
-	loaded := waitSnapshot(t, s, func(s AppSnapshot) bool { return s.NodeConfig.Revision == 1 })
+	loaded := waitSnapshot(t, s, func(s AppSnapshot) bool { return s.NodeConfig.Revision == 1 && !s.NodeConfig.Probing })
 	if loaded.NodeConfig.Loading || loaded.NodeConfig.Error != "" || loaded.NodeConfig.NodeID != nodeID {
 		t.Fatalf("load state = %+v", loaded.NodeConfig)
 	}

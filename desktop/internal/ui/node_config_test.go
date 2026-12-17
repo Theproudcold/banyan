@@ -60,7 +60,7 @@ func TestRemoteNodeConfigDialog(t *testing.T) {
 	}
 	var latest atomic.Pointer[protocol.NodeConfigSnapshot]
 	latest.Store(&initial)
-	var loads, saves atomic.Int32
+	var loads, probes, saves atomic.Int32
 	requests := make(chan protocol.UpdateNodeConfigRequest, 2)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
@@ -70,11 +70,17 @@ func TestRemoteNodeConfigDialog(t *testing.T) {
 	})
 	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("[]")) })
 	mux.HandleFunc("GET /api/nodes/"+nodeID+"/config", func(w http.ResponseWriter, r *http.Request) {
-		loads.Add(1)
-		if r.URL.Query().Get("tools") != "1" {
+		response := *latest.Load()
+		switch r.URL.Query().Get("tools") {
+		case "0":
+			loads.Add(1)
+			response.Tools = nil
+		case "1":
+			probes.Add(1)
+		default:
 			t.Errorf("expected tool detection, got %s", r.URL.RawQuery)
 		}
-		_ = json.NewEncoder(w).Encode(latest.Load())
+		_ = json.NewEncoder(w).Encode(response)
 	})
 	mux.HandleFunc("PUT /api/nodes/"+nodeID+"/config", func(w http.ResponseWriter, r *http.Request) {
 		var req protocol.UpdateNodeConfigRequest
@@ -113,7 +119,7 @@ func TestRemoteNodeConfigDialog(t *testing.T) {
 	}, 1100, 900)
 	click(t, tester, "构建设备")
 	click(t, tester, "管理能力")
-	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.NodeConfig.Revision == 1 })
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.NodeConfig.Revision == 1 && !s.NodeConfig.Probing })
 	tester.Frame()
 	for _, label := range []string{"构建设备", nodeID, "副机", "构建插件", "npx · 可用", "运行环境详情", "仅本次运行"} {
 		requireText(t, tester, label)
@@ -123,9 +129,9 @@ func TestRemoteNodeConfigDialog(t *testing.T) {
 	}
 	click(t, tester, "启用构建插件")
 	click(t, tester, "重新检测")
-	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.NodeConfig.Revision == 2 })
+	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.NodeConfig.Revision == 2 && !s.NodeConfig.Probing })
 	tester.Frame()
-	if enabled, edited := app.nodeConfig.plugins["demo"]; !edited || enabled || loads.Load() != 2 {
+	if enabled, edited := app.nodeConfig.plugins["demo"]; !edited || enabled || loads.Load() != 2 || probes.Load() != 2 {
 		t.Fatal("probing lost the plugin edit")
 	}
 	click(t, tester, "Agent")
