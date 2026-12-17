@@ -45,6 +45,7 @@ type LocalRuntimeStatus struct {
 	ListenAddr, HubURL        string
 	DesktopOK                 bool
 	DesktopWarning            string
+	Connection                worker.ConnectionStatus
 	Addresses                 []string
 }
 
@@ -454,6 +455,9 @@ func (r *Runtime) LocalHealth() LocalRuntimeStatus {
 	r.mu.Lock()
 	status := r.status
 	status.WorkerRunning = r.workerRunning()
+	if r.executor != nil {
+		status.Connection = r.executor.ConnectionStatus()
+	}
 	if r.httpDone != nil {
 		select {
 		case <-r.httpDone:
