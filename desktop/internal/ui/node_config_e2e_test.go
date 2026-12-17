@@ -15,6 +15,12 @@ import (
 )
 
 func TestDesktopNodeConfigE2E(t *testing.T) {
+	// Exercise the real Hub, Worker and persistence hooks without starting
+	// programs installed on the runner (notably docker info and adb devices).
+	toolHome := t.TempDir()
+	for _, key := range []string{"PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"} {
+		t.Setenv(key, toolHome)
+	}
 	const (
 		workerID     = "desktop-config-worker"
 		originalName = "E2E 副机"
@@ -104,6 +110,9 @@ func TestDesktopNodeConfigE2E(t *testing.T) {
 	}, 1100, 1000)
 	awaitConfig := func(revision uint64) *protocol.NodeConfigSnapshot {
 		t.Helper()
+		if pending := main.Snapshot().NodeConfig; pending.NodeID != workerID || (!pending.Loading && !pending.Saving && pending.Revision <= revision && pending.Error == "") {
+			t.Fatalf("no configuration request for %s: %+v", workerID, pending)
+		}
 		awaitSnapshot(t, main, func(s state.AppSnapshot) bool {
 			return s.NodeConfig.Revision > revision || s.NodeConfig.Error != ""
 		})

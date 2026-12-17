@@ -15,6 +15,8 @@ type RemoteNodeConfigState struct {
 	NodeID          string
 	Loading, Saving bool
 	Error           string
+	Probing         bool
+	ProbeError      string
 	Snapshot        *protocol.NodeConfigSnapshot
 	Revision        uint64
 }
@@ -54,10 +56,7 @@ func (s *AppStore) LoadNodeConfig(nodeID string, includeTools bool) {
 	if s.closing || s.snap.WorkerOnly || (s.snap.NodeConfig.Saving && s.snap.NodeConfig.NodeID == nodeID) {
 		return
 	}
-	s.requestNodeConfigLocked(nodeID, false, func(ctx context.Context, api *client.API) (protocol.UpdateNodeConfigResponse, error) {
-		config, err := api.GetNodeConfig(ctx, nodeID, includeTools)
-		return protocol.UpdateNodeConfigResponse{Config: &config}, err
-	})
+	s.requestNodeConfigLocked(nodeID, nil, includeTools)
 }
 
 func (s *AppStore) SaveNodeConfig(nodeID string, req protocol.UpdateNodeConfigRequest) {
@@ -69,9 +68,7 @@ func (s *AppStore) SaveNodeConfig(nodeID string, req protocol.UpdateNodeConfigRe
 	}
 	req.Agents = cloneNodeAgentSettings(req.Agents)
 	req.Plugins = maps.Clone(req.Plugins)
-	s.requestNodeConfigLocked(nodeID, true, func(ctx context.Context, api *client.API) (protocol.UpdateNodeConfigResponse, error) {
-		return api.UpdateNodeConfig(ctx, nodeID, req)
-	})
+	s.requestNodeConfigLocked(nodeID, &req, false)
 }
 
 func (s *AppStore) ClearNodeConfig() {
@@ -96,10 +93,11 @@ func (s *AppStore) cancelNodeConfigLocked() {
 	}
 }
 
-func (s *AppStore) requestNodeConfigLocked(nodeID string, saving bool,
-	request func(context.Context, *client.API) (protocol.UpdateNodeConfigResponse, error)) {
+func (s *AppStore) requestNodeConfigLocked(nodeID string, update *protocol.UpdateNodeConfigRequest, includeTools bool) {
+	saving := update != nil
 	current := &s.snap.NodeConfig
 	s.cancelNodeConfigLocked()
+	current.Probing, current.ProbeError = false, ""
 	if current.NodeID != nodeID {
 		*current = RemoteNodeConfigState{NodeID: nodeID, Revision: current.Revision}
 	}
@@ -115,7 +113,16 @@ func (s *AppStore) requestNodeConfigLocked(nodeID string, saving bool,
 	s.changedLocked()
 	s.wg.Go(func() {
 		defer cancel()
-		response, err := request(ctx, api)
+		var response protocol.UpdateNodeConfigResponse
+		var err error
+		if saving {
+			response, err = api.UpdateNodeConfig(ctx, nodeID, *update)
+		} else {
+			// Read the editable fields without waiting for docker info, adb, etc.
+			var config protocol.NodeConfigSnapshot
+			config, err = api.GetNodeConfig(ctx, nodeID, false)
+			response.Config = &config
+		}
 		if err == nil && response.Config == nil {
 			err = errors.New("主机未返回设备配置")
 		}
@@ -134,8 +141,9 @@ func (s *AppStore) requestNodeConfigLocked(nodeID string, saving bool,
 			}
 			current.Error = fmt.Sprintf("无法%s设备配置：%v", action, err)
 		} else {
-			// Update responses omit tool probes. Keep recent results for unchanged commands.
+			// Keep recent results for unchanged commands until the next probe.
 			config := response.Config
+			probe := includeTools && config.Tools == nil
 			if previous := current.Snapshot; config.Tools == nil && previous != nil {
 				config.Tools = previous.Tools
 				if config.CodexBin != previous.CodexBin {
@@ -146,7 +154,38 @@ func (s *AppStore) requestNodeConfigLocked(nodeID string, saving bool,
 			current.Revision++
 			if saving {
 				s.finishNodeConfigSaveLocked(response)
+			} else if probe {
+				s.probeNodeToolsLocked(api, nodeID, revision)
 			}
+		}
+		s.changedLocked()
+	})
+}
+
+// A save, reload, dialog close or connection change supersedes this probe.
+// Publish only tool statuses, never the second copy of the editable fields.
+func (s *AppStore) probeNodeToolsLocked(api *client.API, nodeID string, revision uint64) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.cancelNodeConfig = cancel
+	s.snap.NodeConfig.Probing = true
+	s.wg.Go(func() {
+		defer cancel()
+		checked, err := api.GetNodeConfig(ctx, nodeID, true)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closing || revision != s.nodeConfigRequest {
+			return
+		}
+		s.cancelNodeConfig = nil
+		current := &s.snap.NodeConfig
+		current.Probing = false
+		switch {
+		case err != nil:
+			current.ProbeError = fmt.Sprintf("工具检测失败：%v", err)
+		case checked.ConfigRevision != current.Snapshot.ConfigRevision:
+			current.ProbeError = "副机配置已变更，请重新检测"
+		default:
+			current.Snapshot.Tools = checked.Tools
 		}
 		s.changedLocked()
 	})

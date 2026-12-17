@@ -181,6 +181,8 @@ func (a *App) nodeConfigDialog(c *native.Context, snap state.AppSnapshot) {
 					statusPill(c, "保存中", neutral)
 				case !online:
 					statusPill(c, "离线", neutral)
+				case remote.Probing:
+					statusPill(c, "正在检测工具", neutral)
 				case config != nil && !config.Writable:
 					statusPill(c, "仅本次运行", caution)
 				default:
@@ -191,6 +193,7 @@ func (a *App) nodeConfigDialog(c *native.Context, snap state.AppSnapshot) {
 				banner(c, "当前节点未挂载可写配置文件，变更仅在本次运行期间生效", caution)
 			}
 			banner(c, cmp.Or(form.error, remote.Error), bad)
+			banner(c, remote.ProbeError, caution)
 			if config != nil {
 				smoothTabs(c, "node-config-tabs", &form.tab, "插件", "Agent", "执行设置").FillWidth()
 				native.Scroll(c.Key(form.tab)).FillWidth().MaxHeight(max(96, height-295)).
@@ -209,7 +212,7 @@ func (a *App) nodeConfigDialog(c *native.Context, snap state.AppSnapshot) {
 			}
 			native.Divider(c).Background(paletteOf(c).Line)
 			native.Row(c).FillWidth().Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
-				if action(c, "重新检测", iconRefresh, false, blocked || !online) {
+				if action(c, "重新检测", iconRefresh, false, blocked || remote.Probing || !online) {
 					form.error = ""
 					a.store.LoadNodeConfig(form.nodeID, true)
 				}
