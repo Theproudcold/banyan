@@ -496,7 +496,7 @@ func (hub *Hub) runWorkflowStage(ctx context.Context, state *workflowState, req 
 	if len(history) > 0 {
 		prev = history[len(history)-1]
 	}
-	node, err := hub.selectJobNode(input.Selector, false)
+	node, err := hub.selectSnapshotNode(input.Selector, false, base, protocol.RemoteAgent)
 	if prev.Branch != "" && (input.Selector.TargetNode == "" || input.Selector.TargetNode == protocol.Auto) {
 		selector := input.Selector
 		selector.TargetNode = prev.NodeID

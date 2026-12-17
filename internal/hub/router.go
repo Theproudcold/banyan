@@ -569,6 +569,12 @@ func (hub *Hub) dispatchRouterAgent(ctx context.Context, sub protocol.ThreadSubs
 	if err != nil {
 		return protocol.JobRecord{}, err
 	}
+	if !canFallback {
+		node, err = hub.selectSnapshotNode(input.Selector, false, base, protocol.RemoteAgent)
+		if err != nil {
+			return protocol.JobRecord{}, err
+		}
+	}
 	title, _, _ := strings.Cut(prompt, "\n")
 	session := routerSession(sub, title)
 	for {

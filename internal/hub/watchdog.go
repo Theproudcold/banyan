@@ -306,7 +306,7 @@ func (hub *Hub) watchdogHealth(now time.Time, job protocol.JobRecord) (protocol.
 	watchdog := hub.watchdog
 	hub.mu.Lock()
 	job = hub.withJobTelemetryLocked(job)
-	node := hub.nodes[job.NodeID]
+	node := hub.annotateMaintenance(hub.nodes[job.NodeID])
 	offline := hub.nodeOfflineAt[job.NodeID]
 	agent := job.Agent
 	if spec := watchdog.retries[job.JobID]; agent == "" && spec.agent != nil {
@@ -340,7 +340,7 @@ func (hub *Hub) watchdogHealth(now time.Time, job protocol.JobRecord) (protocol.
 			add(protocol.WatchdogDispatchTimeout, fmt.Sprintf("worker has not acknowledged dispatch for %d seconds", age), "")
 		}
 	}
-	if !node.Online && !offline.IsZero() {
+	if !node.Online && !offline.IsZero() && !node.Draining {
 		age := int64(now.Sub(offline) / time.Second)
 		if age >= int64(watchdog.status.OfflineGraceSec) {
 			add(protocol.WatchdogNodeOffline, fmt.Sprintf("worker has been offline for %d seconds", age), "")

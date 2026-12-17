@@ -57,7 +57,7 @@ func TestPairHTTP(t *testing.T) {
 	claimed := request(http.MethodPost, "/api/pair/claim", claimBody, false)
 	var result ClaimResult
 	if err := json.Unmarshal(claimed.Body.Bytes(), &result); err != nil || claimed.Code != http.StatusOK ||
-		result != (ClaimResult{Token: pairingTestToken, HubName: "工作室", Version: "1.0.0", Scope: PairScopeAdmin}) || claimed.Header().Get("Cache-Control") != "no-store" {
+		result.Token == "" || result.Token == pairingTestToken || result != (ClaimResult{Token: result.Token, HubName: "工作室", Version: "1.0.0", Scope: PairScopeAdmin}) || claimed.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("public claim: %d %s (%v)", claimed.Code, claimed.Body, err)
 	}
 	if got := request(http.MethodPost, "/api/pair/claim", claimBody, false); got.Code != http.StatusUnauthorized || got.Header().Get("WWW-Authenticate") != "" {

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"banyan/internal/bridge"
 	"banyan/internal/config"
 	"banyan/internal/version"
 )
@@ -195,7 +196,11 @@ func (hub *Hub) claimPairCode(remoteAddr, code, scope, nodeID string) (ClaimResu
 			}
 			result.Token, result.Scope, result.NodeID = issued.Token, PairScopeWorker, issued.NodeID
 		} else {
-			result.Token, result.Scope = hub.rawToken, PairScopeAdmin
+			issued, err := hub.issueDeviceLocked("admin-"+requestID(), Access{Scope: PairScopeAdmin})
+			if err != nil {
+				return ClaimResult{}, http.StatusInternalServerError, err
+			}
+			result.Token, result.Scope = issued.Token, PairScopeAdmin
 		}
 		pair.clear(now)
 		return result, http.StatusOK, nil
@@ -257,6 +262,10 @@ func (hub *Hub) servePairCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (hub *Hub) servePairClaim(w http.ResponseWriter, r *http.Request) {
+	if bridge.Path(r) != "" {
+		writeError(w, 403, "use a secure invitation")
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	var request struct {
 		Code   string `json:"code"`

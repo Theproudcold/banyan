@@ -17,7 +17,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"banyan/internal/bridge"
 	"banyan/internal/config"
+	"banyan/internal/ws"
 )
 
 // TokenStore holds configured and dynamically issued worker credentials. Hub.mu
@@ -29,6 +31,7 @@ type TokenStore struct {
 }
 
 type TokenInfo struct {
+	Access
 	NodeID    string    `json:"node_id"`
 	Source    string    `json:"source"`
 	CreatedAt time.Time `json:"created_at,omitempty,omitzero"`
@@ -41,17 +44,20 @@ type IssuedToken struct {
 }
 
 type storedToken struct {
+	Access
 	digest    [sha256.Size]byte
 	createdAt time.Time
 }
 
 type tokenRecord struct {
+	Access
 	NodeID    string    `json:"node_id"`
 	Hash      string    `json:"hash"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
 type workerCredential struct {
+	Access
 	nodeID  string
 	digest  [sha256.Size]byte
 	trusted bool
@@ -102,7 +108,10 @@ func openTokenStore(dataDir string, configured map[string]string, adminDigest [s
 			return nil, fmt.Errorf("worker token for node %q is already assigned", record.NodeID)
 		}
 		digests[digest] = struct{}{}
-		store.issued[record.NodeID] = storedToken{digest: digest, createdAt: record.CreatedAt}
+		if !record.Access.valid() {
+			return nil, errors.New("invalid device permissions")
+		}
+		store.issued[record.NodeID] = storedToken{Access: record.Access, digest: digest, createdAt: record.CreatedAt}
 	}
 	return store, nil
 }
@@ -112,7 +121,7 @@ func (store *TokenStore) save(issued map[string]storedToken) error {
 	records := make([]tokenRecord, 0, len(issued))
 	for _, nodeID := range slices.Sorted(maps.Keys(issued)) {
 		token := issued[nodeID]
-		records = append(records, tokenRecord{NodeID: nodeID, Hash: hex.EncodeToString(token.digest[:]), CreatedAt: token.createdAt})
+		records = append(records, tokenRecord{Access: token.Access, NodeID: nodeID, Hash: hex.EncodeToString(token.digest[:]), CreatedAt: token.createdAt})
 	}
 	file, err := os.CreateTemp(filepath.Dir(store.path), ".tokens-*")
 	if err != nil {
@@ -146,7 +155,7 @@ func (store *TokenStore) match(digest [sha256.Size]byte) (workerCredential, bool
 			nodeID = id
 		}
 	}
-	return workerCredential{nodeID: nodeID, digest: digest}, nodeID != ""
+	return workerCredential{Access: store.issued[nodeID].Access, nodeID: nodeID, digest: digest}, nodeID != ""
 }
 
 func (store *TokenStore) accepts(credential workerCredential) bool {
@@ -175,7 +184,7 @@ func (hub *Hub) listTokens(w http.ResponseWriter, _ *http.Request) {
 		infos = append(infos, TokenInfo{NodeID: nodeID, Source: "config"})
 	}
 	for nodeID, token := range hub.tokens.issued {
-		infos = append(infos, TokenInfo{NodeID: nodeID, Source: "store", CreatedAt: token.createdAt})
+		infos = append(infos, TokenInfo{Access: token.Access, NodeID: nodeID, Source: "store", CreatedAt: token.createdAt})
 	}
 	hub.mu.Unlock()
 	slices.SortFunc(infos, func(a, b TokenInfo) int {
@@ -229,6 +238,40 @@ func (hub *Hub) issueWorkerToken(nodeID string) (IssuedToken, error) {
 }
 
 func (hub *Hub) issueWorkerTokenLocked(nodeID string) (IssuedToken, error) {
+	if previous, ok := hub.tokens.issued[nodeID]; ok && previous.Access != (Access{}) {
+		return IssuedToken{}, errConfiguredWorkerToken
+	}
+	return hub.issueDeviceLocked(nodeID, Access{})
+}
+
+type Access struct {
+	MobileUntil int64  `json:"mobile_until,omitempty"`
+	Scope       string `json:"scope,omitempty"`
+	DevicePin   string `json:"device_pin,omitempty"`
+	Target      string `json:"target,omitempty"`
+}
+
+func (a Access) valid() bool {
+	if a.MobileUntil != 0 && (a.DevicePin != "" || a.Scope == PairScopeWorker || a.MobileUntil < 0) {
+		return false
+	}
+	if a.DevicePin != "" && !bridge.ValidPin(a.DevicePin) {
+		return false
+	}
+	switch a.Scope {
+	case "":
+		return a == (Access{})
+	case "operator":
+		return validTokenNodeID(a.Target)
+	case "viewer", PairScopeWorker, PairScopeAdmin:
+		return a.Target == ""
+	}
+	return false
+}
+func (hub *Hub) issueDeviceLocked(nodeID string, access Access) (IssuedToken, error) {
+	if !validTokenNodeID(nodeID) || !access.valid() {
+		return IssuedToken{}, errors.New("invalid device identity")
+	}
 	if _, exists := hub.tokens.configured[nodeID]; exists {
 		return IssuedToken{}, errConfiguredWorkerToken
 	}
@@ -236,7 +279,14 @@ func (hub *Hub) issueWorkerTokenLocked(nodeID string) (IssuedToken, error) {
 	digest := sha256.Sum256([]byte(token.Token))
 	old, replaced := hub.tokens.issued[nodeID]
 	issued := maps.Clone(hub.tokens.issued)
-	issued[nodeID] = storedToken{digest: digest, createdAt: token.CreatedAt}
+	// Expired phone credentials cannot authenticate. Prune on the next
+	// successful issuance without adding disk writes to ordinary requests.
+	for id, record := range issued {
+		if record.MobileUntil != 0 && record.MobileUntil <= token.CreatedAt.Unix() {
+			delete(issued, id)
+		}
+	}
+	issued[nodeID] = storedToken{Access: access, digest: digest, createdAt: token.CreatedAt}
 	err := hub.tokens.save(issued)
 	if err == nil && replaced {
 		hub.closeWorkerWithTokenLocked(nodeID, old.digest)
@@ -290,6 +340,9 @@ func (hub *Hub) revokeWorkerToken(nodeID string) error {
 }
 
 func (hub *Hub) closeWorkerWithTokenLocked(nodeID string, digest [sha256.Size]byte) {
+	for _, cancel := range hub.sessionsByDevice[nodeID] {
+		cancel()
+	}
 	worker := hub.workers[nodeID]
 	if worker != nil && !worker.credential.trusted && worker.credential.nodeID == nodeID && subtle.ConstantTimeCompare(worker.credential.digest[:], digest[:]) == 1 {
 		hub.removeWorkerLocked(nodeID, worker)
@@ -297,7 +350,7 @@ func (hub *Hub) closeWorkerWithTokenLocked(nodeID string, digest [sha256.Size]by
 	for worker := range hub.connections {
 		credential := worker.credential
 		if !credential.trusted && credential.nodeID == nodeID && subtle.ConstantTimeCompare(credential.digest[:], digest[:]) == 1 {
-			_ = worker.conn.Close()
+			closeWithCode(worker.conn, ws.CloseRevoked)
 		}
 	}
 }

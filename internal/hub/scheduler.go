@@ -87,6 +87,9 @@ func selectNode(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector, g
 			}
 		}
 		score := loadScore(node.Metrics) + penalty
+		if selector.Strategy != protocol.LeastLoaded {
+			score += networkPenalty(node, selector, gui)
+		}
 		// Rank idle GUI runners first even when their general-purpose load is high.
 		if found && gui && node.Metrics.GUIBusy != best.Metrics.GUIBusy {
 			if !node.Metrics.GUIBusy {
@@ -116,6 +119,8 @@ func ineligible(node protocol.NodeInfo, selector protocol.ScheduleSelector, gui 
 	switch {
 	case !node.Online:
 		return "node is offline"
+	case node.Draining:
+		return "node is draining for maintenance"
 	case node.Paused:
 		return "node is paused"
 	case gui && (node.Role == protocol.Workstation || node.Labels["gui"] == "protected"):

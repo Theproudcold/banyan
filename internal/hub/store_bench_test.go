@@ -76,6 +76,10 @@ func BenchmarkServeSessions1000(b *testing.B) {
 
 type perfTestConn struct{ transport.Conn }
 
+type captureQueue chan protocol.Envelope
+
+func (q captureQueue) Send(e protocol.Envelope) error { q <- e; return nil }
+
 func (perfTestConn) SetReadDeadline(time.Time) error { return nil }
 func (perfTestConn) Close() error                    { return nil }
 
@@ -86,7 +90,7 @@ func BenchmarkHubStatusDuringSave(b *testing.B) {
 	}
 	b.Cleanup(hub.Close)
 	const nodeID = "runner"
-	worker := &peer{conn: perfTestConn{}, out: make(chan protocol.Envelope, 1)}
+	worker := &peer{conn: perfTestConn{}, out: make(captureQueue, 1)}
 	hub.nodes[nodeID] = protocol.NodeInfo{NodeID: nodeID, Role: protocol.Runner, Online: true}
 	hub.workers[nodeID] = worker
 	request := protocol.JobRequest{Kind: protocol.Pipeline, Payload: json.RawMessage(`"` + strings.Repeat("x", 1<<20) + `"`)}
@@ -107,14 +111,14 @@ func BenchmarkHubStatusDuringSave(b *testing.B) {
 				done <- fmt.Errorf("dispatch: %d %v", status, err)
 				return
 			}
-			<-worker.out
+			<-worker.out.(captureQueue)
 			result, err := protocol.NewEnvelope(protocol.JobResultMessage, job.JobID, nodeID,
 				protocol.JobResult{JobID: job.JobID, Status: protocol.Succeeded})
 			if err != nil || !hub.receive(nodeID, worker, result) {
 				done <- fmt.Errorf("complete job: %v", err)
 				return
 			}
-			<-worker.out
+			<-worker.out.(captureQueue)
 			completed.Add(1)
 		}
 	}()
