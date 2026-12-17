@@ -190,18 +190,23 @@ func TestWorkerAuthFailureLogsRetryWithoutToken(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		select {
-		case <-requests:
-		case <-time.After(8 * time.Second):
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			t.Fatalf("worker did not retry: %s", &stderr)
-		}
+	select {
+	case <-requests:
+	case <-time.After(8 * time.Second):
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("worker did not connect: %s", &stderr)
+	}
+	select {
+	case <-requests:
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatal("worker retried a rejected credential at network retry speed")
+	case <-time.After(1250 * time.Millisecond):
 	}
 	_ = input.Close()
 	if err := cmd.Wait(); err != nil || stdout.Len() != 0 || strings.Contains(stderr.String(), token) ||
-		!strings.Contains(stderr.String(), "401") || !strings.Contains(stderr.String(), "retrying in 1s") {
+		!strings.Contains(stderr.String(), "401") || !strings.Contains(stderr.String(), "retrying in 1m") {
 		t.Fatalf("worker diagnostics failed: %q, stdout=%q, err=%v", &stderr, &stdout, err)
 	}
 }

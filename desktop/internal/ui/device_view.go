@@ -148,7 +148,7 @@ func (d deviceEntry) matches(query string) bool {
 
 // A paused worker may still be finishing an ordinary build.
 func (d deviceEntry) states(global bool) [5]bool {
-	paused := global || d.node.Paused
+	paused := global || d.node.Paused || d.node.Draining
 	running := d.running() > 0
 	return [5]bool{true, running, d.node.Online && !paused && !running, d.node.Online && paused, !d.node.Online}
 }
@@ -215,6 +215,8 @@ func (a *App) deviceTile(c *native.Context, snap state.AppSnapshot, d deviceEntr
 		info := d.facts()
 		if snap.Connection != state.Connected {
 			info = "等待连接主机"
+		} else if n.Draining {
+			info = "维护中 · " + info
 		} else if d.running() > 0 && n.Paused {
 			info = "暂停接单 · " + info
 		}
@@ -290,10 +292,17 @@ func (a *App) deviceAction(c *native.Context, snap state.AppSnapshot, d deviceEn
 		} else if len(d.active) == 0 {
 			run = func() { a.deviceJobs(snap, n.ID, "", "") }
 		}
-	case snap.Paused:
+	case n.Draining || snap.GlobalDrain:
+		stateText, tone, action, run = "排空中", caution, "设备详情", open
+		if n.Drained {
+			stateText = "可维护"
+		}
+	case snap.Paused || (n.Paused && (snap.Access.Scope == "viewer" || snap.Access.Scope == "operator")):
 		stateText, tone, action, run = "已暂停", caution, "设备详情", open
 	case n.Paused:
 		stateText, tone, action, run = "已暂停", caution, "恢复接单", func() { a.toggleNode(snap, n) }
+	case !canDispatchTo(snap, n.ID) || !acceptingTasks(n):
+		action, run = "设备详情", open
 	}
 	native.Row(c).FillWidth().Gap(6).AlignItems(native.Center).Children(func() {
 		statusDot(c, stateText, tone).Shrink(0)

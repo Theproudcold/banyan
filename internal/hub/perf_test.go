@@ -166,7 +166,7 @@ func TestHubConcurrentDispatchAckCancelRace(t *testing.T) {
 	t.Cleanup(hub.Close)
 	const first, second = "runner-one", "runner-two"
 	peerFor := func(id string) *peer {
-		worker := &peer{conn: perfTestConn{}, out: make(chan protocol.Envelope, 256)}
+		worker := &peer{conn: perfTestConn{}, out: make(captureQueue, 256)}
 		hub.workers[id] = worker
 		hub.nodes[id] = protocol.NodeInfo{NodeID: id, Role: protocol.Runner, Online: true,
 			Metrics: protocol.NodeMetrics{InteractiveDesktopOK: true}}

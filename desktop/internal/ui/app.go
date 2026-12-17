@@ -35,42 +35,44 @@ var navigation = []struct {
 }
 
 type App struct {
-	store                                    *state.AppStore
-	window                                   *mygo.Window
-	lightColors, darkColors                  *native.Theme
-	appliedTheme                             host.ThemeMode
-	markLight, markDark                      *native.SVG
-	page                                     page
-	form                                     connectionForm
-	editingRole                              bool
-	settings                                 settingsForm
-	tasks                                    tasksView
-	devices                                  deviceView
-	cluster                                  clusterView
-	integrations                             integrationsView
-	pairOpen                                 bool
-	nodeConfigOpen                           bool
-	nodeConfig                               nodeConfigForm
-	pairTab                                  int
-	pairScope                                string
-	deviceTab                                int
-	sshForm                                  *sshHostForm
-	sshLogOpen, sshRemoveOpen                bool
-	sshLogID, sshRemoveID                    string
-	sshCleanupRemote                         bool
-	sshLogPane                               codePane
-	pairAddress                              string
-	pairCommandPane                          codePane
-	confirmOpen                              bool
-	confirmTitle, confirmBody, confirmButton string
-	confirmAction                            func()
-	exit                                     func()
-	setLogin                                 func(bool) error
-	exiting                                  bool
-	toast                                    string
-	copied                                   map[string]time.Time
-	trayError                                bool
-	picking                                  bool
+	store                                     *state.AppStore
+	window                                    *mygo.Window
+	lightColors, darkColors                   *native.Theme
+	appliedTheme                              host.ThemeMode
+	markLight, markDark                       *native.SVG
+	page                                      page
+	form                                      connectionForm
+	editingRole                               bool
+	settings                                  settingsForm
+	tasks                                     tasksView
+	devices                                   deviceView
+	cluster                                   clusterView
+	integrations                              integrationsView
+	pairOpen                                  bool
+	nodeConfigOpen                            bool
+	nodeConfig                                nodeConfigForm
+	pairTab                                   int
+	pairScope                                 string
+	inviteScope, inviteTarget, inviteImageKey string
+	inviteImage                               native.ImageSource
+	deviceTab                                 int
+	sshForm                                   *sshHostForm
+	sshLogOpen, sshRemoveOpen                 bool
+	sshLogID, sshRemoveID                     string
+	sshCleanupRemote                          bool
+	sshLogPane                                codePane
+	pairAddress                               string
+	pairCommandPane                           codePane
+	confirmOpen                               bool
+	confirmTitle, confirmBody, confirmButton  string
+	confirmAction                             func()
+	exit                                      func()
+	setLogin                                  func(bool) error
+	exiting                                   bool
+	toast                                     string
+	copied                                    map[string]time.Time
+	trayError                                 bool
+	picking                                   bool
 }
 
 func New(store *state.AppStore, exit func(), setLogin func(bool) error) *App {

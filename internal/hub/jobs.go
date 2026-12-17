@@ -86,6 +86,10 @@ func prepareTerminalJob(job protocol.JobRecord, now time.Time, live jobTelemetry
 }
 
 func (hub *Hub) finishTerminalJobLocked(job protocol.JobRecord) {
+	hub.observeCostLocked(job)
+	if job.Sync != nil && job.Status == protocol.Succeeded {
+		hub.rememberHEADLocked(job.NodeID, job.Sync.RepoID, job.Sync.HEAD)
+	}
 	if hub.watchdog != nil {
 		if retry, ok := hub.watchdog.retries[job.JobID]; ok {
 			retry.terminalAt = job.UpdatedAt
@@ -250,7 +254,7 @@ func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
 
 	write := newEventStream(w)
 	event := write.event
-	if event("status", publicJob(job)) != nil {
+	if event("status", jobView(r, job)) != nil {
 		return
 	}
 	for _, chunk := range buffered {
@@ -259,7 +263,7 @@ func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if subscriber == nil {
-		_ = event("done", publicJob(job))
+		_ = event("done", jobView(r, job))
 		return
 	}
 
@@ -276,7 +280,7 @@ func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
 				} else if current, exists := hub.jobWithTelemetry(id); exists {
 					job = current
 				}
-				_ = event("done", publicJob(job))
+				_ = event("done", jobView(r, job))
 				return
 			}
 			if event("log", chunk) != nil {
@@ -285,7 +289,7 @@ func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
 		case <-subscriber.status:
 			if current, ok := hub.jobWithTelemetry(id); ok && !current.Terminal() && current.Status != job.Status {
 				job = current
-				if event("status", publicJob(job)) != nil {
+				if event("status", jobView(r, job)) != nil {
 					return
 				}
 			}
@@ -523,10 +527,46 @@ func (hub *Hub) callWorker(ctx context.Context, nodeID string, kind, want protoc
 // callWorkerPeer also identifies the registration that produced the reply.
 func (hub *Hub) callWorkerPeer(ctx context.Context, nodeID string, kind, want protocol.MessageType, payload any) (protocol.Envelope, *peer, error) {
 	id := requestID()
+	reply, worker, err := hub.callOnce(ctx, nodeID, kind, want, payload, id, nil)
+	if worker == nil || !errors.Is(err, errWorkerUnavailable) || (kind != protocol.FetchFiles && kind != protocol.ReadArtifact) {
+		return reply, worker, err
+	}
+	// Retry only read-only requests and only on a new registration of the
+	// same credential. Stable request IDs allow identical bodies to resume.
+	wait := time.NewTimer(5 * time.Second)
+	defer wait.Stop()
+	for {
+		hub.mu.Lock()
+		if hub.closed || !hub.tokens.accepts(worker.credential) || !slices.Contains(hub.nodes[nodeID].Features, protocol.Resume) {
+			hub.mu.Unlock()
+			return protocol.Envelope{}, nil, errWorkerUnavailable
+		}
+		if next := hub.workers[nodeID]; next != nil && next != worker {
+			hub.mu.Unlock()
+			return hub.callOnce(ctx, nodeID, kind, want, payload, id, &worker.credential)
+		}
+		if hub.registered == nil {
+			hub.registered = make(chan struct{})
+		}
+		wake := hub.registered
+		hub.mu.Unlock()
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return protocol.Envelope{}, nil, ctx.Err()
+		case <-hub.closedCh:
+			return protocol.Envelope{}, nil, errWorkerUnavailable
+		case <-wait.C:
+			return protocol.Envelope{}, nil, errWorkerUnavailable
+		}
+	}
+}
+
+func (hub *Hub) callOnce(ctx context.Context, nodeID string, kind, want protocol.MessageType, payload any, id string, expected *workerCredential) (protocol.Envelope, *peer, error) {
 	response := make(chan protocol.Envelope, 1)
 	hub.mu.Lock()
 	worker := hub.workers[nodeID]
-	if worker == nil || hub.closed {
+	if worker == nil || hub.closed || expected != nil && worker.credential != *expected {
 		hub.mu.Unlock()
 		return protocol.Envelope{}, nil, errWorkerUnavailable
 	}
@@ -547,7 +587,7 @@ func (hub *Hub) callWorkerPeer(ctx context.Context, nodeID string, kind, want pr
 	case <-ctx.Done():
 		return protocol.Envelope{}, nil, ctx.Err()
 	case <-worker.done:
-		return protocol.Envelope{}, nil, errWorkerUnavailable
+		return protocol.Envelope{}, worker, errWorkerUnavailable
 	case envelope := <-response:
 		if envelope.Type != want {
 			return protocol.Envelope{}, nil, errors.New("worker replied with an unexpected message type")
@@ -567,7 +607,7 @@ func (hub *Hub) serveSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session.setHints(input.RepoPath, workspaceName(input.RepoPath))
-	snapshot, nodeID, ok := hub.snapshotFor(w, r, input.RepoPath, input.IncludeOverlay, input.Selector, false)
+	snapshot, nodeID, ok := hub.snapshotFor(w, r, input.RepoPath, input.IncludeOverlay, input.Selector, false, protocol.SyncRepoJob)
 	if !ok {
 		return
 	}
@@ -622,7 +662,7 @@ func (hub *Hub) servePipeline(w http.ResponseWriter, r *http.Request) {
 	var nodeID string
 	input.Snapshot = nil
 	if strings.TrimSpace(input.RepoPath) != "" {
-		snapshot, selected, ok := hub.snapshotFor(w, r, input.RepoPath, input.IncludeOverlay, input.Selector, input.GUIExclusive)
+		snapshot, selected, ok := hub.snapshotFor(w, r, input.RepoPath, input.IncludeOverlay, input.Selector, input.GUIExclusive, protocol.Pipeline)
 		if !ok {
 			return
 		}
@@ -654,7 +694,7 @@ func (hub *Hub) serveCodex(w http.ResponseWriter, r *http.Request) {
 		titleHint = titleHint[:lineEnd]
 	}
 	session.setHints(input.RepoPath, titleHint)
-	snapshot, nodeID, ok := hub.snapshotFor(w, r, input.RepoPath, false, input.Selector, false)
+	snapshot, nodeID, ok := hub.snapshotFor(w, r, input.RepoPath, false, input.Selector, false, protocol.RemoteCodex)
 	if !ok {
 		return
 	}
@@ -719,7 +759,7 @@ func (hub *Hub) serveAgent(w http.ResponseWriter, r *http.Request) {
 		titleHint = titleHint[:end]
 	}
 	session.setHints(input.RepoPath, titleHint)
-	snapshot, nodeID, ok := hub.snapshotFor(w, r, input.RepoPath, input.IncludeOverlay, input.Selector, false)
+	snapshot, nodeID, ok := hub.snapshotFor(w, r, input.RepoPath, input.IncludeOverlay, input.Selector, false, protocol.RemoteAgent)
 	if !ok {
 		return
 	}
@@ -826,7 +866,7 @@ func (hub *Hub) selectJobNode(selector protocol.ScheduleSelector, gui bool) (pro
 	return selectNode(nodes, selector, gui || requiresGUI(nodes, selector))
 }
 
-func (hub *Hub) snapshotFor(w http.ResponseWriter, r *http.Request, path string, overlay bool, selector protocol.ScheduleSelector, gui bool) (*protocol.SyncPayload, string, bool) {
+func (hub *Hub) snapshotFor(w http.ResponseWriter, r *http.Request, path string, overlay bool, selector protocol.ScheduleSelector, gui bool, kind string) (*protocol.SyncPayload, string, bool) {
 	if strings.TrimSpace(path) == "" {
 		writeError(w, http.StatusBadRequest, "repo_path is required")
 		return nil, "", false
@@ -841,6 +881,11 @@ func (hub *Hub) snapshotFor(w http.ResponseWriter, r *http.Request, path string,
 	snapshot, err := gitsync.PrepareSnapshotContext(ctx, path, overlay)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
+		return nil, "", false
+	}
+	node, err = hub.selectSnapshotNode(selector, gui, snapshot, kind)
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
 		return nil, "", false
 	}
 	snapshot, status, err := hub.snapshotForNode(ctx, path, snapshot, node.NodeID)
@@ -873,6 +918,7 @@ func (hub *Hub) snapshotForNode(ctx context.Context, path string, base *protocol
 			return nil, http.StatusBadRequest, err
 		}
 	}
+	hub.recordProbe(nodeID, snapshot.RepoID, snapshot.HEAD, response.HasHEAD, len(snapshot.Bundle))
 	estimate := len(snapshot.Bundle) + len(snapshot.DiffPatch)*4/3
 	for _, file := range snapshot.Untracked {
 		estimate += len(file.Data)*4/3 + len(file.Path) + 32

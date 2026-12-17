@@ -18,10 +18,10 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"banyan/internal/bridge"
 	"banyan/internal/config"
 	"banyan/internal/sshconn"
 	"banyan/internal/sshhost"
-	"banyan/internal/tlsutil"
 	"golang.org/x/term"
 )
 
@@ -167,7 +167,7 @@ func runSSH(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	if cfg.Token == "" {
 		return errors.New("ssh requires a hub bearer token")
 	}
-	client, err := tlsutil.HTTPClient(150*time.Second, cfg.TLSCA, true)
+	client, err := bridge.HTTPClient(cfg, 150*time.Second, true)
 	if err != nil {
 		return err
 	}

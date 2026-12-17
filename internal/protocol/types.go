@@ -86,6 +86,12 @@ const (
 )
 
 type NodeInfo struct {
+	Network   NetworkMetrics `json:"network,omitempty,omitzero"`
+	Draining  bool           `json:"draining,omitempty"`
+	Drained   bool           `json:"drained,omitempty"`
+	NodeDrain bool           `json:"node_drain,omitempty"`
+	Negotiation
+	TransportStats          *TransportStats   `json:"transport_stats,omitempty"`
 	NodeID                  string            `json:"node_id"`
 	Name                    string            `json:"name"`
 	RemoteAddr              string            `json:"remote_addr,omitempty"`
@@ -384,14 +390,16 @@ type PluginSummary struct {
 }
 
 type NodeMetrics struct {
-	CPUPercent           float64 `json:"cpu_percent"`
-	MemTotalMB           uint64  `json:"mem_total_mb"`
-	MemUsedMB            uint64  `json:"mem_used_mb"`
-	MemFreeMB            uint64  `json:"mem_free_mb"`
-	ActiveJobs           int     `json:"active_jobs"`
-	GUIBusy              bool    `json:"gui_busy"`
-	InteractiveDesktopOK bool    `json:"interactive_desktop_ok"`
-	DesktopWarning       string  `json:"desktop_warning,omitempty"`
+	RTTMillis            float64         `json:"rtt_ms,omitempty"`
+	TransportStats       *TransportStats `json:"transport_stats,omitempty"`
+	CPUPercent           float64         `json:"cpu_percent"`
+	MemTotalMB           uint64          `json:"mem_total_mb"`
+	MemUsedMB            uint64          `json:"mem_used_mb"`
+	MemFreeMB            uint64          `json:"mem_free_mb"`
+	ActiveJobs           int             `json:"active_jobs"`
+	GUIBusy              bool            `json:"gui_busy"`
+	InteractiveDesktopOK bool            `json:"interactive_desktop_ok"`
+	DesktopWarning       string          `json:"desktop_warning,omitempty"`
 }
 
 const (
@@ -401,6 +409,8 @@ const (
 )
 
 type ScheduleSelector struct {
+	InputBytes    uint64   `json:"estimated_input_bytes,omitempty"`
+	OutputBytes   uint64   `json:"estimated_output_bytes,omitempty"`
 	TargetNode    string   `json:"target_node,omitempty"`
 	OS            string   `json:"os,omitempty"`
 	RequireCaps   []string `json:"require_caps,omitempty"`
@@ -960,6 +970,7 @@ type JobAck struct {
 }
 
 type PauseState struct {
+	Negotiation
 	GlobalPaused bool     `json:"global_paused"`
 	NodePaused   bool     `json:"node_paused"`
 	CancelJobs   []string `json:"cancel_jobs,omitempty"`

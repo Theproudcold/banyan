@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"banyan/internal/bridge"
+	"banyan/internal/config"
 	"banyan/internal/hub"
 	"banyan/internal/logclean"
 	"banyan/internal/protocol"
@@ -114,6 +116,25 @@ func NewWithTLS(address, token, tlsCA string) (*API, error) {
 }
 
 func (a *API) Address() string { return a.base.String() }
+
+func NewWithConfig(cfg config.Config) (*API, error) {
+	api, err := NewWithTLS(cfg.HubURL, cfg.Token, cfg.TLSCA)
+	if err != nil {
+		return nil, err
+	}
+	return api, bridge.Configure(api.http, cfg)
+}
+
+func (a *API) Maintenance(ctx context.Context, node, action string) error {
+	_, err := a.request(ctx, "POST", "api/maintenance", nil, map[string]string{"action": action, "node_id": node}, nil, false)
+	return err
+}
+
+func (a *API) Invite(ctx context.Context, address, scope, target string, mobile bool) (hub.InviteResult, error) {
+	var result hub.InviteResult
+	_, err := a.request(ctx, "POST", "api/invites", nil, map[string]any{"scope": scope, "target": target, "hub": address, "mobile": mobile}, &result, false)
+	return result, err
+}
 
 type HTTPError struct {
 	Status  int

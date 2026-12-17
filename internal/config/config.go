@@ -32,6 +32,13 @@ type Config struct {
 	TLSCert            string            `json:"tls_cert,omitempty"`
 	TLSKey             string            `json:"tls_key,omitempty"`
 	TLSCA              string            `json:"tls_ca,omitempty"`
+	BridgeAddr         string            `json:"bridge_addr,omitempty"`
+	BridgeRegions      []BridgeRegion    `json:"bridge_regions,omitempty"`
+	MobileURL          string            `json:"mobile_url,omitempty"`
+	MobileCert         string            `json:"mobile_cert,omitempty"`
+	MobileKey          string            `json:"mobile_key,omitempty"`
+	BridgeCA           string            `json:"bridge_ca,omitempty"`
+	HubPin             string            `json:"hub_pin,omitempty"`
 
 	JobRetentionDays      int   `json:"job_retention_days,omitempty"`
 	MaxStoredJobs         int   `json:"max_stored_jobs,omitempty"`

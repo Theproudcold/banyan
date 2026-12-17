@@ -120,6 +120,18 @@ func (conn *StdioConn) readMagic() error {
 }
 
 func (conn *StdioConn) ReadText() ([]byte, error) {
+	return conn.readMessage(nil)
+}
+
+func (conn *StdioConn) ReadPacket() ([]byte, bool, error) {
+	var isBinary bool
+	data, err := conn.readMessage(&isBinary)
+	return data, isBinary, err
+}
+
+const binaryFlag uint32 = 1 << 31
+
+func (conn *StdioConn) readMessage(isBinary *bool) ([]byte, error) {
 	if err := conn.ready(&conn.readDeadline); err != nil {
 		return nil, err
 	}
@@ -128,6 +140,10 @@ func (conn *StdioConn) ReadText() ([]byte, error) {
 		return nil, conn.ioError(&conn.readDeadline, err)
 	}
 	length := binary.BigEndian.Uint32(header[:])
+	if isBinary != nil {
+		*isBinary = length&binaryFlag != 0
+		length &^= binaryFlag
+	}
 	if length > MaxMessageSize {
 		_ = conn.Close()
 		return nil, errors.New("stdio frame exceeds maximum message size")
@@ -139,7 +155,7 @@ func (conn *StdioConn) ReadText() ([]byte, error) {
 		}
 		return nil, conn.ioError(&conn.readDeadline, err)
 	}
-	if !utf8.Valid(payload) {
+	if (isBinary == nil || !*isBinary) && !utf8.Valid(payload) {
 		_ = conn.Close()
 		return nil, errors.New("stdio frame contains invalid UTF-8")
 	}
@@ -150,7 +166,15 @@ func (conn *StdioConn) ReadText() ([]byte, error) {
 }
 
 func (conn *StdioConn) WriteText(payload []byte) error {
-	if len(payload) > MaxMessageSize || !utf8.Valid(payload) {
+	return conn.writePacket(payload, 0)
+}
+
+func (conn *StdioConn) WriteBinary(payload []byte) error {
+	return conn.writePacket(payload, binaryFlag)
+}
+
+func (conn *StdioConn) writePacket(payload []byte, flag uint32) error {
+	if len(payload) > MaxMessageSize || flag == 0 && !utf8.Valid(payload) {
 		return errors.New("invalid stdio text payload")
 	}
 	conn.writeMu.Lock()
@@ -159,7 +183,7 @@ func (conn *StdioConn) WriteText(payload []byte) error {
 		return err
 	}
 	var header [4]byte
-	binary.BigEndian.PutUint32(header[:], uint32(len(payload)))
+	binary.BigEndian.PutUint32(header[:], flag|uint32(len(payload)))
 	err := conn.write(header[:])
 	if err == nil && len(payload) != 0 {
 		err = conn.write(payload)

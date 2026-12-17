@@ -1147,9 +1147,11 @@ func TestPairingDialogLayout(t *testing.T) {
 			}
 			track, hasTrack := tester.AccessByRole(native.RoleRadioGroup, "加入方式")
 			linuxTab, hasLinuxTab := tester.AccessByRole(native.RoleRadio, "Linux 命令行加入")
-			if !hasTrack || !hasLinuxTab || track.Bounds.X != title.X ||
-				track.Bounds.X+track.Bounds.W-(linuxTab.Bounds.X+linuxTab.Bounds.W) > 4 || track.Bounds.W >= preview.W {
-				t.Fatalf("segmented track should hug both segments: track=%+v, last segment=%+v", track.Bounds, linuxTab.Bounds)
+			inviteTab, hasInvite := tester.AccessByRole(native.RoleRadio, "安全邀请")
+			if !hasTrack || !hasLinuxTab || !hasInvite || track.Bounds.X != title.X ||
+				inviteTab.Bounds.X < linuxTab.Bounds.X+linuxTab.Bounds.W ||
+				track.Bounds.X+track.Bounds.W-(inviteTab.Bounds.X+inviteTab.Bounds.W) > 4 || track.Bounds.W >= preview.W {
+				t.Fatalf("segmented track should fit all three join methods: track=%+v, last segment=%+v", track.Bounds, inviteTab.Bounds)
 			}
 			copyCommand, ok := tester.AccessByRole(native.RoleButton, "复制加入命令")
 			button := copyCommand.Bounds

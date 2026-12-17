@@ -38,20 +38,24 @@ func selectValue(c *native.Context, title, current string, choices []choice, dis
 }
 
 func acceptingTasks(node state.Node) bool {
-	return node.Online && !node.Paused && (node.MaxConcurrentJobs <= 0 || node.Metrics.ActiveJobs < node.MaxConcurrentJobs)
+	return node.Online && !node.Paused && !node.Draining && (node.MaxConcurrentJobs <= 0 || node.Metrics.ActiveJobs < node.MaxConcurrentJobs)
+}
+
+func canDispatchTo(snap state.AppSnapshot, id string) bool {
+	return !snap.GlobalDrain && snap.Access.Scope != "viewer" && (snap.Access.Scope != "operator" || snap.Access.Target == "*" || snap.Access.Target == id)
 }
 
 func deviceChoices(snap state.AppSnapshot, label, selected string, onlineOnly bool) []choice {
 	result := []choice{{"", label}}
 	names := map[string]int{label: 1}
 	for _, node := range snap.Nodes {
-		if !onlineOnly || acceptingTasks(node) {
+		if !onlineOnly || (acceptingTasks(node) && canDispatchTo(snap, node.ID)) {
 			names[cmp.Or(node.Name, node.ID)]++
 		}
 	}
 	found := selected == ""
 	for _, node := range snap.Nodes {
-		if onlineOnly && !acceptingTasks(node) {
+		if onlineOnly && (!acceptingTasks(node) || !canDispatchTo(snap, node.ID)) {
 			continue
 		}
 		name := cmp.Or(node.Name, node.ID)

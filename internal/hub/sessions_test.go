@@ -28,7 +28,7 @@ func openSessionTestHub(t *testing.T, dataDir string, clock *time.Time) (*Hub, *
 		t.Fatal(err)
 	}
 	t.Cleanup(hub.Close)
-	worker := &peer{out: make(chan protocol.Envelope, 64)}
+	worker := &peer{out: make(captureQueue, 64)}
 	hub.nodes["runner"] = protocol.NodeInfo{
 		NodeID: "runner", Role: protocol.Runner, Online: true,
 		Plugins: []protocol.PluginSummary{{Name: "test-plugin"}},
@@ -336,7 +336,7 @@ func TestCancelSession(t *testing.T) {
 	var activeIDs []string
 	for _, status := range []string{protocol.Dispatched, protocol.Running, protocol.Cancelling, protocol.Succeeded} {
 		job := submitSessionJob(t, hub, "/api/jobs/run", `{"command":"fixture"}`, headers)
-		<-worker.out // consume dispatch before checking the cancellation messages
+		<-worker.out.(captureQueue) // consume dispatch before checking the cancellation messages
 		job.Status = status
 		if err := hub.store.Save(job); err != nil {
 			t.Fatal(err)
@@ -346,7 +346,7 @@ func TestCancelSession(t *testing.T) {
 		}
 	}
 	other := submitSessionJob(t, hub, "/api/jobs/run", `{"command":"fixture"}`, nil)
-	<-worker.out
+	<-worker.out.(captureQueue)
 	var result protocol.CancelSessionResponse
 	sessionRequest(t, hub, http.MethodPost, "/api/sessions/topic/cancel", "", nil, 200, &result)
 	if result.SessionID != "topic" || len(result.Cancelled) != len(activeIDs) {
@@ -354,7 +354,7 @@ func TestCancelSession(t *testing.T) {
 	}
 	for _, job := range result.Cancelled {
 		select {
-		case message := <-worker.out:
+		case message := <-worker.out.(captureQueue):
 			if job.Status != protocol.Cancelling || !slices.Contains(activeIDs, job.JobID) ||
 				message.Type != protocol.CancelJob || message.RequestID != job.JobID {
 				t.Fatalf("unexpected cancellation: %+v, %+v", job, message)
@@ -366,7 +366,7 @@ func TestCancelSession(t *testing.T) {
 	untouched, _ := hub.store.Get(other.JobID)
 	var repeat protocol.CancelSessionResponse
 	sessionRequest(t, hub, http.MethodPost, "/api/sessions/topic/cancel", "", nil, 200, &repeat)
-	if len(worker.out) != 0 || len(repeat.Cancelled) != 0 || untouched.Status != protocol.Dispatched {
+	if len(worker.out.(captureQueue)) != 0 || len(repeat.Cancelled) != 0 || untouched.Status != protocol.Dispatched {
 		t.Fatalf("cancellation affected unrelated or already cancelling jobs: %+v", repeat)
 	}
 	sessionRequest(t, hub, http.MethodPost, "/api/sessions/missing/cancel", "", nil, 404, nil)

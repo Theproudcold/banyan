@@ -158,6 +158,8 @@
       <button id="open-tokens" type="button" aria-haspopup="dialog">节点令牌</button>
       <button id="open-ssh-settings" type="button" aria-haspopup="dialog">默认下载镜像</button>
       <button class="danger" id="pause-all" type="button">全部暂停</button>
+      <button id="drain-all" type="button">全局维护</button>
+      <button id="stop-all" class="danger" type="button">紧急停止</button>
     </div>
   </div>
 </dialog>
@@ -402,6 +404,25 @@
 <dialog class="modal" id="token-modal" aria-labelledby="token-title">
   <div class="modal-sheet">
     <div class="dialog-head"><h2 id="token-title">节点令牌</h2><button type="button" class="quiet icon-only" data-close-panel aria-label="关闭节点令牌" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <details>
+      <summary>创建安全邀请 · 链接与二维码</summary>
+      <p id="host-fingerprint" class="mono panel-note"></p>
+      <form id="invite-form" autocomplete="off">
+        <label class="field">接入方式<select id="invite-type"><option value="device">桌面或命令行</option><option value="mobile" id="invite-mobile">手机浏览器</option></select></label>
+        <label class="field" id="invite-hub-field">直连地址<input id="invite-hub" type="url" required></label>
+        <p id="invite-phone-origin" class="muted" hidden></p>
+        <label class="field">权限<select id="invite-role"><option value="worker">副机执行</option><option value="viewer">只读查看</option><option value="operator">操作指定节点</option><option value="admin">完整管理</option></select></label>
+        <label class="field" id="invite-node-field" hidden>可执行命令的节点 ID（* 为全部）<input id="invite-node"></label>
+        <button type="submit" data-write>生成一次性邀请</button>
+      </form>
+      <section id="invite-result" hidden>
+        <img id="invite-qr" width="256" height="256" alt="邀请二维码">
+        <p id="invite-time"></p>
+        <button type="button" id="copy-invite"><span>复制邀请链接</span></button>
+        <a id="download-invite" download="banyan-invite.png">保存二维码</a>
+        <p class="muted" role="status" id="invite-feedback"></p>
+      </section>
+    </details>
     <form id="token-form" autocomplete="off">
       <label class="field">节点 ID<input name="node_id" required spellcheck="false"></label>
       <div class="modal-foot"><button class="primary" id="token-issue" type="submit" data-write>签发 / 轮换令牌</button></div>

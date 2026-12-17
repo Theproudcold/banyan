@@ -7,8 +7,9 @@
   const tokenPath = '/api/tokens';
   const ps = value => "'" + value.replace(/['‘’‚‛]/g, quote => quote + quote) + "'";
   const sh = value => "'" + value.replaceAll("'", "'\"'\"'") + "'";
-  async function setPause(paused, nodeID) {
+  async function setPause(paused, nodeID, action) {
     if (!status || pausePending) return;
+    if (action === 'stop' && !window.confirm('暂停' + (nodeID || '整个集群') + '并取消所有未完成的任务？')) return;
     const scope = session;
     const source = document.activeElement;
     pausePending = true;
@@ -18,8 +19,8 @@
     by('pause-all').disabled = true;
     for (const control of document.querySelectorAll('[data-pause-node], #resume-all')) control.disabled = true;
     try {
-      const nextStatus = await api('/api/kill-switch', {
-        method: 'POST', body: JSON.stringify({paused, ...(nodeID ? {node_id: nodeID} : {})})
+      const nextStatus = await api(action ? '/api/maintenance' : '/api/kill-switch', {
+        method: 'POST', body: JSON.stringify({...(action ? {action} : {paused}), ...(nodeID ? {node_id: nodeID} : {})})
       });
       if (!scope.signal.aborted) status = nextStatus;
     } catch (error) {
@@ -108,8 +109,14 @@
     by('saved').title = '原始 ' + size(stats.total_raw_bytes) + ' / 返回 ' + size(stats.total_returned_bytes);
     const cluster = by('cluster-state');
     const paused = status.global_paused;
-    cluster.className = 'cluster-state ' + (paused ? 'warn' : 'ok');
-    cluster.replaceChildren(dot(), paused ? '已全局暂停' : '正常接单');
+    cluster.className = 'cluster-state ' + (paused || status.global_drain ? 'warn' : 'ok');
+    cluster.replaceChildren(dot(), paused ? '已全局暂停' : status.global_drain ? (status.drained ? '全局已排空' : '全局排空中') : '正常接单');
+    by('drain-all').textContent = status.global_drain ? '退出全局维护' : '全局维护';
+    if (status.bridge_regions?.length) {
+      const regions = status.bridge_regions;
+      cluster.append(' · 中继 ' + regions.filter(r => r.ready).length + '/' + regions.length);
+      cluster.title = regions.map(r => r.name + (r.ready ? ' · ' + r.handshake_ms + ' ms' : ' · 离线') + (r.mobile_ready ? ' · 手机就绪' : '')).join('\n');
+    } else cluster.title = '';
     const toggle = by('pause-all');
     toggle.textContent = paused ? '恢复分派' : '全部暂停';
     toggle.className = paused ? 'primary' : 'danger';
@@ -167,7 +174,7 @@
     const search = [id, name, node.remote_addr, node.os, systemName(node.os), node.arch, node.role, host && sshTarget(host),
       ...capabilities, ...(node.capabilities || [])].join(' ').toLowerCase();
     return {node, id, name, host, capabilities, active, search, all: true, paused, running,
-      offline: !node.online, idle: node.online && !paused && !running};
+      offline: !node.online, idle: node.online && !paused && !node.draining && !running};
   }
 
   function machineArt(node) {
@@ -214,7 +221,7 @@
     info.append(icon('cube'), make('span', copy));
     info.title = copy;
     const foot = make('div', undefined, 'device-foot');
-    const state = offline ? '离线' : running ? '运行中' : paused ? '已暂停' : '空闲';
+    const state = offline ? '离线' : node.draining ? (node.drained ? '可维护' : '排空中') : running ? '运行中' : paused ? '已暂停' : '空闲';
     const label = make('span', undefined, offline ? 'muted' : paused && !running ? 'warn' : 'ok');
     label.append(running ? icon('activity') : paused ? icon('pause') : dot(), state);
     let action;
@@ -257,7 +264,7 @@
   }
   function nodeDetail(node, host) {
     const {node_id: id, online, paused, metrics = {}} = node;
-    const stopped = paused || status.global_paused;
+    const stopped = paused || status.global_paused || node.draining;
     const card = make('article', undefined, 'node');
     const head = make('div', undefined, 'node-head');
     const thumb = make('span', undefined, 'node-thumb');
@@ -267,7 +274,7 @@
     identity.append(make('h3', name));
     appendNodeIdentity(identity, name, id, node.remote_addr);
     identity.append(make('p', [systemName(node.os), node.arch].filter(Boolean).join(' / ') || '系统未知', 'muted'));
-    head.append(thumb, identity, badge(!online ? '离线' : stopped ? '已暂停' : '在线', !online ? '' : stopped ? 'warn' : 'ok', true, online && !stopped));
+    head.append(thumb, identity, badge(!online ? '离线' : node.draining ? (node.drained ? '可维护' : '排空中') : stopped ? '已暂停' : '在线', !online ? '' : stopped ? 'warn' : 'ok', true, online && !stopped));
 
     const meters = make('div', undefined, 'meters');
     const cpu = metrics.cpu_percent == null ? '—' : percent(metrics.cpu_percent).toFixed(1) + '%';
@@ -297,6 +304,10 @@
       if (devices?.adb_authorized > 0) labels.append(badge('ADB · ' + devices.adb_authorized + ' 台', 'ok'));
     }
     deviceInfo.append(labels);
+    const net = node.network;
+    if (net?.path) deviceInfo.append(make('p', [net.path, net.region, net.rtt_ms ? 'RTT ' + net.rtt_ms.toFixed(1) + ' ms' : '',
+      net.to_worker_bps ? '下行 ' + size(net.to_worker_bps) + '/s' : '', net.to_hub_bps ? '上行 ' + size(net.to_hub_bps) + '/s' : '',
+      '10 分钟重连 ' + (net.reconnects_10m || 0) + ' 次', net.cache_probes ? 'Git 命中 ' + (net.cache_hits || 0) + '/' + net.cache_probes : ''].filter(Boolean).join(' · '), 'muted'));
     if (online && !ready && metrics.desktop_warning) {
       deviceInfo.append(make('p', metrics.desktop_warning, 'desktop-note'));
     }
@@ -321,6 +332,8 @@
       actions.append(refresh);
     }
     actions.append(toggle);
+    actions.append(button(node.node_drain ? '退出维护' : '进入维护', () => void setPause(null, id, node.node_drain ? 'resume' : 'drain'), 'quiet'));
+    actions.append(button('紧急停止', () => void setPause(null, id, 'stop'), 'danger'));
     const active = make('small', (metrics.active_jobs || 0) + ' 个任务运行中', 'numeric');
     foot.append(active, actions);
     card.append(head, meters, deviceInfo);
@@ -350,6 +363,8 @@
   function tokenRow(info) {
     const row = make('article', undefined, 'panel-record');
     const configured = info.source === 'config';
+    if (info.scope) row.append(metaLine(info.scope, info.target || '', info.device_pin?.slice(0, 16) || ''));
+    if (info.mobile_until) row.append(metaLine('手机会话', '有效期至 ' + localTime(new Date(info.mobile_until * 1000).toISOString())));
     row.append(make('strong', info.node_id, 'mono'), metaLine(configured ? '来自配置文件' : '动态签发',
       '创建时间 ' + localTime(info.created_at)));
     if (info.source === 'store') {
@@ -360,7 +375,48 @@
     }
     return row;
   }
+  let inviteURL, inviteLink, inviteExpiry;
+  function clearInvite() {
+    clearTimeout(inviteExpiry);
+    if (inviteURL) URL.revokeObjectURL(inviteURL);
+    inviteURL = inviteLink = '';
+    by('invite-qr').removeAttribute('src');
+    by('download-invite').removeAttribute('href');
+    by('invite-result').hidden = true;
+    by('invite-feedback').textContent = '';
+    resetCopy(by('copy-invite'));
+  }
+  function updateInviteType(event) {
+    clearInvite();
+    const mobile = by('invite-type').value === 'mobile';
+    by('invite-hub-field').hidden = by('invite-hub').disabled = mobile;
+    by('invite-phone-origin').hidden = !mobile;
+    by('invite-phone-origin').textContent = status?.mobile_url || '';
+    const role = by('invite-role');
+    role.options[0].disabled = mobile;
+    if (mobile && (event?.target === by('invite-type') || role.value === 'worker')) role.value = 'viewer';
+    by('invite-node-field').hidden = role.value !== 'operator';
+  }
+  function issueInvite() {
+    const visit = tokenVisit;
+    return runPanelAction(tokenModal, by('token-error'), async signal => {
+      clearInvite();
+      const scope = by('invite-role').value;
+      const target = scope === 'operator' ? by('invite-node').value.trim() : '';
+      const mobile = by('invite-type').value === 'mobile';
+      const value = await api('/api/invites', {...postJSON({scope, target, mobile, hub: by('invite-hub').value.trim()}), signal});
+      if (signal.aborted || tokenVisit !== visit || !tokenModal.open) return;
+      inviteLink = value.link;
+      const raw = Uint8Array.from(atob(value.qr_png), c => c.charCodeAt(0));
+      inviteURL = URL.createObjectURL(new Blob([raw], {type: 'image/png'}));
+      by('invite-qr').src = by('download-invite').href = inviteURL;
+      by('invite-time').textContent = scope + (target ? ' · ' + target : '') + ' · 有效期至 ' + localTime(value.expires_at);
+      by('invite-result').hidden = false;
+      inviteExpiry = setTimeout(clearInvite, Math.max(0, Date.parse(value.expires_at) - Date.now()));
+    });
+  }
   function clearIssuedToken() {
+    clearInvite();
     by('token-issued').hidden = true;
     by('token-value').replaceChildren();
     delete by('token-value').dataset.nodeId;

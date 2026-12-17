@@ -373,7 +373,7 @@ func (s *AppStore) SaveTLSCA(path string) {
 			return nil
 		}
 		if s.api != nil {
-			api, err := client.NewWithTLS(core.HubURL, core.Token, core.TLSCA)
+			api, err := client.NewWithConfig(core)
 			if err != nil {
 				return err
 			}

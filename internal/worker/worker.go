@@ -17,11 +17,13 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"banyan/internal/bridge"
 	"banyan/internal/config"
 	"banyan/internal/gitsync"
 	"banyan/internal/logclean"
@@ -34,13 +36,13 @@ import (
 )
 
 const (
-	initialBackoff      = time.Second
-	maxBackoff          = 15 * time.Second
-	handshakeTimeout    = 10 * time.Second
-	sessionWriteTimeout = 60 * time.Second
+	initialBackoff   = time.Second
+	maxBackoff       = 15 * time.Second
+	handshakeTimeout = 10 * time.Second
 )
 
 type Worker struct {
+	resumeCache       transport.ResumeCache
 	cfg               config.Config
 	configSaver       func(config.Config) error
 	configUpdate      sync.Mutex
@@ -68,6 +70,8 @@ type Worker struct {
 	wake         chan struct{}
 	logCh        chan protocol.JobLogPayload
 	logConnected atomic.Bool
+	logDrops     atomic.Uint64
+	connection   atomic.Pointer[ConnectionStatus]
 	jobs         sync.WaitGroup
 }
 
@@ -265,15 +269,34 @@ func (worker *Worker) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		target, _, _ := strings.Cut(worker.url, "?")
 		worker.logf("dialing %q", target)
+		last := worker.ConnectionStatus()
+		if last.LastReason != "" {
+			last.Retries++
+		}
+		last.NextRetry = time.Time{}
+		worker.connection.Store(&last)
+		started := time.Now()
 		registered, err := worker.session(ctx)
 		if ctx.Err() != nil {
 			break
 		}
-		if registered {
+		if registered && time.Since(started) >= maxBackoff {
 			backoff = initialBackoff
 		}
-		worker.logf("%v, retrying in %s", err, backoff)
-		timer := time.NewTimer(backoff)
+		reason, delay := reconnectPolicy(err, backoff)
+		status := ConnectionStatus{LastReason: reason, Retries: last.Retries}
+		if delay == 0 {
+			status.Stopped = true
+			worker.connection.Store(&status)
+			worker.logf("%v, %s, automatic reconnect stopped", err, reason)
+			// Keep the supervisor alive until explicitly restarted with new credentials.
+			<-ctx.Done()
+			break
+		}
+		status.NextRetry = time.Now().Add(delay)
+		worker.connection.Store(&status)
+		worker.logf("%v, %s, retrying in %s", err, reason, delay)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -385,7 +408,19 @@ func (worker *Worker) session(ctx context.Context) (bool, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	headers := make(http.Header)
 	headers.Set("Authorization", "Bearer "+worker.runtimeConfig().cfg.Token)
-	conn, err := ws.DialWithTLS(dialCtx, worker.url, headers, worker.tlsConfig)
+	cfg := worker.runtimeConfig().cfg
+	var conn *ws.Conn
+	var err error
+	if cfg.HubPin != "" {
+		raw, e := bridge.Dial(dialCtx, cfg)
+		if e != nil {
+			cancel()
+			return false, e
+		}
+		conn, err = ws.DialSecure(dialCtx, raw, headers)
+	} else {
+		conn, err = ws.DialWithTLS(dialCtx, worker.url, headers, worker.tlsConfig)
+	}
 	cancel()
 	if err != nil {
 		return false, fmt.Errorf("dial hub: %w", err)
@@ -399,7 +434,10 @@ func (worker *Worker) runSession(ctx context.Context, conn transport.Conn) (bool
 	defer stop()
 
 	info := worker.sampleRegistration()
-	if err := worker.send(conn, protocol.Register, "", info); err != nil {
+	if transport.SupportsBinary(conn) {
+		info.Negotiation = protocol.Offer()
+	}
+	if err := worker.register(conn, info); err != nil {
 		return false, fmt.Errorf("send registration: %w", err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(handshakeTimeout))
@@ -411,7 +449,14 @@ func (worker *Worker) runSession(ctx context.Context, conn transport.Conn) (bool
 	if ack.Type != protocol.RegisterAck || json.Unmarshal(ack.Payload, &state) != nil {
 		return false, fmt.Errorf("invalid registration acknowledgement (type %q)", ack.Type)
 	}
+	selected, err := state.Negotiation.Select(transport.SupportsBinary(conn))
+	if err != nil || selected.ProtocolVersion != state.ProtocolVersion || selected.ChunkSize != state.ChunkSize {
+		return false, protocol.ErrVersion
+	}
 	worker.applyPause(state)
+	connected := worker.ConnectionStatus()
+	connected.Connected = true
+	worker.connection.Store(&connected)
 	signalDiscovery(worker.discovery.probeNow)
 	worker.logConnected.Store(true)
 	defer worker.logConnected.Store(false)
@@ -423,12 +468,25 @@ func (worker *Worker) runSession(ctx context.Context, conn transport.Conn) (bool
 	incoming := make(chan protocol.Envelope)
 	readFailure := make(chan error, 1)
 	done := make(chan struct{})
-	defer close(done)
-	go func() {
+	link := transport.NewLink(conn, selected, &worker.resumeCache, info.NodeID)
+	var loops sync.WaitGroup
+	defer func() { close(done); _ = conn.Close(); loops.Wait() }()
+	loops.Go(func() {
+		defer conn.Close()
+		if err := link.WriteLoop(done, nil); err != nil && ctx.Err() == nil {
+			worker.logf("transport writer: %v", err)
+		}
+	})
+	loops.Go(func() {
 		defer close(incoming)
+		reader := transport.Reader{Link: link}
+		defer reader.Release()
 		for {
 			_ = conn.SetReadDeadline(time.Now().Add(max(45*time.Second, worker.interval*3)))
-			envelope, err := worker.read(conn)
+			envelope, err := reader.Read()
+			if err == nil && envelope.NodeID != info.NodeID {
+				err = errors.New("received message addressed to a different node")
+			}
 			if err != nil {
 				readFailure <- err
 				return
@@ -439,12 +497,18 @@ func (worker *Worker) runSession(ctx context.Context, conn transport.Conn) (bool
 				return
 			}
 		}
-	}()
+	})
+	return worker.runRegistered(ctx, rpcCtx, link, info.CapabilityRev, replies, incoming, readFailure)
+}
 
+func (worker *Worker) runRegistered(ctx, rpcCtx context.Context, conn *transport.Link, sentRev uint64, replies chan rpcReply, incoming <-chan protocol.Envelope, readFailure <-chan error) (bool, error) {
 	heartbeats := time.NewTicker(worker.interval)
 	defer heartbeats.Stop()
-	sentRev := info.CapabilityRev
-	if err := worker.flush(conn); err != nil {
+	sent := make(map[string]bool)
+	var heartbeat time.Time
+	var sequence string
+	var latency float64
+	if err := worker.flush(conn, sent); err != nil {
 		return true, fmt.Errorf("send pending results: %w", err)
 	}
 	for {
@@ -452,14 +516,23 @@ func (worker *Worker) runSession(ctx context.Context, conn transport.Conn) (bool
 		case <-ctx.Done():
 			return true, ctx.Err()
 		case <-heartbeats.C:
-			if err := worker.send(conn, protocol.Heartbeat, "", worker.sample()); err != nil {
+			sample := worker.sample()
+			sample.RTTMillis = latency
+			if heartbeat.IsZero() || time.Since(heartbeat) > 10*time.Second {
+				heartbeat = time.Now()
+				sequence = strconv.FormatInt(heartbeat.UnixNano(), 36)
+			}
+			stats := conn.Stats()
+			stats.Drops += worker.logDrops.Load()
+			sample.TransportStats = &stats
+			if err := worker.send(conn, protocol.Heartbeat, sequence, sample); err != nil {
 				return true, fmt.Errorf("send heartbeat: %w", err)
 			}
-			if err := worker.flush(conn); err != nil {
+			if err := worker.flush(conn, sent); err != nil {
 				return true, fmt.Errorf("send job results: %w", err)
 			}
 		case <-worker.wake:
-			if err := worker.flush(conn); err != nil {
+			if err := worker.flush(conn, sent); err != nil {
 				return true, fmt.Errorf("send job results: %w", err)
 			}
 		case <-worker.discovery.changed:
@@ -482,8 +555,22 @@ func (worker *Worker) runSession(ctx context.Context, conn transport.Conn) (bool
 			if !ok {
 				return true, fmt.Errorf("read hub frame: %w", <-readFailure)
 			}
+			if envelope.Type == protocol.Heartbeat && !heartbeat.IsZero() && envelope.RequestID == sequence {
+				ms := float64(time.Since(heartbeat)) / float64(time.Millisecond)
+				if latency > 0 {
+					ms = (3*latency + ms) / 4
+				}
+				latency = ms
+				heartbeat = time.Time{}
+			}
 			if err := worker.receive(ctx, rpcCtx, conn, envelope, replies); err != nil {
 				return true, fmt.Errorf("handle hub frame: %w", err)
+			}
+			if envelope.Type == protocol.JobAckMessage {
+				delete(sent, envelope.RequestID)
+				if err := worker.flush(conn, sent); err != nil {
+					return true, fmt.Errorf("send queued results: %w", err)
+				}
 			}
 		}
 	}
@@ -541,8 +628,16 @@ func (worker *Worker) sampleRegistration() protocol.NodeInfo {
 	return info
 }
 
-func (worker *Worker) send(conn transport.Conn, kind protocol.MessageType, id string, payload any) error {
+func (worker *Worker) send(conn *transport.Link, kind protocol.MessageType, id string, payload any) error {
 	envelope, err := protocol.NewEnvelope(kind, id, worker.runtimeConfig().cfg.NodeID, payload)
+	if err != nil {
+		return err
+	}
+	return conn.Send(envelope)
+}
+
+func (worker *Worker) register(conn transport.Conn, info protocol.NodeInfo) error {
+	envelope, err := protocol.NewEnvelope(protocol.Register, "", info.NodeID, info)
 	if err != nil {
 		return err
 	}
@@ -550,13 +645,7 @@ func (worker *Worker) send(conn transport.Conn, kind protocol.MessageType, id st
 	if err != nil {
 		return err
 	}
-	timeout := sessionWriteTimeout
-	if kind == protocol.Register {
-		timeout = handshakeTimeout
-	} else if kind == protocol.JobLogChunk {
-		timeout = 2 * time.Second
-	}
-	_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+	_ = conn.SetWriteDeadline(time.Now().Add(handshakeTimeout))
 	defer conn.SetWriteDeadline(time.Time{})
 	return conn.WriteText(raw)
 }
@@ -573,7 +662,7 @@ func (worker *Worker) read(conn transport.Conn) (protocol.Envelope, error) {
 	return envelope, err
 }
 
-func (worker *Worker) receive(ctx, rpcCtx context.Context, conn transport.Conn, envelope protocol.Envelope, replies chan<- rpcReply) error {
+func (worker *Worker) receive(ctx, rpcCtx context.Context, conn *transport.Link, envelope protocol.Envelope, replies chan<- rpcReply) error {
 	switch envelope.Type {
 	case protocol.DispatchJob, protocol.PluginCall:
 		var request protocol.JobRequest
@@ -609,11 +698,22 @@ func (worker *Worker) receive(ctx, rpcCtx context.Context, conn transport.Conn, 
 	return nil
 }
 
-func (worker *Worker) flush(conn transport.Conn) error {
+func (worker *Worker) flush(conn *transport.Link, sent map[string]bool) error {
+	// Keep space for RPCs and logs even after a long offline interval.
+	const resultWindow = 8
+	if len(sent) >= resultWindow {
+		return nil
+	}
 	worker.mu.Lock()
-	results := make([]protocol.JobResult, 0, len(worker.pending))
+	results := make([]protocol.JobResult, 0, min(resultWindow, len(worker.pending)))
 	for _, result := range worker.pending {
+		if sent[result.JobID] {
+			continue
+		}
 		results = append(results, result)
+		if len(results)+len(sent) >= resultWindow {
+			break
+		}
 	}
 	worker.mu.Unlock()
 	if len(results) > 0 {
@@ -630,6 +730,7 @@ func (worker *Worker) flush(conn transport.Conn) error {
 		if err := worker.send(conn, protocol.JobResultMessage, result.JobID, result); err != nil {
 			return err
 		}
+		sent[result.JobID] = true
 	}
 	return nil
 }
@@ -639,6 +740,7 @@ func (worker *Worker) offerLog(chunk protocol.JobLogPayload) {
 		select {
 		case worker.logCh <- chunk:
 		default:
+			worker.logDrops.Add(1)
 		}
 	}
 }

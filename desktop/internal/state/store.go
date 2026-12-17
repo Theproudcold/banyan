@@ -19,6 +19,7 @@ import (
 
 	"banyan/desktop/internal/client"
 	"banyan/desktop/internal/host"
+	"banyan/internal/bridge"
 	"banyan/internal/config"
 	"banyan/internal/hub"
 	"banyan/internal/protocol"
@@ -88,21 +89,24 @@ func JobCommandSummary(job protocol.JobRecord) string {
 }
 
 type Node struct {
-	ID, Name, OS, Arch, Role string
-	RemoteAddr               string
-	Online, Paused           bool
-	Metrics                  protocol.NodeMetrics
-	MaxConcurrentJobs        int
-	Plugins                  []string
-	Capabilities             []string
-	Agents                   []protocol.AgentStatus
-	Devices                  *protocol.DeviceCapabilities
-	CapabilityRev            uint64
+	MaxConcurrentJobs            int
+	Draining, Drained, NodeDrain bool
+	Network                      protocol.NetworkMetrics
+	ID, Name, OS, Arch, Role     string
+	RemoteAddr                   string
+	Online, Paused               bool
+	Metrics                      protocol.NodeMetrics
+	Plugins                      []string
+	Capabilities                 []string
+	Agents                       []protocol.AgentStatus
+	Devices                      *protocol.DeviceCapabilities
+	CapabilityRev                uint64
 }
 
 func nodeFromInfo(node protocol.NodeInfo) Node {
 	entry := Node{ID: node.NodeID, Name: node.Name, OS: node.OS, Arch: node.Arch, Role: node.Role,
 		RemoteAddr: node.RemoteAddr, Online: node.Online, Paused: node.Paused, Metrics: node.Metrics, MaxConcurrentJobs: node.MaxConcurrentJobs,
+		Network: node.Network, Draining: node.Draining, Drained: node.Drained, NodeDrain: node.NodeDrain,
 		Capabilities: node.Capabilities, Agents: node.Agents, CapabilityRev: node.CapabilityRev}
 	if node.Env != nil {
 		entry.Devices = node.Env.Devices
@@ -114,63 +118,72 @@ func nodeFromInfo(node protocol.NodeInfo) Node {
 }
 
 type AppSnapshot struct {
-	Revision                         uint64
-	Ready, LoadFailed, Busy          bool
-	Prefs                            host.DesktopConfig
-	NodeName, ListenAddr             string
-	Connection                       Connection
-	HubURL, HubName, ConnectionError string
-	TLSCA                            string
-	AuthFailed, WorkerOnly           bool
-	LastSuccess                      time.Time
-	Runtime                          host.LocalRuntimeStatus
-	Nodes                            []Node
-	RefreshingNodes                  map[string]bool
-	NodeConfig                       RemoteNodeConfigState
-	Paused                           bool
-	SavedBytes, ReturnedBytes        uint64
-	TaskViewMode                     string
-	Sessions                         []protocol.SessionSummary
-	SessionsOffset, SessionsTotal    int
-	SessionsError                    string
-	SessionFilter                    client.SessionFilter
-	SelectedSessionID                string
-	SelectedSession                  *protocol.SessionDetail
-	SelectedSessionError             string
-	Jobs                             []Job
-	JobsOffset, JobsTotal            int
-	JobsError                        string
-	Plugins                          []host.PluginState
-	JobFilter                        client.JobFilter
-	SelectedJob                      *protocol.JobRecord
-	SelectedJobID, SelectedJobError  string
-	Submitting                       bool
-	Submission                       Submission
-	Log, Diff                        TextArtifact
-	Image                            ImageArtifact
-	Doctor                           host.DoctorReport
-	DoctorBusy                       bool
-	MCP                              map[host.MCPClient]MCPState
-	MCPChannel                       MCPChannelState
-	Settings                         host.CoreSettings
-	RuntimeConfigRevision            uint64
-	HubTest                          Notice
-	Discovering                      bool
-	Discovered                       []hub.DiscoveredHub
-	DiscoveryError                   string
-	Pair                             hub.PairCode
-	SSHHosts                         []sshhost.HostView
-	SSHSettings                      sshhost.Settings
-	SSHConfigEntries                 []sshconn.SSHConfigEntry
-	SSHConfigError                   string
-	SSHBusy, SSHTestBusy             bool
-	SSHTestResult                    *sshhost.TestResult
-	SSHTestError                     string
-	Notice                           Notice
+	Regions                                        []bridge.RegionStatus
+	RegionConfig, MobileURL, MobileCert, MobileKey string
+	BridgeReady                                    bool
+	Access                                         hub.Access
+	GlobalDrain, Drained                           bool
+	HubPin, BridgeAddr, BridgeCA                   string
+	Invite                                         hub.InviteResult
+	Revision                                       uint64
+	Ready, LoadFailed, Busy                        bool
+	Prefs                                          host.DesktopConfig
+	NodeName, ListenAddr                           string
+	Connection                                     Connection
+	HubURL, HubName, ConnectionError               string
+	TLSCA                                          string
+	AuthFailed, WorkerOnly                         bool
+	LastSuccess                                    time.Time
+	Runtime                                        host.LocalRuntimeStatus
+	Nodes                                          []Node
+	RefreshingNodes                                map[string]bool
+	NodeConfig                                     RemoteNodeConfigState
+	Paused                                         bool
+	SavedBytes, ReturnedBytes                      uint64
+	TaskViewMode                                   string
+	Sessions                                       []protocol.SessionSummary
+	SessionsOffset, SessionsTotal                  int
+	SessionsError                                  string
+	SessionFilter                                  client.SessionFilter
+	SelectedSessionID                              string
+	SelectedSession                                *protocol.SessionDetail
+	SelectedSessionError                           string
+	Jobs                                           []Job
+	JobsOffset, JobsTotal                          int
+	JobsError                                      string
+	Plugins                                        []host.PluginState
+	JobFilter                                      client.JobFilter
+	SelectedJob                                    *protocol.JobRecord
+	SelectedJobID, SelectedJobError                string
+	Submitting                                     bool
+	Submission                                     Submission
+	Log, Diff                                      TextArtifact
+	Image                                          ImageArtifact
+	Doctor                                         host.DoctorReport
+	DoctorBusy                                     bool
+	MCP                                            map[host.MCPClient]MCPState
+	MCPChannel                                     MCPChannelState
+	Settings                                       host.CoreSettings
+	RuntimeConfigRevision                          uint64
+	HubTest                                        Notice
+	Discovering                                    bool
+	Discovered                                     []hub.DiscoveredHub
+	DiscoveryError                                 string
+	Pair                                           hub.PairCode
+	SSHHosts                                       []sshhost.HostView
+	SSHSettings                                    sshhost.Settings
+	SSHConfigEntries                               []sshconn.SSHConfigEntry
+	SSHConfigError                                 string
+	SSHBusy, SSHTestBusy                           bool
+	SSHTestResult                                  *sshhost.TestResult
+	SSHTestError                                   string
+	Notice                                         Notice
 	ClusterFeatures
 }
 
 type ConnectionInput struct {
+	RegionConfig, MobileURL, MobileCert, MobileKey    string
+	BridgeAddr, BridgeCA, InviteFile                  string
 	Mode                                              host.Mode
 	NodeName, ListenAddr, Address, Code, Token, TLSCA string
 	LocalWorker, UseSaved                             bool
@@ -503,6 +516,9 @@ func (s *AppStore) load() error {
 func (s *AppStore) connectOnFirstLaunch(prefs host.DesktopConfig) bool {
 	prefs.Onboarded, prefs.LocalWorker = true, false
 	for cfg, sourcePath := range s.hubConfigs {
+		if cfg.HubPin != "" {
+			continue
+		}
 		address := s.probeHub(cfg.Token, cfg.TLSCA, cfg.HubURL, localHubURL(cfg.ListenAddr, cfg.TLSCert != "" || cfg.TLSCA != ""))
 		if address == "" {
 			continue
@@ -610,6 +626,9 @@ func (s *AppStore) findExistingHubOnAddr(listenAddr string, cores ...*config.Con
 	}
 	port := hubURLPort(loopback)
 	probe := func(cfg config.Config) string {
+		if cfg.HubPin != "" {
+			return ""
+		}
 		local := localHubURL(listenAddr, cfg.TLSCert != "" || cfg.TLSCA != "")
 		if api, err := client.NewWithTLS(cfg.HubURL, "", cfg.TLSCA); err == nil && host.IsLocalHubURL(api.Address()) && hubURLPort(api.Address()) == port {
 			return s.probeHub(cfg.Token, cfg.TLSCA, api.Address(), local)
@@ -655,7 +674,7 @@ func (s *AppStore) start(core config.Config, prefs host.DesktopConfig) (*host.Ru
 	var api *client.API
 	var err error
 	if prefs.Mode != host.Host {
-		api, err = client.NewWithTLS(core.HubURL, core.Token, core.TLSCA)
+		api, err = client.NewWithConfig(core)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -677,7 +696,7 @@ func (s *AppStore) start(core config.Config, prefs host.DesktopConfig) (*host.Ru
 	}
 	if err == nil && api == nil {
 		current := runtime.Config()
-		api, err = client.NewWithTLS(current.HubURL, current.Token, current.TLSCA)
+		api, err = client.NewWithConfig(current)
 	}
 	if err != nil {
 		runtime.StopLocalServices()
@@ -719,6 +738,11 @@ func (s *AppStore) publish(core config.Config, prefs host.DesktopConfig, runtime
 		JobFilter:             client.JobFilter{Limit: JobsPerPage},
 		TaskViewMode:          s.snap.TaskViewMode, SessionFilter: client.SessionFilter{Limit: SessionsPerPage},
 	}
+	snap.BridgeAddr, snap.BridgeCA, snap.HubPin = core.BridgeAddr, core.BridgeCA, core.HubPin
+	if prefs.Mode == host.Host {
+		snap.RegionConfig = config.FormatRegions(core.BridgeRegions)
+		snap.MobileURL, snap.MobileCert, snap.MobileKey = core.MobileURL, core.MobileCert, core.MobileKey
+	}
 	s.snap = snap
 	s.changedLocked()
 }
@@ -729,6 +753,13 @@ func (s *AppStore) Connect(input ConnectionInput) {
 		core.NodeName = cmp.Or(strings.TrimSpace(input.NodeName), core.NodeName)
 		hubName := ""
 		if input.Mode == host.Host {
+			regions, err := config.ParseRegions(input.RegionConfig)
+			if err != nil {
+				return err
+			}
+			core.BridgeRegions = regions
+			core.MobileURL, core.MobileCert, core.MobileKey = strings.TrimSpace(input.MobileURL), strings.TrimSpace(input.MobileCert), strings.TrimSpace(input.MobileKey)
+			core.HubPin, core.BridgeAddr, core.BridgeCA = "", strings.TrimSpace(input.BridgeAddr), strings.TrimSpace(input.BridgeCA)
 			core.ListenAddr = cmp.Or(strings.TrimSpace(input.ListenAddr), core.ListenAddr)
 			if prefs.Mode != "" && prefs.Mode != host.Host {
 				core.Token = ""
@@ -754,7 +785,7 @@ func (s *AppStore) Connect(input ConnectionInput) {
 
 func (s *AppStore) startExternalHub(core config.Config, prefs host.DesktopConfig) (*host.Runtime, *client.API, error) {
 	s.logs.rememberConfig(core)
-	api, err := client.NewWithTLS(core.HubURL, core.Token, core.TLSCA)
+	api, err := client.NewWithConfig(core)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -781,6 +812,34 @@ func (s *AppStore) attachExistingHub(core config.Config, prefs host.DesktopConfi
 
 func (s *AppStore) verify(input ConnectionInput, core *config.Config) (string, error) {
 	core.TLSCA = strings.TrimSpace(input.TLSCA)
+	core.BridgeCA = strings.TrimSpace(input.BridgeCA)
+	link := strings.TrimSpace(input.Address)
+	if input.InviteFile != "" {
+		value, err := bridge.Scan(input.InviteFile)
+		if err != nil {
+			return "", err
+		}
+		link = value
+	}
+	if strings.HasPrefix(link, bridge.Prefix) {
+		s.logs.remember(link)
+		invite, err := bridge.ParseInvite(link)
+		if err != nil {
+			return "", err
+		}
+		if (input.Mode == host.Worker) != (invite.Scope == hub.PairScopeWorker) {
+			return "", errors.New("邀请权限与当前角色不匹配，请先切换副机或控制端")
+		}
+		if _, err = bridge.Redeem(s.ctx, core, link); err != nil {
+			return "", err
+		}
+		s.logs.remember(core.Token)
+		return "", nil
+	}
+	if !input.UseSaved || input.Code != "" || input.Token != "" {
+		core.HubPin, core.BridgeAddr = "", ""
+		core.BridgeRegions = nil
+	}
 	api, err := client.NewWithTLS(input.Address, "", core.TLSCA)
 	if err != nil {
 		return "", err
@@ -825,7 +884,8 @@ func (s *AppStore) verify(input ConnectionInput, core *config.Config) (string, e
 	if token == "" {
 		return "", errors.New("请输入 6 位配对码或 Token")
 	}
-	api, err = client.NewWithTLS(address, token, core.TLSCA)
+	core.HubURL, core.Token = address, token
+	api, err = client.NewWithConfig(*core)
 	if err != nil {
 		return "", err
 	}
@@ -1028,6 +1088,35 @@ func (s *AppStore) CancelJob(id string) {
 
 func (s *AppStore) CreatePair() {
 	s.CreatePairWithScope("")
+}
+
+func (s *AppStore) Maintenance(id, action string) {
+	s.run(func() error {
+		if s.api == nil {
+			return errors.New("请先连接主机")
+		}
+		return s.api.Maintenance(s.ctx, id, action)
+	})
+}
+func (s *AppStore) CreateInvite(address, scope, target string, mobile bool) {
+	s.run(func() error {
+		if s.api == nil {
+			return errors.New("请先连接主机")
+		}
+		s.mu.Lock()
+		s.snap.Invite = hub.InviteResult{}
+		s.changedLocked()
+		s.mu.Unlock()
+		result, err := s.api.Invite(s.ctx, address, scope, target, mobile)
+		if err != nil {
+			return err
+		}
+		s.logs.remember(result.Link, result.QR)
+		s.mu.Lock()
+		s.snap.Invite = result
+		s.mu.Unlock()
+		return nil
+	})
 }
 
 func (s *AppStore) CreatePairWithScope(scope string) {
@@ -1351,6 +1440,15 @@ func (s *AppStore) applyStatusLocked(status hub.Status, err error, health host.L
 		s.snap.HubName = status.HubName
 	}
 	s.snap.Paused, s.snap.SavedBytes = status.GlobalPaused, status.Stats.TotalSavedBytes
+	s.snap.Access, s.snap.GlobalDrain, s.snap.Drained = status.Access, status.GlobalDrain, status.Drained
+	s.snap.BridgeReady = status.BridgeReady
+	s.snap.Regions = status.BridgeRegions
+	if status.MobileURL != "" {
+		s.snap.MobileURL = status.MobileURL
+	}
+	if status.HubPin != "" {
+		s.snap.HubPin = status.HubPin
+	}
 	s.snap.ReturnedBytes = status.Stats.TotalReturnedBytes
 	s.snap.Nodes = make([]Node, 0, len(status.Nodes))
 	for _, node := range status.Nodes {

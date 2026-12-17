@@ -234,6 +234,21 @@ func (store *JobStore) Get(id string) (protocol.JobRecord, bool) {
 	return job.JobRecord, ok
 }
 
+// activeFor reads a node's inflight index while its owner holds hub.mu.
+// A dispatch may still be persisting, and a committed result may be waiting
+// to remove its index entry. Neither belongs in a registration snapshot.
+func (store *JobStore) activeFor(nodeID string, ids map[string]bool) []protocol.JobRecord {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	jobs := make([]protocol.JobRecord, 0, len(ids))
+	for id := range ids {
+		if job, ok := store.jobs[id]; ok && job.NodeID == nodeID && !job.Terminal() {
+			jobs = append(jobs, job.JobRecord)
+		}
+	}
+	return jobs
+}
+
 func (store *JobStore) List() []protocol.JobRecord {
 	store.mu.RLock()
 	jobs := make([]protocol.JobRecord, 0, len(store.jobs))
