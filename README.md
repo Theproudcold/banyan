@@ -4,11 +4,13 @@
     <img alt="Banyan" src="assets/brand/banyan-logo-light.svg" width="360">
   </picture>
   <p><strong>独木成林。</strong> One trunk, many roots.</p>
-  <p>Go 1.26 · 零外部依赖核心 · MCP Stdio · Web 面板 · 桌面客户端</p>
+  <p>Go 1.26 · 可选加密中继 · MCP Stdio · Web 面板 · 桌面客户端</p>
   <p>徽标、配色与命名见<a href="docs/brand-guidelines.md">品牌设计规范</a>。</p>
 </div>
 
-Banyan 把局域网里的 Windows、Linux 和 macOS 设备组成一个任务集群，分发构建、测试、远程 Agent 和图形自动化任务。Hub 按负载和能力调度，Worker 主动连接。可通过桌面端或 MCP 客户端提交任务，并在 Web 面板查看设备、跟踪日志和取回产物。
+Banyan 把 Windows、Linux 和 macOS 设备组成任务集群，分发构建、测试、远程 Agent 和图形自动化任务。Hub 按负载、能力和网络成本调度，Worker 主动连接。支持局域网直连、SSH 云主机和可选的自托管加密中继。可通过桌面端或 MCP 客户端提交任务，并在 Web 面板查看设备、跟踪日志和取回产物。
+
+[手机控制与多区域部署](docs/mobile-regions.md) · [跨网连接、设备邀请和维护指南](docs/bridge.md) · [连接协议与故障恢复](docs/worker-transport.md)
 
 **快速导航**
 
@@ -16,11 +18,20 @@ Banyan 把局域网里的 Windows、Linux 和 macOS 设备组成一个任务集�
 
 ## 核心特性
 
+### 手机控制与跨区域连接
+
+- 手机浏览器扫码打开移动控制台，可添加到主屏幕。查看设备、任务日志和告警，按角色派发命令、取消任务或管理维护。手机入口默认关闭，需配置 HTTPS。
+- Hub 可同时连接最多六个中继区域。Worker、桌面和 CLI 优先直连，同优先级的区域并行握手，优先区域速度慢或故障时自动尝试其他区域。原有 `bridge_addr` 可继续使用。
+- 通过桌面端「设备 → 添加设备 → 安全邀请」或 Web「节点令牌 → 创建安全邀请」生成限时手机邀请。命令行使用 `banyan invite --mobile --qr phone.png`，默认只读。
+
 ### 调度与容错（Phase 1）
 
 - 按 CPU、可用内存、运行任务数和节点能力调度。工作站保护限制图形任务，并在有合适的 Runner 或 Server 时避开超出 CPU 或内存阈值的工作站。
+- 自动调度同时考虑网络往返延迟、双向传输速率、重连次数、Git 缓存和同类任务耗时。设备页显示链路状态。支持单节点或全局排空维护、恢复及紧急停止。
 - GUI 任务优先分流到 `GUIBusy` 为假的节点。Hub 派单即乐观计入并发数，`max_concurrent_jobs` 限制每节点并发。
 - Worker 重启后，Hub 对账并回收遗留的运行中或取消中任务。`/api/jobs/{id}/wait` 由任务状态变更唤醒，支持长轮询。
+- Worker 按故障类型退避重连，遵循 Hub 的 `Retry-After`。桌面端本机设备卡片显示最近断线原因、累计重试次数和下次重试时间。收到凭据吊销、身份冲突或协议不兼容通知后会停止自动重连。
+- 注册恢复仅查询该节点的未完成任务。新旧版本混用时自动回退到文本消息。支持分块的节点为心跳、取消和暂停预留发送容量，详见[连接协议与恢复边界](docs/worker-transport.md)。
 - 自动清理已结束的任务、Worker 产物和闲置的任务分支。任务清理后仍保留累计节省字节统计。
 
 ### 高效同步与并发执行（Phase 2）
@@ -30,6 +41,7 @@ Banyan 把局域网里的 Windows、Linux 和 macOS 设备组成一个任务集�
 - Worker 定期探测 Agent、GPU、Docker 和已授权的 ADB 设备。桌面端和 Web 面板的「刷新能力」可立即重查单台在线设备。
 - MCP 插件按需拉起，按 `idle_timeout_sec` 回收空闲进程。工具清单有缓存，可用 `refresh: true` 强制重新发现。
 - `transfer_files` 将文件或补丁投递到 Worker 的允许目录，Hub 和 Worker 两端校验 SHA-256。
+- WebSocket 和 SSH Stdio 支持双向二进制分块。接收进程仍在运行且缓存命中时，重发的相同大消息可从中断位置继续。文件、产物和任务的大小限制保持不变。
 
 ### 实时可观测与 Web 面板
 
@@ -39,7 +51,7 @@ Banyan 把局域网里的 Windows、Linux 和 macOS 设备组成一个任务集�
 
 ### 跨平台与安全运维（Phase 3）
 
-- Go 标准库内核可在 Windows、Linux 和 macOS 上以零 CGO 运行，采集原生 CPU、内存指标。macOS 可检测 Aqua 桌面会话。
+- Go 内核可在 Windows、Linux 和 macOS 上以零 CGO 运行，采集原生 CPU、内存指标。macOS 可检测 Aqua 桌面会话。
 - Admin Token 与单节点 Worker Token 分层鉴权。动态签发的 Token 仅以 SHA-256 哈希落盘，支持轮换、吊销即时断连和认证失败限流。
 - Hub 原生支持 HTTPS/WSS，CLI 支持自定义 CA。`version`、`doctor` 和 `service` 用于版本检查、诊断和后台服务管理。
 - 命令行内核与桌面客户端均由 GitHub Actions 跨平台打包并发布 `SHA256SUMS.txt` 校验和，同时保留本地桌面构建脚本。
@@ -83,6 +95,7 @@ go build -o bin/banyan-darwin-arm64 ./cmd/banyan
 | 仅连接控制 | 查看节点和任务，远程提交任务。 |
 
 - 主机通过 UDP 7789 响应局域网发现。在「设备 → 添加设备」生成 6 位一次性配对码，默认选择副机执行权限，也可选择完整管理权限。加入时可使用发现结果或手动输入 Hub 地址。
+- 在「设备 → 添加设备 → 安全邀请」选择权限，分享一次性链接或二维码。加入端选择「使用邀请链接或二维码」。安全邀请绑定设备公钥，管理端可逐台吊销。
 - 桌面托管的 Hub 在 `banyan.json` 配置 `tls_cert` 和 `tls_key` 后原生提供 HTTPS/WSS。连接使用私有 CA 的 Hub 时，可在引导或设置中选择 CA PEM 文件。证书需匹配连接地址。
 - 桌面通过 `GET /api/events` 接收集群变化，并通过 `GET /api/jobs/{id}/stream` 查看选中运行中任务的实时日志。SSE 在线时降低轮询频率，断线后退避重连，期间由轮询继续刷新状态。
 - 「任务」支持提交多 Agent 的顺序接力（Relay）和并行对比（Fanout）工作流、查看各阶段及打开「路由与触发」面板。「设备」提供 Watchdog 告警、节点令牌和 SSH 云主机管理。待确认告警会联动托盘黄标。
@@ -307,6 +320,10 @@ Hub 计算文件和补丁的 SHA-256，Worker 写入前复核。调用方可用 
 | `hub` | 启动调度、HTTP API 和 Web 面板。 |
 | `worker` | 连接 Hub，注册能力并执行任务。 |
 | `status` | 使用 Admin Token 读取集群状态。 |
+| `identity` | 读取或创建设备身份，输出公钥指纹。 |
+| `bridge` | 启动自托管 TLS 中继，使用 `--allow-hub` 指定允许的 Hub。 |
+| `invite` / `join` | 生成安全邀请，或从标准输入、二维码图片加入。 |
+| `maintenance` | 通过 `--action drain\|resume\|stop` 管理维护和紧急停止。 |
 | `mcp` | 启动连接 Hub 的 MCP stdio 服务。 |
 | `version` | 显示版本及构建信息。 |
 | `doctor` | 检查配置、运行环境与 Hub 连通性。 |
