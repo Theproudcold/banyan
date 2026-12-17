@@ -212,6 +212,11 @@ func TestOverlayTransfersLocalGitAndPreservesWorkerData(t *testing.T) {
 	dir := filepath.Join(workerRoot, snapshot.RepoID)
 	write(t, dir, "node_modules/keep.txt", []byte("cached package"))
 	write(t, dir, ".env.worker", []byte("LOCAL_ONLY=yes"))
+	// The manager resolves its root. t.TempDir may contain /var or an 8.3 alias.
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if has, err := manager.HasHEAD(t.Context(), snapshot.RepoID, snapshot.HEAD); err != nil || has {
 		t.Fatalf("initial Git probe: %v %v", has, err)
 	}
@@ -225,8 +230,8 @@ func TestOverlayTransfersLocalGitAndPreservesWorkerData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if workspace.Unchanged || workspace.Dir != dir {
-		t.Fatalf("unexpected initial workspace: %+v", workspace)
+	if workspace.Unchanged || workspace.Dir != resolvedDir {
+		t.Fatalf("unexpected initial workspace: %+v, want directory %q", workspace, resolvedDir)
 	}
 	workspace.Release()
 	wantFiles := map[string][]byte{
