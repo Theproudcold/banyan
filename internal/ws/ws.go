@@ -142,6 +142,15 @@ func DialWithTLS(ctx context.Context, address string, headers http.Header, tlsCf
 	if err != nil {
 		return nil, err
 	}
+	return upgradeClient(ctx, socket, u, headers)
+}
+
+// DialSecure upgrades an already authenticated end-to-end tunnel.
+func DialSecure(ctx context.Context, socket net.Conn, headers http.Header) (*Conn, error) {
+	return upgradeClient(ctx, socket, &url.URL{Scheme: "wss", Host: "banyan", Path: "/ws/worker"}, headers)
+}
+
+func upgradeClient(ctx context.Context, socket net.Conn, u *url.URL, headers http.Header) (*Conn, error) {
 	stop := context.AfterFunc(ctx, func() { _ = socket.Close() })
 	defer stop()
 	connected := false
@@ -178,7 +187,7 @@ func DialWithTLS(ctx context.Context, address string, headers http.Header, tlsCf
 		return nil, err
 	}
 	if response.StatusCode != http.StatusSwitchingProtocols {
-		return nil, fmt.Errorf("WebSocket handshake rejected: %s", response.Status)
+		return nil, &HandshakeError{Status: response.StatusCode, RetryAfter: retryAfter(response.Header.Get("Retry-After"), time.Now())}
 	}
 	if response.ProtoMajor != 1 || response.ProtoMinor < 1 ||
 		!hasToken(response.Header, "Connection", "upgrade") || !hasToken(response.Header, "Upgrade", "websocket") ||
@@ -216,7 +225,14 @@ func (c *Conn) WritePing(payload []byte) error {
 
 // WriteClose starts a normal closing handshake. The reader can receive the reply.
 func (c *Conn) WriteClose() error {
-	return c.writeFrame(closeFrame, []byte{3, 232})
+	return c.WriteCloseCode(1000)
+}
+
+func (c *Conn) WriteCloseCode(code uint16) error {
+	if !validCloseCode(code) {
+		return errors.New("invalid WebSocket close code")
+	}
+	return c.writeFrame(closeFrame, binary.BigEndian.AppendUint16(nil, code))
 }
 
 // Close terminates the transport and immediately unblocks pending I/O.
@@ -375,6 +391,23 @@ func (c *Conn) readFrame() (fin bool, opcode byte, payload []byte, err error) {
 // ReadText returns one complete UTF-8 message, handling control frames in flight.
 // A received close is acknowledged and reported as io.EOF.
 func (c *Conn) ReadText() ([]byte, error) {
+	return c.readMessage(nil)
+}
+
+func (c *Conn) WriteBinary(payload []byte) error {
+	if len(payload) > MaxMessageSize {
+		return errors.New("oversized binary message")
+	}
+	return c.writeFrame(binaryFrame, payload)
+}
+
+func (c *Conn) ReadPacket() ([]byte, bool, error) {
+	var isBinary bool
+	data, err := c.readMessage(&isBinary)
+	return data, isBinary, err
+}
+
+func (c *Conn) readMessage(isBinary *bool) ([]byte, error) {
 	var message []byte
 	fragmented := false
 	for {
@@ -390,8 +423,12 @@ func (c *Conn) ReadText() ([]byte, error) {
 			if len(payload) > 2 && !utf8.Valid(payload[2:]) {
 				return nil, c.fail(1007, "invalid WebSocket close reason")
 			}
+			_ = c.socket.SetWriteDeadline(time.Now().Add(time.Second))
 			_ = c.writeFrame(closeFrame, payload)
 			_ = c.Close()
+			if len(payload) >= 2 {
+				return nil, &CloseError{Code: binary.BigEndian.Uint16(payload), Reason: string(payload[2:])}
+			}
 			return nil, io.EOF
 		case pingFrame:
 			if err := c.writeFrame(pongFrame, payload); err != nil && !errors.Is(err, net.ErrClosed) {
@@ -404,8 +441,11 @@ func (c *Conn) ReadText() ([]byte, error) {
 			if fragmented {
 				return nil, c.fail(1002, "unexpected WebSocket data frame during fragmentation")
 			}
-			if opcode == binaryFrame {
+			if opcode == binaryFrame && isBinary == nil {
 				return nil, c.fail(1003, "WebSocket binary messages are unsupported")
+			}
+			if isBinary != nil {
+				*isBinary = opcode == binaryFrame
 			}
 			message = payload
 		case continuation:
@@ -418,7 +458,7 @@ func (c *Conn) ReadText() ([]byte, error) {
 			message = append(message, payload...)
 		}
 		if fin {
-			if !utf8.Valid(message) {
+			if (isBinary == nil || !*isBinary) && !utf8.Valid(message) {
 				return nil, c.fail(1007, "invalid WebSocket UTF-8 message")
 			}
 			return message, nil
