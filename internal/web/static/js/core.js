@@ -92,6 +92,7 @@
     sshPending.clear();
     by('snippet').replaceChildren();
     status = undefined;
+    resetWorkspace();
     jobs = [];
     totalJobs = 0;
     poll = undefined;

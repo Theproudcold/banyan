@@ -322,8 +322,21 @@ func (hub *Hub) watchdogHealth(now time.Time, job protocol.JobRecord) (protocol.
 	}
 
 	lastActivity := cmp.Or(job.LastOutputAt, job.StartedAt, job.CreatedAt)
+	// Omit arguments, prompts and output from the device overview.
+	var title string
+	if job.Session != nil {
+		title = job.Session.Title
+	}
+	if job.Plugin != nil {
+		title = cmp.Or(title, job.Plugin.Tool)
+	}
+	if job.Request.Kind == protocol.Command {
+		title = cmp.Or(title, job.Request.Command)
+	}
 	health := protocol.WatchdogJobHealth{
-		JobID: job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Agent: agent, Status: job.Status,
+		Title:         protocol.CleanSessionText(strings.Join(strings.Fields(title), " "), 80),
+		CancelOnPause: (job.Request.GUIExclusive || job.Request.Kind == protocol.PluginJob) && !job.Terminal() && job.Status != protocol.Cancelling,
+		JobID:         job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Agent: agent, Status: job.Status,
 		IdleSec: max(0, int64(now.Sub(lastActivity)/time.Second)), OutputBytes: job.OutputBytes, NodeOnline: node.Online,
 	}
 	var anomalies []watchdogAnomaly

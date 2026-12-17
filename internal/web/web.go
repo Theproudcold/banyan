@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"banyan/internal/deviceart"
 )
 
 //go:embed static/index.html static/styles.css static/js/*.js
@@ -37,7 +39,7 @@ func assembleDashboard() []byte {
 	var script strings.Builder
 	script.WriteString("(() => {\n")
 	// Core defines the shared scope. Boot binds events after all modules are initialized.
-	for _, module := range []string{"core", "nodes", "jobs", "ssh", "cluster", "boot"} {
+	for _, module := range []string{"core", "nodes", "jobs", "ssh", "cluster", "workspace", "boot"} {
 		source := read("static/js/" + module + ".js")
 		script.WriteString(source)
 		if !strings.HasSuffix(source, "\n") {
@@ -47,7 +49,14 @@ func assembleDashboard() []byte {
 	script.WriteString("})();")
 
 	styles := strings.TrimRight(read("static/styles.css"), "\r\n")
-	html := strings.NewReplacer(cssPlaceholder, styles, jsPlaceholder, script.String()).Replace(template)
+	html := strings.NewReplacer(cssPlaceholder, styles, jsPlaceholder, script.String(),
+		"<!--grove-->", deviceart.Grove,
+		"<!--desktop-->", deviceart.Desktop,
+		"<!--server-->", deviceart.Server,
+		"<!--gpu-->", deviceart.GPU,
+		"<!--laptop-->", deviceart.Laptop,
+		"<!--mini-->", deviceart.Mini,
+	).Replace(template)
 	if strings.Contains(html, "/*__BANYAN_") {
 		panic("dashboard contains an unexpanded asset placeholder")
 	}

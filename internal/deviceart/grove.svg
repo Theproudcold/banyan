@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="156" viewBox="0 0 200 156" fill="#1F6B48">
+<path opacity=".045" d="M0 97Q35 72 49 79T78 82Q90 71 127 82T200 67V156H0Z"/>
+<path opacity=".07" d="M0 81Q42 72 89 105Q125 113 151 99Q172 86 200 78V156H0Z"/>
+<path opacity=".1" d="M0 134Q44 106 109 116T200 95V156H0Z"/>
+<path opacity=".085" d="M0 116Q30 106 65 122T145 132Q171 122 200 125V156H0Z"/>
+<g opacity=".38" stroke="#1F6B48" stroke-width=".9" fill="none" stroke-linecap="round">
+<path d="M110 30q6-1 9 4 1-5 7-7m3 16q4-1 7 3 1-5 6-5M26 57q4-1 6 2 0-4 5-5"/>
+</g>
+<g transform="translate(4,21)" opacity=".36">
+<path d="M12 107Q31 99 38 101C52 92 49 69 39 63Q56 66 56 76Q59 66 69 60C61 76 56 94 70 101L92 108Q48 104 12 107Z"/>
+<path d="M21 67Q14 71 9 66Q-4 60 11 54Q10 46 20 45Q22 36 35 38Q38 30 48 32Q57 22 70 35Q83 33 83 42Q99 42 97 52Q110 53 109 62Q104 69 91 66Q88 73 75 67Q71 70 66 67Q53 74 41 67Q29 71 21 67Z"/>
+<path d="M25 63Q31 84 26 104M36 61Q44 88 38 101M78 62Q68 82 78 102M89 61Q84 76 89 98M60 71Q69 79 66 92" fill="none" stroke="#1F6B48" stroke-width="1.3"/>
+</g>
+<g opacity=".29">
+<path d="M173 114v-14h-6l8-23 8 23h-6v14Zm-22 1v-10h-5l7-19 7 19h-5v10Z"/>
+</g>
+</svg>

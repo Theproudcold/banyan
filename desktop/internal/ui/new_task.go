@@ -67,7 +67,7 @@ var taskAgentName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 func taskAgentChoices(nodes []state.Node, target string) (options []choice, defaultAgent string) {
 	statuses := make(map[string]string)
 	for _, node := range nodes {
-		if !node.Online || target != "" && node.ID != target {
+		if !acceptingTasks(node) || target != "" && node.ID != target {
 			continue
 		}
 		for _, agent := range node.Agents {
@@ -100,6 +100,54 @@ func taskAgentChoices(nodes []state.Node, target string) (options []choice, defa
 	return options, defaultAgent
 }
 
+// Only offer a retry when the command editor can preserve the request.
+func retryCommand(job protocol.JobRecord) (taskForm, bool) {
+	r := job.Request
+	if job.Status != protocol.Failed || r.Kind != protocol.Command || r.Command == "" || r.Shell != "" ||
+		len(r.Env) > 0 || r.Stdin != "" || r.GUIExclusive || r.TimeoutSec != 0 || len(r.Payload) > 0 ||
+		r.Selector.OS != "" || r.Selector.RequirePlugin != "" || r.Selector.Strategy != "" ||
+		slices.ContainsFunc(r.Args, func(s string) bool { return s == "" || strings.ContainsAny(s, "\r\n") }) {
+		return taskForm{}, false
+	}
+	form := newTaskForm()
+	form.kind, form.target, form.command = protocol.Command, job.NodeID, r.Command
+	form.dir, form.args, form.capabilities = r.Dir, strings.Join(r.Args, "\n"), strings.Join(r.Selector.RequireCaps, ", ")
+	form.advanced = form.dir != "" || form.capabilities != ""
+	return form, true
+}
+
+func taskAvailability(snap state.AppSnapshot, form *taskForm) (string, bool) {
+	if snap.Paused {
+		return "集群已暂停接单，请先恢复调度", false
+	}
+	ready, available := 0, 0
+	for _, node := range snap.Nodes {
+		if !acceptingTasks(node) || form.target != "" && node.ID != form.target {
+			continue
+		}
+		available++
+		if form.kind != protocol.RemoteAgent || slices.Contains(node.Capabilities, "agent:"+form.agent) ||
+			slices.ContainsFunc(node.Agents, func(agent protocol.AgentStatus) bool {
+				return agent.Name == form.agent && agent.Status == protocol.AgentReady
+			}) {
+			ready++
+		}
+	}
+	if available == 0 {
+		if form.target != "" {
+			return "所选设备已离线、暂停或并发已满，请重新选择", false
+		}
+		return "没有可接单的设备，请检查连接、接单状态及并发上限", false
+	}
+	if ready == 0 {
+		return "未检测到已就绪的 " + form.agent + "，请检查设备能力或切换 Agent", false
+	}
+	if form.target != "" {
+		return "设备可接单", true
+	}
+	return fmt.Sprintf("%d 台设备可接单，主机将按负载选择", ready), true
+}
+
 func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 	form := &a.tasks.form
 	width, height := c.Size()
@@ -111,12 +159,17 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 				form.kind = taskKinds[kind]
 			}
 			banner(c, form.error, bad)
+			ready := !snap.Paused
+			if form.kind == taskKindWorkflow && snap.Paused {
+				banner(c, "集群已暂停接单，请先恢复调度", caution)
+			}
 			native.Scroll(c).FillWidth().Height(min(620, max(0, height-230))).Children(func() {
 				native.Column(c).FillWidth().Gap(theme.Space3).Padding(0, 8).Children(func() {
 					if form.kind != taskKindWorkflow {
 						text(c, "目标设备")
 						if target, changed := selectValue(c, "目标设备", form.target, deviceChoices(snap, "自动选择设备", form.target, true), snap.Submitting); changed {
 							form.target = target
+							form.agentChosen = false
 						}
 					}
 					native.Column(c.Key(form.kind)).FillWidth().Gap(theme.Space3).Children(func() {
@@ -139,15 +192,24 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 							if agent, changed := selectValue(c, "Agent", form.agent, agents, snap.Submitting); changed {
 								form.agent, form.agentChosen = agent, true
 							}
-							formText(c, "模型（可选）", &form.model, snap.Submitting)
+							formArea(c, "任务说明", &form.prompt, 112, snap.Submitting)
 							a.taskRepository(c, snap, &form.agentRepo)
 							native.Checkbox(c, &form.agentOverlay, "带上未提交改动").Disabled(snap.Submitting)
-							formArea(c, "任务说明", &form.prompt, 124, snap.Submitting)
-							text(c, "沙箱模式")
-							if sandbox, changed := selectValue(c, "沙箱模式", form.sandbox, sandboxes, snap.Submitting); changed {
-								form.sandbox = sandbox
+							native.Collapsible(c, "更多选项", &form.advanced, func() {
+								formText(c, "模型（可选）", &form.model, snap.Submitting)
+								text(c, "沙箱模式")
+								if sandbox, changed := selectValue(c, "沙箱模式", form.sandbox, sandboxes, snap.Submitting); changed {
+									form.sandbox = sandbox
+								}
+								formText(c, "超时秒数", &form.timeout, snap.Submitting)
+							})
+							if !form.advanced {
+								for _, mode := range sandboxes {
+									if mode.value == form.sandbox {
+										muted(c, mode.label+" · 超时 "+form.timeout+" 秒").FontSize(13)
+									}
+								}
 							}
-							formText(c, "超时秒数", &form.timeout, snap.Submitting)
 						default:
 							formText(c, "命令", &form.command, snap.Submitting)
 							formArea(c, "参数（每行一项）", &form.args, 90, snap.Submitting)
@@ -161,6 +223,15 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 					})
 				})
 			})
+			if form.kind != taskKindWorkflow {
+				var hint string
+				hint, ready = taskAvailability(snap, form)
+				if ready {
+					statusDot(c, hint, good)
+				} else {
+					banner(c, hint, caution)
+				}
+			}
 			native.Row(c).Justify(native.End).AlignItems(native.Center).Gap(theme.Space2).Wrap().Children(func() {
 				if secondary(c, "关闭", snap.Submitting) {
 					form.open = false
@@ -175,7 +246,7 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 				if snap.Submitting {
 					busyLine(c, "正在提交…")
 				}
-				if action(c, "提交任务", iconArrow, true, snap.Submitting || form.uncertain || snap.Connection != state.Connected) {
+				if action(c, "提交任务", iconArrow, true, !ready || snap.Submitting || form.uncertain || snap.Connection != state.Connected) {
 					a.submitTask(snap)
 				}
 			})
@@ -250,9 +321,9 @@ func (a *App) submitTask(snap state.AppSnapshot) {
 	}
 	selector := protocol.ScheduleSelector{TargetNode: form.target}
 	if form.target != "" && !slices.ContainsFunc(snap.Nodes, func(node state.Node) bool {
-		return node.ID == form.target && node.Online
+		return node.ID == form.target && acceptingTasks(node)
 	}) {
-		form.error = "所选设备已离线，请重新选择"
+		form.error = "所选设备已离线、暂停或并发已满，请重新选择"
 		return
 	}
 	switch form.kind {

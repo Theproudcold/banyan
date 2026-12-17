@@ -56,9 +56,9 @@ func (form workflowForm) request(nodes []state.Node) (protocol.WorkflowRequest, 
 			return req, fmt.Errorf("请填写共享任务说明或第 %d 个阶段的说明", i+1)
 		}
 		if stage.node != "" && !slices.ContainsFunc(nodes, func(node state.Node) bool {
-			return node.ID == stage.node && node.Online
+			return node.ID == stage.node && acceptingTasks(node)
 		}) {
-			return req, fmt.Errorf("第 %d 个阶段的设备已离线，请重新选择", i+1)
+			return req, fmt.Errorf("第 %d 个阶段的设备已离线、暂停或并发已满，请重新选择", i+1)
 		}
 		req.Stages = append(req.Stages, protocol.WorkflowStageSpec{
 			Name: strings.TrimSpace(stage.name), Agent: agent, Model: strings.TrimSpace(stage.model), Prompt: notes,

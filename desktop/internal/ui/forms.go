@@ -37,17 +37,21 @@ func selectValue(c *native.Context, title, current string, choices []choice, dis
 	return current, false
 }
 
+func acceptingTasks(node state.Node) bool {
+	return node.Online && !node.Paused && (node.MaxConcurrentJobs <= 0 || node.Metrics.ActiveJobs < node.MaxConcurrentJobs)
+}
+
 func deviceChoices(snap state.AppSnapshot, label, selected string, onlineOnly bool) []choice {
 	result := []choice{{"", label}}
 	names := map[string]int{label: 1}
 	for _, node := range snap.Nodes {
-		if !onlineOnly || node.Online {
+		if !onlineOnly || acceptingTasks(node) {
 			names[cmp.Or(node.Name, node.ID)]++
 		}
 	}
 	found := selected == ""
 	for _, node := range snap.Nodes {
-		if onlineOnly && !node.Online {
+		if onlineOnly && !acceptingTasks(node) {
 			continue
 		}
 		name := cmp.Or(node.Name, node.ID)

@@ -113,6 +113,7 @@ func TestDesktopNodeConfigE2E(t *testing.T) {
 		}
 		return remote.Snapshot
 	}
+	click(t, tester, originalName)
 	click(t, tester, "管理能力")
 	initial := awaitConfig(0)
 	if initial.NodeName != originalName || initial.MaxConcurrentJobs != 1 ||
@@ -202,6 +203,7 @@ func TestDesktopNodeConfigE2E(t *testing.T) {
 	assertCard("after worker restart", findWorker(main.Snapshot()))
 	tester.Frame()
 	restartRevision := main.Snapshot().NodeConfig.Revision
+	click(t, tester, updatedName)
 	click(t, tester, "管理能力")
 	assertRemote("after worker restart", awaitConfig(restartRevision))
 }

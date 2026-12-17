@@ -334,12 +334,13 @@ func TestSSHDeviceCardsAndDialogs(t *testing.T) {
 			State: sshhost.Reconnecting, DeployNote: "正在重试", LastError: "连接超时", RecentStderr: []string{"retrying SSH"}},
 	}
 	tester := shellTester(app, snap, 1080, 900)
-	for _, label := range []string{"SSH 直连", "SSH 穿透", "SSH 管理", "重连中", "deploy@build.example:22", "正在重试", "连接超时", "断开"} {
+	for _, label := range []string{"SSH 直连", "重连中", "连接超时"} {
 		requireText(t, tester, label)
 	}
 	if tester.HasText("旧注册记录") {
 		t.Fatal("offline SSH host should occupy a single card")
 	}
+	click(t, tester, "构建设备")
 	click(t, tester, "SSH 管理")
 	requireText(t, tester, "来自 banyan.json")
 	for _, label := range []string{"编辑配置", "移除云主机"} {
@@ -348,6 +349,11 @@ func TestSSHDeviceCardsAndDialogs(t *testing.T) {
 		}
 	}
 	tester.Key(0, native.KeyEscape)
+	click(t, tester, "关闭")
+	click(t, tester, "云端构建")
+	for _, label := range []string{"SSH 穿透", "deploy@build.example:22", "正在重试", "断开"} {
+		requireText(t, tester, label)
+	}
 	click(t, tester, "SSH 日志")
 	if log, ok := tester.AccessByRole(native.RoleTextField, "SSH 日志内容"); !ok || !log.ReadOnly {
 		t.Fatal("SSH log should be available in a read-only editor")
@@ -357,10 +363,12 @@ func TestSSHDeviceCardsAndDialogs(t *testing.T) {
 		t.Fatalf("copied log = %q", got)
 	}
 	click(t, tester, "关闭")
+	click(t, tester, "云端构建")
 	click(t, tester, "移除")
 	requireText(t, tester, "移除 SSH 云主机")
 	requireText(t, tester, "同时卸载远端服务并清理远端配置/二进制")
 	click(t, tester, "取消")
+	click(t, tester, "云端构建")
 	click(t, tester, "编辑")
 	requireText(t, tester, "编辑 SSH 云主机")
 	if id, ok := tester.AccessByRole(native.RoleTextField, "节点 ID"); !ok || !id.Disabled {
@@ -505,7 +513,7 @@ func TestUnifiedTitleBarClearance(t *testing.T) {
 	if bounds, ok := shell.Find("添加设备"); !ok || bounds.Y < 32 {
 		t.Errorf("Windows add device button: found = %t, Y = %v, want Y >= 32", ok, bounds.Y)
 	}
-	if bounds, ok := shell.Find("Banyan"); !ok || bounds.Y >= 32 {
+	if bounds, ok := shell.Find("banyan"); !ok || bounds.Y >= 32 {
 		t.Errorf("Windows sidebar brand: found = %t, Y = %v, want Y < 32", ok, bounds.Y)
 	}
 
@@ -514,12 +522,12 @@ func TestUnifiedTitleBarClearance(t *testing.T) {
 		app.onboarding(c, state.AppSnapshot{Ready: true})
 	}, 900, 740)
 	onboarding.SetTitleBar(windows)
-	if bounds, ok := onboarding.Find("Banyan"); !ok || bounds.Y < 32 {
+	if bounds, ok := onboarding.Find("banyan"); !ok || bounds.Y < 32 {
 		t.Errorf("Windows onboarding brand: found = %t, Y = %v, want Y >= 32", ok, bounds.Y)
 	}
 
 	shell.SetTitleBar(native.TitleBar{Height: 38, Left: 78, Bottom: 28})
-	if bounds, ok := shell.Find("Banyan"); !ok || bounds.Y < 38 {
+	if bounds, ok := shell.Find("banyan"); !ok || bounds.Y < 38 {
 		t.Errorf("macOS sidebar brand: found = %t, Y = %v, want Y >= 38", ok, bounds.Y)
 	}
 }
@@ -572,9 +580,12 @@ func TestDeviceIdentity(t *testing.T) {
 	snap.Nodes[0].RemoteAddr = "192.0.2.10"
 	app := New(&state.AppStore{}, nil, nil)
 	tester := shellTester(app, snap, 1200, 820)
-	for _, label := range []string{"主机模式", "Hub 已连接", "调度主机 开发主机 · 127.0.0.1:7788", "本机", "副机", "runner · 192.0.2.10"} {
+	for _, label := range []string{"主机模式", "Hub 已连接", "调度主机 开发主机 · 127.0.0.1:7788", "本机"} {
 		requireText(t, tester, label)
 	}
+	click(t, tester, "构建设备")
+	requireText(t, tester, "副机")
+	requireText(t, tester, "runner · 192.0.2.10")
 }
 
 func TestControlRoleSwitch(t *testing.T) {
@@ -626,6 +637,9 @@ func TestDeviceActions(t *testing.T) {
 			tester := shellTester(app, desktopFixture(), 1200, 820)
 			// The fixture lists the remote device first. The first action
 			// on screen belongs to the promoted local device.
+			if label == "查看任务" {
+				click(t, tester, "本地工作站")
+			}
 			click(t, tester, label)
 			if app.page != jobsPage || store.Snapshot().TaskViewMode != state.TaskViewJobs {
 				t.Fatalf("device action did not open the job list: %q, %q", app.page, store.Snapshot().TaskViewMode)
@@ -741,6 +755,8 @@ func TestRemoteAgentTaskSubmission(t *testing.T) {
 	clickControl(t, tester, native.RolePopUpButton, "Agent")
 	requireText(t, tester, "gemini · 未就绪")
 	click(t, tester, "aider")
+	click(t, tester, "更多选项")
+	tester.Advance(300 * time.Millisecond)
 	clickControl(t, tester, native.RoleTextField, "模型（可选）")
 	tester.Type("test-model")
 	clickControl(t, tester, native.RoleTextField, "主机上的仓库路径")

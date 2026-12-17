@@ -92,6 +92,7 @@ type Node struct {
 	RemoteAddr               string
 	Online, Paused           bool
 	Metrics                  protocol.NodeMetrics
+	MaxConcurrentJobs        int
 	Plugins                  []string
 	Capabilities             []string
 	Agents                   []protocol.AgentStatus
@@ -101,7 +102,7 @@ type Node struct {
 
 func nodeFromInfo(node protocol.NodeInfo) Node {
 	entry := Node{ID: node.NodeID, Name: node.Name, OS: node.OS, Arch: node.Arch, Role: node.Role,
-		RemoteAddr: node.RemoteAddr, Online: node.Online, Paused: node.Paused, Metrics: node.Metrics,
+		RemoteAddr: node.RemoteAddr, Online: node.Online, Paused: node.Paused, Metrics: node.Metrics, MaxConcurrentJobs: node.MaxConcurrentJobs,
 		Capabilities: node.Capabilities, Agents: node.Agents, CapabilityRev: node.CapabilityRev}
 	if node.Env != nil {
 		entry.Devices = node.Env.Devices

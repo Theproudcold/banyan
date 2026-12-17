@@ -73,10 +73,10 @@
     const scope = session;
     const focusKey = document.activeElement.dataset.focusKey;
     sshPending.add(id);
-    const target = by('error');
+    const target = by('node-message');
     delete target.dataset.source;
     target.textContent = '';
-    for (const item of by('nodes').querySelectorAll('[data-focus-key]')) {
+    for (const item of by('node-info').querySelectorAll('[data-focus-key]')) {
       if (item.dataset.focusKey.startsWith('ssh:') && item.dataset.focusKey.endsWith(':' + id) &&
           item.dataset.focusKey !== 'ssh:log:' + id) item.disabled = true;
     }
@@ -88,7 +88,7 @@
       if (!scope.signal.aborted) {
         sshPending.delete(id);
         renderStatus();
-        if (document.activeElement === document.body) findFocus(by('nodes'), focusKey)?.focus({preventScroll: true});
+        if (document.activeElement === document.body) findFocus(by('node-info'), focusKey)?.focus({preventScroll: true});
         void refresh(true);
       }
     }
@@ -392,7 +392,7 @@
       by('ssh-default-mirror').readOnly = false;
     }
     if (trigger && token) {
-      const current = trigger.isConnected ? trigger : findFocus(by('nodes'), trigger.dataset.focusKey);
+      const current = trigger.isConnected ? trigger : findFocus(by('node-info'), trigger.dataset.focusKey);
       (current || by('open-ssh-host')).focus({preventScroll: true});
     }
   }

@@ -806,15 +806,17 @@ type WatchdogAlert struct {
 }
 
 type WatchdogJobHealth struct {
-	JobID       string   `json:"job_id"`
-	NodeID      string   `json:"node_id"`
-	Kind        string   `json:"kind"`
-	Agent       string   `json:"agent,omitempty"`
-	Status      string   `json:"status"`
-	IdleSec     int64    `json:"idle_sec"`
-	OutputBytes uint64   `json:"output_bytes"`
-	NodeOnline  bool     `json:"node_online"`
-	Anomalies   []string `json:"anomalies,omitempty"`
+	JobID         string   `json:"job_id"`
+	Title         string   `json:"title,omitempty"`
+	CancelOnPause bool     `json:"cancel_on_pause,omitempty"`
+	NodeID        string   `json:"node_id"`
+	Kind          string   `json:"kind"`
+	Agent         string   `json:"agent,omitempty"`
+	Status        string   `json:"status"`
+	IdleSec       int64    `json:"idle_sec"`
+	OutputBytes   uint64   `json:"output_bytes"`
+	NodeOnline    bool     `json:"node_online"`
+	Anomalies     []string `json:"anomalies,omitempty"`
 }
 
 type WatchdogStatus struct {

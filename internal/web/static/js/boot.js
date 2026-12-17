@@ -60,8 +60,14 @@
   });
   by('show-token').addEventListener('click', () => passwordVisible(by('token').type === 'password'));
   by('lock').addEventListener('click', () => lock());
-  by('pause-all').addEventListener('click', () => { if (status) void setPause(!status.global_paused); });
-  by('refresh').addEventListener('click', () => void refresh(true));
+  by('pause-all').addEventListener('click', () => {
+    if (status?.global_paused) by('cluster-menu').close();
+    requestPause();
+  });
+  by('refresh').addEventListener('click', () => {
+    by('cluster-menu').close();
+    void refresh(true);
+  });
   by('open-ssh-host').addEventListener('click', () => void openSSHHost());
   by('open-ssh-settings').addEventListener('click', openSSHSettings);
   for (const dialog of sshDialogs) {

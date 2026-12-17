@@ -45,6 +45,7 @@ type App struct {
 	editingRole                              bool
 	settings                                 settingsForm
 	tasks                                    tasksView
+	devices                                  deviceView
 	cluster                                  clusterView
 	integrations                             integrationsView
 	pairOpen                                 bool
@@ -224,7 +225,7 @@ func (a *App) brand(c *native.Context, size float32) {
 		if mark != nil {
 			native.Image(c, mark).Size(size, size)
 		}
-		native.Text(c, "Banyan").FontSize(23).FontWeight(700).TextColor(ink)
+		native.Text(c, "banyan").FontSize(23).FontWeight(700).TextColor(ink)
 	})
 }
 
@@ -238,6 +239,7 @@ func windowChromeTop(bar native.TitleBar) (dragHeight, contentTop float32) {
 
 func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 	if snap.WorkerOnly {
+		a.devices = deviceView{}
 		if a.page == jobsPage {
 			a.page, a.tasks.form.open = nodesPage, false
 		}
@@ -257,7 +259,8 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 	if width < 980 {
 		navWidth = 164
 	}
-	if !a.confirmOpen && !a.pairOpen && !a.nodeConfigOpen && !a.tasks.form.open && !a.sshLogOpen && !a.sshRemoveOpen {
+	if !a.confirmOpen && !a.pairOpen && !a.nodeConfigOpen && !a.tasks.form.open && !a.sshLogOpen && !a.sshRemoveOpen &&
+		!a.devices.inspecting && !a.cluster.watchdogOpen && !a.cluster.routerOpen && !a.cluster.tokensOpen {
 		for _, item := range navigation {
 			if c.Shortcut(native.Cmd, item.key) {
 				a.navigate(item.page, snap)
@@ -304,6 +307,19 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 				if snap.WorkerOnly && item.page == jobsPage {
 					continue
 				}
+				if item.page == settingsPage && !snap.WorkerOnly {
+					label := fmt.Sprintf("告警（%d）", snap.UnackedAlerts)
+					alert := rowButton(c.Key("alerts"), label, false).MinHeight(42).PaddingX(11).Gap(theme.Space2)
+					ghostHover(c, alert)
+					alert.Children(func() {
+						native.Icon(c, iconWarning).Size(16, 16).TextColor(palette.Muted)
+						text(c, label).FontSize(theme.Small).FontWeight(550)
+					})
+					if alert.Clicked() {
+						a.cluster.watchdogOpen = true
+						c.Invalidate()
+					}
+				}
 				selected := a.page == item.page
 				button := rowButton(c.Key(item.page), string(item.page), false).MinHeight(42).Gap(theme.Space2).Checked(selected)
 				bg, ink, accent := palette.SidebarBg, rowTitleColor(c, selected), palette.SidebarBg
@@ -345,6 +361,14 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 				}
 			}
 			native.Box(c).Grow(1)
+			if _, h := c.Size(); h >= 710 {
+				native.Image(c, artGrove).Size(navWidth-24, (navWidth-24)*.78)
+			}
+			hubLabel := "调度主机 " + hubHostLabel(snap.HubURL)
+			if snap.HubName != "" {
+				hubLabel = "调度主机 " + snap.HubName + " · " + hubHostLabel(snap.HubURL)
+			}
+			muted(c, hubLabel).FontSize(12).MaxLines(1).Tooltip(hubLabel)
 			native.Row(c).FillWidth().Shrink(0).Gap(theme.Space1).AlignItems(native.Center).Justify(native.SpaceBetween).Children(func() {
 				native.Box(c).Grow(1).MinWidth(0).Children(func() { a.sidebarConnection(c, snap) })
 				a.themeShortcut(c)
@@ -410,6 +434,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 			})
 		})
 	})
+	a.deviceInspector(c, snap)
 	a.pairDialog(c, snap)
 	a.nodeConfigDialog(c, snap)
 	a.sshHostDialogs(c, snap)
@@ -490,6 +515,9 @@ func (a *App) navigate(next page, snap state.AppSnapshot) {
 		return
 	}
 	a.page = next
+	if next != jobsPage {
+		a.tasks.fromDevices, a.tasks.fromAlerts, a.tasks.openLog = false, false, ""
+	}
 	switch next {
 	case settingsPage:
 		a.settings = newSettingsForm(snap)
@@ -505,17 +533,24 @@ func (a *App) navigate(next page, snap state.AppSnapshot) {
 }
 
 func (a *App) openTask(snap state.AppSnapshot, target string) {
-	if snap.WorkerOnly || snap.Connection != state.Connected || snap.Submitting {
+	if snap.WorkerOnly || snap.Connection != state.Connected || snap.Submitting || snap.Paused {
 		return
+	}
+	a.devices.inspecting = false
+	if a.page == nodesPage {
+		a.tasks.fromDevices = true
 	}
 	a.navigate(jobsPage, snap)
 	if a.tasks.form.kind == "" {
 		a.tasks.formRevision++
 		a.tasks.form = newTaskForm()
 	}
+	if a.tasks.form.target != target {
+		a.tasks.form.agentChosen = false
+	}
+	a.tasks.form.target = target
 	if target != "" {
 		a.store.SetTaskViewMode(state.TaskViewJobs)
-		a.tasks.form.target = target
 	}
 	a.tasks.form.open = true
 }

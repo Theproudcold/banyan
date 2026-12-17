@@ -78,6 +78,25 @@ func cloneJob(job protocol.JobRecord) protocol.JobRecord {
 
 func (s *AppStore) RefreshJobs() { s.refresh() }
 
+// OpenDeviceJobs changes the filter and selection together. A prior session or
+// page must never hide the job that the device or alert linked to.
+func (s *AppStore) OpenDeviceJobs(nodeID, status, id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing || s.snap.WorkerOnly || id != "" && !protocol.ValidJobID(id) {
+		return
+	}
+	s.snap.TaskViewMode = TaskViewJobs
+	s.snap.SelectedSessionID, s.snap.SelectedSession, s.snap.SelectedSessionError = "", nil, ""
+	if id == "" {
+		s.clearSelectionLocked()
+	} else {
+		s.selectJobLocked(id, nil)
+	}
+	s.snap.JobsTotal = 0
+	s.setJobFilterLocked(client.JobFilter{NodeID: nodeID, Status: status, Limit: JobsPerPage})
+}
+
 func (s *AppStore) FilterJobs(nodeID, status string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -16,13 +16,18 @@
     return readPanel('watchdog', signal => api(watchdogPath, {signal}), renderWatchdog, by('watchdog-error'), onlyIdle);
   }
   function renderWatchdog(snapshot) {
+    activeHealth = (snapshot.active_jobs || []).map(job => ({...job, request: {kind: job.kind}}));
+    if (status) {
+      renderStatus();
+      renderJobs();
+    }
     const alerts = snapshot.alerts || [];
     const count = alerts.filter(alert => !alert.acknowledged).length;
     const counter = by('watchdog-count');
     if (counter.firstChild?.nodeValue !== String(count)) {
       counter.replaceChildren(String(count), make('span', ' 条未确认告警', 'visually-hidden'));
     }
-    counter.hidden = false;
+    counter.hidden = !count;
     counter.classList.toggle('warn', count > 0);
     by('open-watchdog').classList.toggle('attention', count > 0);
     if (!watchdogDrawer.open) return;

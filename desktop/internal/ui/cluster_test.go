@@ -70,7 +70,11 @@ func TestRouterAndNodeTokensDialogs(t *testing.T) {
 		snap.Tokens = []hub.TokenInfo{{NodeID: "static-runner", Source: "config"}, {NodeID: "runner", Source: "store"}}
 		snap.IssuedToken = &hub.IssuedToken{NodeID: "runner", Token: "one-time"}
 		tester := shellTester(app, snap, 1400, 1000)
-		click(t, tester, "节点令牌")
+		click(t, tester, "集群管理")
+		if err := tester.ChooseMenuItem("节点令牌"); err != nil {
+			t.Fatal(err)
+		}
+		tester.Frame()
 		for _, label := range []string{"节点 ID", "静态配置", "动态签发", "复制 Token", "复制初始化命令", "吊销"} {
 			requireText(t, tester, label)
 		}

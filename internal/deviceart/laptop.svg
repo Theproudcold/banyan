@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="90" height="80" viewBox="0 0 90 80">
+<ellipse cx="47" cy="61" rx="36" ry="10" fill="#223f35" opacity=".09"/>
+<g transform="translate(2 -6)">
+<path d="M5 23Q4 20 7 18L55 4Q59 3 61 6L66 43 9 61Z" fill="#8e9da6"/>
+<g transform="matrix(.93 -.29 .12 1 6 22)">
+<rect width="58" height="39" rx="4" fill="#233a39"/>
+<rect x="2.5" y="2.7" width="53" height="32" rx="2" fill="#d8e7ff"/>
+<path d="M2.6 28 Q18 8 37 18 T55.4 14 V33Q55.4 35 53 35 H5Q2.6 35 2.6 32Z" fill="#86a5d6"/>
+<path d="M2.6 21Q18 8 31 22T55.4 21V33Q55 35 53 35H5Q2.6 35 2.6 32Z" fill="#49659b"/>
+<path d="M2.6 28Q12 33 30 25T55.4 29V33Q55 35 53 35H5Q2.6 35 2.6 32Z" fill="#1c4040" opacity=".4"/>
+<path d="M5 4h28L8 32H5Z" opacity=".12" fill="white"/>
+</g>
+<path d="M10 60 65 43 83 53 83 57 31 76 10 64Z" fill="#83959f"/>
+<path d="M10 60 64 43 84 54 31 73Z" fill="#e0e7eb"/>
+<path d="m17 60 45-14 10 5-45 15z" fill="#415265"/>
+<path d="m20 62 46-15m-43 17 46-15m-46 9 10 6m-4-8 10 6m-4-8 10 6m-4-8 10 6m-4-8 10 6m-4-8 10 6" stroke="#a4b0bc" stroke-width=".85"/>
+<path d="m42 63 13-4 6 3-13 4z" fill="#aebbc4"/>
+<path d="m30 73 53-19v3L31 76z" fill="#99a8b1"/>
+</g>
+</svg>

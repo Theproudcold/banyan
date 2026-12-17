@@ -33,6 +33,8 @@ type tasksView struct {
 	tab                                    int
 	splitWidth                             float32
 	narrowDetail                           bool
+	fromDevices, fromAlerts                bool
+	openLog                                string
 	logGrep, logOffset, logLimit, logError string
 	logRegex                               bool
 	logHistory                             []int
@@ -117,6 +119,9 @@ func (a *App) jobs(c *native.Context, snap state.AppSnapshot) {
 		tasks.summaryEditor, tasks.diffEditor, tasks.logEditor = codePane{}, codePane{}, codePane{}
 		tasks.pendingClipboard, tasks.patchBusy = "", false
 	}
+	if tasks.openLog != "" && tasks.openLog == snap.SelectedJobID && !sessionMode && !workflowMode {
+		tasks.tab, tasks.narrowDetail, tasks.openLog = logTab, true, ""
+	}
 	if tasks.workflowID != snap.SelectedWorkflowID {
 		tasks.workflowID = snap.SelectedWorkflowID
 		if workflowMode && tasks.workflowID != "" {
@@ -149,6 +154,21 @@ func (a *App) jobs(c *native.Context, snap state.AppSnapshot) {
 	}
 	native.Column(c.Key("task-toolbar")).FillWidth().Shrink(0).Gap(theme.Space2).Children(func() {
 		native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
+			if tasks.fromDevices || tasks.fromAlerts {
+				label := "返回设备"
+				if tasks.fromAlerts {
+					label = "返回告警"
+				}
+				if ghostAction(c, label) {
+					if tasks.fromAlerts {
+						a.cluster.watchdogOpen = true
+						tasks.fromAlerts = false
+					} else {
+						a.navigate(nodesPage, snap)
+					}
+					c.Invalidate()
+				}
+			}
 			heading(c, "任务")
 			modes := []string{state.TaskViewSessions, state.TaskViewJobs, state.TaskViewWorkflows}
 			mode := max(0, slices.Index(modes, snap.TaskViewMode))
@@ -164,7 +184,7 @@ func (a *App) jobs(c *native.Context, snap state.AppSnapshot) {
 			if secondary(c, "路由与触发", snap.Connection != state.Connected || snap.Busy) {
 				a.openRouter()
 			}
-			if action(c, "新建任务", iconPlus, true, snap.Connection != state.Connected || snap.Submitting) {
+			if action(c, "新建任务", iconPlus, true, snap.Connection != state.Connected || snap.Submitting || snap.Paused) {
 				a.openTask(snap, "")
 			}
 		})
@@ -336,6 +356,11 @@ func (a *App) jobDetail(c *native.Context, snap state.AppSnapshot) {
 			}
 			subheading(c, title).Grow(1).MinWidth(0)
 			statusPill(c, label, colors)
+			if draft, ok := retryCommand(*job); ok && secondary(c, "修改后重试", snap.Connection != state.Connected || snap.Submitting || snap.Paused) {
+				a.tasks.formRevision++
+				a.tasks.form = draft
+				c.Invalidate()
+			}
 			if !job.Terminal() && job.Status != protocol.Cancelling &&
 				danger(c, "取消任务", snap.Busy || snap.Connection != state.Connected) {
 				a.confirm("取消任务", "主机将向执行设备发送取消请求。", "取消任务", func() { a.store.CancelJob(job.JobID) })

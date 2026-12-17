@@ -38,6 +38,9 @@ func TestRemoteNodeConfigEntryPermissions(t *testing.T) {
 				c.SetTheme(app.nativeTheme(false))
 				app.shell(c, snap)
 			}, 1100, 900)
+			if !tt.workerOnly {
+				click(t, tester, "构建设备")
+			}
 			button, visible := tester.AccessByRole(native.RoleButton, "管理能力")
 			if tt.workerOnly && visible || !tt.workerOnly && (!visible || !button.Disabled) {
 				t.Fatalf("unexpected capability management entry: visible=%v, control=%+v", visible, button)
@@ -108,6 +111,7 @@ func TestRemoteNodeConfigDialog(t *testing.T) {
 		app.shell(c, store.Snapshot())
 		app.confirmDialog(c)
 	}, 1100, 900)
+	click(t, tester, "构建设备")
 	click(t, tester, "管理能力")
 	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.NodeConfig.Revision == 1 })
 	tester.Frame()

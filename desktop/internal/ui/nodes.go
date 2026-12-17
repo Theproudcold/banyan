@@ -19,107 +19,124 @@ import (
 )
 
 func (a *App) nodes(c *native.Context, snap state.AppSnapshot) {
-	online, running := snap.OnlineAndRunning()
-	sshHosts := make(map[string]*sshhost.HostView, len(snap.SSHHosts))
-	for i := range snap.SSHHosts {
-		sshHosts[snap.SSHHosts[i].Config.ID] = &snap.SSHHosts[i]
-	}
-	total := len(snap.Nodes) + len(sshHosts)
-	for _, node := range snap.Nodes {
-		if sshHosts[node.ID] != nil {
-			total--
+	entries := deviceEntries(snap)
+	view := &a.devices
+	disabled := snap.Connection != state.Connected || snap.Busy
+	online, running := 0, 0
+	for _, d := range entries {
+		if d.node.Online {
+			online++
+			running += d.running()
 		}
 	}
-	native.Row(c.Key("device-toolbar")).FillWidth().Gap(theme.Space3).Wrap().AlignItems(native.Center).Children(func() {
-		heading(c, "设备")
-		label := fmt.Sprintf("%d / %d 在线 · %d 项运行中", online, total, running)
-		colors := good
-		if snap.Connection != state.Connected || online == 0 {
-			colors = neutral
-		}
-		if snap.Paused {
-			label += " · 已暂停"
-			colors = bad
-		}
-		statusPill(c, label, colors)
-		hubHost := hubHostLabel(snap.HubURL)
-		hubLabel := "调度主机 " + cmp.Or(snap.HubName, hubHost)
-		if snap.HubName != "" && snap.HubURL != "" {
-			hubLabel = fmt.Sprintf("调度主机 %s · %s", snap.HubName, hubHost)
-		}
-		muted(c, hubLabel).Grow(1).MinWidth(0).MaxLines(1)
-		native.Row(c).Gap(theme.Space2).Shrink(0).Children(func() {
+	native.Row(c.Key("device-toolbar")).FillWidth().Wrap().Gap(theme.Space2).AlignItems(native.Center).Children(func() {
+		native.Column(c).Grow(1).MinWidth(170).Gap(theme.Space1).Children(func() {
+			heading(c, "设备")
 			if snap.WorkerOnly {
 				badge(c, "仅执行权限", neutral)
 				return
 			}
-			disabled := snap.Connection != state.Connected || snap.Busy
-			if secondary(c, fmt.Sprintf("告警（%d）", snap.UnackedAlerts), disabled) {
-				a.cluster.watchdogOpen = true
-			}
-			if secondary(c, "节点令牌", disabled) {
+			native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Children(func() {
+				statusDot(c, fmt.Sprintf("%d / %d 台在线", online, len(entries)), good)
+				if ghostAction(c, fmt.Sprintf("%d 项任务运行中", running)) {
+					a.deviceJobs(snap, "", protocol.Running, "")
+				}
+			})
+		})
+		if snap.WorkerOnly {
+			return
+		}
+		if action(c, "添加设备", iconDevice, false, disabled) {
+			a.openPair(snap)
+			c.Invalidate()
+		}
+		if action(c, "新建任务", iconPlus, true, disabled || snap.Paused || snap.Submitting) {
+			a.openTask(snap, "")
+		}
+		native.PopoverMenuButton(c.Key("cluster-menu"), "集群管理", func(m *native.Menu) {
+			if m.Item("节点令牌").Disabled(disabled).Chosen() {
 				a.openNodeTokens()
 			}
-			label, icon := "全部暂停", iconPause
-			if snap.Paused {
-				label, icon = "恢复全部", iconPlay
-			}
-			if action(c, label, icon, false, disabled) {
+			if !snap.Paused && m.Item("全部暂停").Disabled(disabled).Chosen() {
 				a.toggleGlobal(snap)
 			}
-			if action(c, "添加设备", iconPlus, true, disabled) {
-				a.openPair(snap)
-				c.Invalidate()
+		}).MinHeight(34).FontSize(theme.Small)
+	})
+	if snap.Paused {
+		native.Row(c).FillWidth().Padding(theme.Space2, theme.Space3).Gap(theme.Space2).AlignItems(native.Center).Background(paletteOf(c).RedSurface).Radius(theme.Control).Children(func() {
+			text(c, "已暂停派发新任务").Grow(1).TextColor(paletteOf(c).Red)
+			if !snap.WorkerOnly && secondary(c, "恢复全部", disabled) {
+				a.toggleGlobal(snap)
 			}
 		})
+	}
+	if snap.WorkerOnly {
+		a.devices = deviceView{}
+		for _, d := range entries {
+			a.nodeCard(c.Key(d.node.ID), snap, d.node, d.local, nil)
+		}
+		if len(entries) == 0 {
+			a.localServiceCard(c, snap)
+		}
+		return
+	}
+	names := []string{"全部", "运行中", "空闲", "暂停接单", "离线"}
+	var counts [5]int
+	var visible []deviceEntry
+	for _, d := range entries {
+		if !d.matches(view.query) {
+			continue
+		}
+		matches := d.states(snap.Paused)
+		for i, on := range matches {
+			if on {
+				counts[i]++
+			}
+		}
+		if matches[view.filter] {
+			visible = append(visible, d)
+		}
+	}
+	for i, name := range names {
+		names[i] = fmt.Sprintf("%s %d", name, counts[i])
+	}
+	native.Row(c.Key("device-filters")).FillWidth().Wrap().AlignItems(native.Center).Gap(theme.Space2).Children(func() {
+		smoothSegmented(c, "device-states", &view.filter, "设备状态", false, names...)
+		native.Box(c).Grow(1)
+		native.SearchField(c.Key("device-query"), &view.query).Label("搜索设备").Placeholder("搜索设备或能力").Width(180).MinHeight(34)
+		smoothSegmented(c, "device-layout", &view.layout, "设备视图", false, "卡片", "列表")
 	})
-	hasLocal := snap.Prefs.Mode == host.Host || snap.Prefs.Mode == host.Worker
-	if total == 0 && !hasLocal {
-		card(c).FillWidth().Children(func() {
-			muted(c, "设备注册后会显示在这里")
+	showLocal := (snap.Prefs.Mode == host.Host || snap.Prefs.Mode == host.Worker) && (len(entries) == 0 || !entries[0].local) && view.filter == 0 && strings.TrimSpace(view.query) == ""
+	if len(visible) == 0 && !showLocal {
+		card(c).FillWidth().AlignItems(native.Center).Children(func() {
+			if len(entries) == 0 {
+				muted(c, "暂无设备，请添加设备或等待副机连接")
+				return
+			}
+			muted(c, "没有匹配的设备")
+			if secondary(c, "清除筛选", false) {
+				view.query, view.filter = "", 0
+				c.Invalidate()
+			}
 		})
 		return
 	}
 	w, _ := c.Size()
-	columns := 2
-	if w >= 1310 {
-		columns = 3
-	}
-	if w < 860 {
-		columns = 1
+	columns := 1
+	if view.layout == 0 {
+		switch {
+		case w >= 1240:
+			columns = 3
+		case w >= 860:
+			columns = 2
+		}
 	}
 	native.Grid(c).FillWidth().Columns(columns).Gap(theme.Space3).Children(func() {
-		localID := snap.Runtime.NodeID
-		render := func(node state.Node, local bool) {
-			sshHost := sshHosts[node.ID]
-			if sshHost != nil && !node.Online {
-				return
-			}
-			a.nodeCard(c.Key(node.ID), snap, node, local, sshHost)
-			delete(sshHosts, node.ID)
+		if showLocal {
+			a.localServiceCard(c.Key("local-service"), snap)
 		}
-		if hasLocal {
-			found := false
-			for _, node := range snap.Nodes {
-				if node.ID == localID && (snap.Prefs.Mode != host.Host || snap.Runtime.WorkerRunning) {
-					render(node, true)
-					found = true
-					break
-				}
-			}
-			if !found {
-				a.localServiceCard(c.Key("local-service"), snap)
-			}
-		}
-		for _, node := range snap.Nodes {
-			if !hasLocal || node.ID != localID {
-				render(node, false)
-			}
-		}
-		for _, host := range snap.SSHHosts {
-			if sshHosts[host.Config.ID] != nil {
-				a.sshHostCard(c.Key(host.Config.ID), snap, host)
-			}
+		for _, d := range visible {
+			a.deviceTile(c.Key(d.node.ID), snap, d, view.layout == 1)
 		}
 	})
 }
@@ -162,7 +179,7 @@ func (a *App) localMenu(c *native.Context, snap state.AppSnapshot, node state.No
 		if node.Paused {
 			label = "恢复本机接单"
 		}
-		if !snap.WorkerOnly && menu.Item(label).Disabled(!current || !snap.Runtime.WorkerRunning || snap.Busy).Chosen() {
+		if !snap.WorkerOnly && menu.Item(label).Disabled(!current || !snap.Runtime.WorkerRunning || snap.Busy || snap.Paused).Chosen() {
 			a.toggleNode(snap, node)
 		}
 		if snap.Runtime.WorkerRunning {
@@ -306,13 +323,10 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 		native.Box(c).FillWidth().Height(1).Background(paletteOf(c).Line)
 		native.Row(c).Gap(6).Wrap().Children(func() {
 			if action(c, "查看任务", iconTask, false, false) {
-				a.store.FilterJobs(node.ID, "")
-				a.store.SetTaskViewMode(state.TaskViewJobs)
-				a.tasks.query, a.tasks.narrowDetail = "", false
-				a.navigate(jobsPage, snap)
+				a.deviceJobs(snap, node.ID, "", "")
 				c.Invalidate()
 			}
-			if action(c, "派发任务", iconArrow, false, !current || snap.Busy || snap.Submitting) {
+			if action(c, "派发任务", iconArrow, false, !current || snap.Busy || snap.Submitting || !acceptingTasks(node) || snap.Paused) {
 				a.openTask(snap, node.ID)
 				c.Invalidate()
 			}
@@ -328,7 +342,7 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 			if node.Paused {
 				label, icon = "恢复接单", iconPlay
 			}
-			if action(c, label, icon, false, !current || snap.Busy || local && !snap.Runtime.WorkerRunning) {
+			if !local && action(c, label, icon, false, !current || snap.Busy || snap.Paused) {
 				a.toggleNode(snap, node)
 			}
 		})
@@ -343,20 +357,37 @@ func (a *App) toggleGlobal(snap state.AppSnapshot) {
 		a.store.SetPause("", false)
 		return
 	}
-	a.confirm("全部暂停", "主机将停止分派新任务。正在执行的图形和插件任务会收到取消请求。", "全部暂停",
+	a.confirm("全部暂停", pauseImpact(snap, "", "所有设备"), "全部暂停",
 		func() { a.store.SetPause("", true) })
 }
 
 func (a *App) toggleNode(snap state.AppSnapshot, node state.Node) {
-	if snap.WorkerOnly || snap.Busy || snap.Connection != state.Connected || !node.Online {
+	if snap.WorkerOnly || snap.Busy || snap.Connection != state.Connected || !node.Online || snap.Paused {
 		return
 	}
 	if node.Paused {
 		a.store.SetPause(node.ID, false)
 		return
 	}
-	a.confirm("暂停接单", "此设备将停止接收新任务。正在执行的图形和插件任务会收到取消请求。", "暂停接单",
+	a.confirm("暂停接单", pauseImpact(snap, node.ID, cmp.Or(node.Name, node.ID)), "暂停接单",
 		func() { a.store.SetPause(node.ID, true) })
+}
+
+func pauseImpact(snap state.AppSnapshot, nodeID, name string) string {
+	body := name + "将停止接收新任务。正在执行的图形和插件任务会收到取消请求，其他任务会继续。"
+	if snap.Watchdog == nil || snap.WatchdogError != "" {
+		return body
+	}
+	var affected []string
+	for _, job := range snap.Watchdog.ActiveJobs {
+		if (nodeID == "" || job.NodeID == nodeID) && job.CancelOnPause {
+			affected = append(affected, activityTitle(job))
+		}
+	}
+	if len(affected) > 0 {
+		body += fmt.Sprintf("\n当前涉及 %d 项任务，%s。", len(affected), strings.Join(affected[:min(3, len(affected))], "、"))
+	}
+	return body
 }
 
 func (a *App) openPair(snap state.AppSnapshot) {

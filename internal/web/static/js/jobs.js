@@ -1,4 +1,4 @@
-  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const wideJobs = matchMedia('(min-width: 1000px)');
   const tabs = [...by('drawer-tabs').querySelectorAll('[role="tab"]')];
   const stateNames = {
     pending: '等待分派', queued: '排队中', dispatched: '已分派', running: '运行中',
@@ -26,6 +26,7 @@
   const stateName = name => Object.hasOwn(stateNames, name) ? stateNames[name] : '未知状态';
   const kindName = kind => Object.hasOwn(kindNames, kind) ? kindNames[kind] : '任务';
   function jobTitle(job) {
+    if (job.title || job.session?.title) return job.title || job.session.title;
     const kind = job.request?.kind;
     if (kind === 'remote_agent') return [kindName(kind), job.agent, job.model].filter(Boolean).join(' · ');
     return job.request?.command || job.plugin?.tool || kindName(kind);
@@ -59,24 +60,23 @@
       control.setAttribute('aria-pressed', control.dataset.filter === statusFilter);
     }
   }
-  function viewNodeJobs(id) {
+  function viewNodeJobs(id, running = false) {
+    by('node-detail').close();
+    by('node-message').textContent = '';
+    showSection(true);
     selectJobView(false);
-    statusFilter = 'all';
+    statusFilter = running ? 'active' : 'all';
     by('job-search').value = '';
     by('job-node-filter').value = id;
     updateFilters();
     renderJobs();
-    const section = by('jobs-section');
-    section.style.setProperty('--header-offset', by('top').offsetHeight + 12 + 'px');
-    by('jobs-title').focus({preventScroll: true});
-    section.scrollIntoView({behavior: reduceMotion.matches ? 'auto' : 'smooth', block: 'start'});
   }
   function renderJobs() {
     const body = by('jobs');
     const focusKey = body.contains(document.activeElement) && document.activeElement.dataset.focusKey;
     const node = by('job-node-filter').value;
     const query = by('job-search').value.trim().toLowerCase();
-    const visible = jobs.filter(job => {
+    const visible = dashboardJobs().filter(job => {
       if (node && job.node_id !== node) return false;
       if (statusFilter === 'active' && !jobActive(job)) return false;
       if (statusFilter === 'succeeded' && job.status !== 'succeeded') return false;
@@ -109,11 +109,12 @@
       row.dataset.selected = '';
       row.setAttribute('aria-current', 'true');
     }
-    row.addEventListener('click', () => void openJob(job, 'summary', row));
+    const defaultTab = jobActive(job) ? 'live' : 'summary';
+    row.addEventListener('click', () => void openJob(job, defaultTab, row));
     row.addEventListener('keydown', event => {
       if (event.target === row && (event.key === 'Enter' || event.key === ' ')) {
         event.preventDefault();
-        void openJob(job, 'summary', row);
+        void openJob(job, defaultTab, row);
       }
     });
     const title = make('td');
@@ -154,6 +155,7 @@
   }
   async function cancelJob(job) {
     if (!jobActive(job) || cannotCancel(job)) return;
+    if (!window.confirm('取消「' + jobTitle(job) + '」？将向 ' + nodeName(job.node_id) + ' 发送取消请求。')) return;
     const id = job.job_id;
     const scope = session;
     const target = detail?.job.job_id === id ? by('detail-error') : by('error');
@@ -195,9 +197,11 @@
     }
   }
   async function openJob(job, tab, opener) {
+    const docked = wideJobs.matches && by('jobs').contains(opener);
+    if (drawer.open && detail?.docked !== docked) drawer.close();
     discardDetail();
     const record = {
-      job, scope: new AbortController(), opener: opener.dataset.focusKey,
+      job, docked, scope: new AbortController(), opener: opener.dataset.focusKey,
       openerDialog: opener.closest('dialog'), openerList: opener.closest('.record-list'), activeTab: 'summary'
     };
     detail = record;
@@ -205,7 +209,15 @@
     renderDetailHeader(record);
     updateTabs(record);
     selectTab(record, tab);
-    if (!drawer.open) drawer.showModal();
+    if (!drawer.open) {
+      if (docked) {
+        by('job-box').append(drawer);
+        drawer.show();
+      } else {
+        document.body.append(drawer);
+        drawer.showModal();
+      }
+    }
     try {
       const loaded = await api(jobPath(job.job_id), {signal: record.scope.signal});
       if (detail !== record) return;
@@ -237,6 +249,7 @@
     by('image-picker').replaceChildren();
   }
   function closeDrawer() {
+    if (!detail) return;
     const opener = detail?.opener;
     const parent = detail?.openerDialog;
     const list = detail?.openerList;
@@ -245,6 +258,10 @@
     discardDetail();
     if (parent?.open) {
       (findFocus(list || parent, opener) || parent.querySelector('[data-close-panel]'))?.focus({preventScroll: true});
+      return;
+    }
+    if (!by('devices-section').hidden) {
+      (findFocus(by('nodes'), opener) || by('nodes-title')).focus({preventScroll: true});
       return;
     }
     const original = findFocus(by('jobs'), opener);
@@ -440,6 +457,7 @@
         const payload = JSON.parse(data);
         if (event === 'log') {
           knownStreams.add(id);
+          note.textContent = '正在接收实时输出';
           tail.appendData(payload.chunk);
           if (tail.length > maxTail) tail.deleteData(0, tail.length - maxTail);
           if (record.activeTab === 'live' && by('auto-scroll').checked) scrollLive();
@@ -449,6 +467,7 @@
           note.textContent = (finished ? '实时输出已结束 · ' : '任务状态 · ') + stateName(payload.status);
           if (payload.job_id === id) {
             jobs = jobs.map(job => job.job_id === id ? payload : job);
+            if (status) renderStatus();
             renderJobs();
             updateDetail(record, payload);
           }
@@ -628,12 +647,13 @@
 
   function jobLink(id, key, nodeID) {
     return recordLink('任务 ' + id, key, 'drawer', event => {
-      const job = jobs.find(entry => entry.job_id === id) || {job_id: id, node_id: nodeID};
-      void openJob(job, 'summary', event.currentTarget);
+      const job = dashboardJobs().find(entry => entry.job_id === id) || {job_id: id, node_id: nodeID};
+      void openJob(job, jobActive(job) ? 'live' : jobFailed(job) ? 'log' : 'summary', event.currentTarget);
     });
   }
 
   function selectJobView(showWorkflows) {
+    if (detail?.docked && showWorkflows) closeDrawer();
     by('job-box').hidden = showWorkflows;
     by('job-count').hidden = showWorkflows;
     by('workflow-box').hidden = !showWorkflows;

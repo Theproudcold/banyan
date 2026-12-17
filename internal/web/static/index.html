@@ -34,6 +34,15 @@
   <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
   <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h13m-5-5 5 5-5 5"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 9a6 6 0 1 1 12 0c0 5 2 5 2 8H4c0-3 2-3 2-8Zm4 11q2 2 4 0"/></symbol>
+  <symbol id="i-jobs" viewBox="0 0 24 24"><path d="M10 5h11M10 12h11M10 19h11M2 5l1.5 1.5L6 3.7M2 12l1.5 1.5L6 10.7M3 19h2"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M3 5h1m4 0h13M3 12h1m4 0h13M3 19h1m4 0h13"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><path d="M4.5 12h.01M12 12h.01M19.5 12h.01" stroke-width="3.5"/></symbol>
+  <symbol id="i-cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7Zm0 20V12L3 7m18 0-9 5"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4v16l14-8z"/></symbol>
 </svg>
 <section class="gate" id="gate" aria-labelledby="gate-title">
   <div class="gate-card">
@@ -55,44 +64,56 @@
   </div>
 </section>
 <div class="workbench" id="workbench" hidden>
-  <header class="top" id="top">
-    <div class="container top-inner">
-      <div class="top-identity">
-        <h1 class="brand" id="workbench-title" tabindex="-1"><svg class="brand-icon" aria-hidden="true"><use href="#i-brand"/></svg>Banyan</h1>
-        <div class="connection ok" id="connection" role="status">
-          <span class="dot pulse" aria-hidden="true"></span><strong id="connection-state">已连接</strong><span class="muted" id="connection-host"></span>
+  <aside id="top">
+    <h1 class="brand" id="workbench-title" tabindex="-1"><svg class="brand-icon" aria-hidden="true"><use href="#i-brand"/></svg>banyan</h1>
+    <nav aria-label="主导航">
+      <button type="button" id="nav-devices" aria-current="page"><svg class="icon" aria-hidden="true"><use href="#i-device"/></svg>设备</button>
+      <button type="button" id="nav-jobs"><svg class="icon" aria-hidden="true"><use href="#i-jobs"/></svg>任务 <span class="badge ok numeric" id="active" aria-label="运行中任务"></span></button>
+      <button type="button" id="open-watchdog" aria-haspopup="dialog" aria-controls="watchdog-drawer"><svg class="icon" aria-hidden="true"><use href="#i-bell"/></svg>告警 <span class="badge numeric" id="watchdog-count" role="status" hidden></span></button>
+      <button type="button" id="open-router" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-cluster"/></svg>路由与触发</button>
+    </nav>
+    <div class="grove" aria-hidden="true"><!--grove--></div>
+    <div class="host-bar">
+      <div class="connection ok" id="connection" role="status">
+        <strong id="connection-host"></strong>
+        <span><span class="dot pulse" aria-hidden="true"></span><span id="connection-state">已连接</span></span>
+      </div>
+      <button class="quiet icon-only" id="lock" type="button" aria-label="锁定" title="锁定"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg></button>
+    </div>
+  </aside>
+  <main>
+    <p class="notice" id="error" role="alert"></p>
+    <div class="paused-note" id="paused-note" hidden>已暂停派发新任务<button type="button" id="resume-all">恢复全部</button></div>
+    <section id="devices-section" aria-labelledby="nodes-title">
+      <div class="section-head">
+        <div>
+          <h2 id="nodes-title" tabindex="-1">设备</h2>
+          <div class="device-totals"><span><span class="dot ok"></span> <span id="online" aria-label="在线设备"></span> 台在线</span><button type="button" id="running-jobs" class="quiet"></button></div>
+        </div>
+        <div class="actions">
+          <button class="primary" id="add-device" type="button" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加设备</button>
+          <button type="button" id="cluster-more" aria-label="集群管理" title="集群管理" class="icon-only" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
         </div>
       </div>
-      <div class="actions">
-        <button class="primary" id="open-connect" type="button" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加设备 / 接入</button>
-        <button id="open-watchdog" type="button" aria-haspopup="dialog" aria-controls="watchdog-drawer"><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg>Watchdog <span class="badge numeric" id="watchdog-count" role="status" hidden></span></button>
-        <button id="open-router" type="button" aria-haspopup="dialog" aria-controls="router-drawer">路由与触发</button>
-        <button class="danger" id="pause-all" type="button">全部暂停</button>
-        <button class="quiet" id="lock" type="button"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>锁定</button>
-      </div>
-    </div>
-  </header>
-  <main class="container">
-    <p class="notice" id="error" role="alert"></p>
-    <dl class="health" aria-label="集群概况">
-      <div><svg class="icon" aria-hidden="true"><use href="#i-device"/></svg><dt>在线设备</dt><dd id="online"></dd></div>
-      <div><svg class="icon" aria-hidden="true"><use href="#i-activity"/></svg><dt>运行中任务</dt><dd id="active"></dd></div>
-      <div><svg class="icon" aria-hidden="true"><use href="#i-cluster"/></svg><dt>集群状态</dt><dd id="cluster-state" class="cluster-state"></dd></div>
-      <div class="savings"><dt>日志节省</dt><dd id="saved"></dd></div>
-    </dl>
-    <section class="dashboard-section" aria-labelledby="nodes-title">
-      <div class="section-head">
-        <div class="section-title"><h2 id="nodes-title">设备</h2><small id="node-count"></small></div>
-        <div class="actions">
-          <button class="primary" id="open-ssh-host" type="button" aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加 SSH 云主机</button>
-          <button id="open-ssh-settings" type="button" aria-haspopup="dialog">下载镜像</button>
-          <button id="open-tokens" type="button" aria-haspopup="dialog" aria-controls="token-modal">节点令牌</button>
-          <button id="refresh" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
+      <div class="device-tools">
+        <div class="device-filters" id="device-filters" role="group" aria-label="筛选设备">
+          <button type="button" data-state="all">全部<span></span></button>
+          <button type="button" data-state="running">运行中<span></span></button>
+          <button type="button" data-state="idle">空闲<span></span></button>
+          <button type="button" data-state="paused">暂停接单<span></span></button>
+          <button type="button" data-state="offline">离线<span></span></button>
+        </div>
+        <div class="device-layout">
+          <label class="search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><input id="device-search" type="search" placeholder="搜索设备或能力" aria-label="搜索设备或能力"></label>
+          <div class="segments" role="group" aria-label="设备视图">
+            <button type="button" id="grid-view" aria-pressed="true" aria-label="卡片视图" title="卡片视图"><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg></button>
+            <button type="button" id="list-view" aria-pressed="false" aria-label="列表视图" title="列表视图"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg></button>
+          </div>
         </div>
       </div>
       <div class="nodes" id="nodes"></div>
     </section>
-    <section class="dashboard-section jobs-section" id="jobs-section" aria-labelledby="jobs-title">
+    <section class="jobs-section" id="jobs-section" aria-labelledby="jobs-title" hidden>
       <div class="section-head">
         <div class="section-title"><h2 id="jobs-title" tabindex="-1">任务记录</h2><small id="job-count"></small></div>
         <div class="segments" id="job-views" role="group" aria-label="任务记录视图">
@@ -127,6 +148,50 @@
     </section>
   </main>
 </div>
+<template id="device-art"><span class="art-desktop"><!--desktop--></span><span class="art-server"><!--server--></span><span class="art-gpu"><!--gpu--></span><span class="art-mini"><!--mini--></span><span class="art-laptop"><!--laptop--></span></template>
+<dialog class="modal" id="cluster-menu" aria-labelledby="cluster-menu-title">
+  <div class="modal-sheet">
+    <div class="dialog-head"><h2 id="cluster-menu-title">集群管理</h2><button type="button" class="quiet icon-only" data-close-panel aria-label="关闭" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <div class="management">
+      <div class="section-head"><span id="cluster-state"></span><span>日志节省 <strong id="saved"></strong></span></div>
+      <button id="refresh" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新设备状态</button>
+      <button id="open-tokens" type="button" aria-haspopup="dialog">节点令牌</button>
+      <button id="open-ssh-settings" type="button" aria-haspopup="dialog">默认下载镜像</button>
+      <button class="danger" id="pause-all" type="button">全部暂停</button>
+    </div>
+  </div>
+</dialog>
+<dialog class="modal" id="device-add" aria-labelledby="device-add-title">
+  <div class="modal-sheet">
+    <div class="dialog-head"><h2 id="device-add-title">添加设备</h2><button type="button" class="quiet icon-only" data-close-panel aria-label="关闭" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <div class="management">
+      <label class="field">配对权限<select id="pair-role"><option value="worker">副机 · 仅执行任务</option><option value="admin">控制端 · 完整管理权限</option></select></label>
+      <p class="muted" id="pair-hint"></p>
+      <div id="pair-data" hidden>
+        <div>配对码 <strong id="pair-code"></strong><span id="pair-time"></span></div>
+        <p id="pair-address"></p>
+      </div>
+      <p class="notice" role="status" id="pair-message"></p>
+      <div class="actions"><button class="primary" type="button" id="pair-create">生成配对码</button><button type="button" id="pair-copy" hidden><span>复制配对码</span></button></div>
+      <hr>
+      <button type="button" id="open-ssh-host" aria-haspopup="dialog">添加 SSH 云主机</button>
+      <button type="button" id="open-connect" aria-haspopup="dialog">接入 MCP 客户端 / 命令行</button>
+    </div>
+  </div>
+</dialog>
+<dialog class="drawer" id="node-detail" aria-labelledby="node-detail-title">
+  <div class="drawer-sheet">
+    <div class="dialog-head"><h2 id="node-detail-title">设备详情</h2><button type="button" class="quiet icon-only" data-close-panel aria-label="关闭" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <p id="node-message" class="notice" role="alert"></p>
+    <div id="node-info" class="management"></div>
+  </div>
+</dialog>
+<dialog class="modal" id="confirm-pause" aria-labelledby="confirm-pause-title">
+  <div class="modal-sheet">
+    <div class="dialog-head"><h2 id="confirm-pause-title">暂停接单</h2><button type="button" class="quiet icon-only" data-close-panel aria-label="关闭" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div>
+    <div class="management"><p id="pause-impact"></p><div class="actions"><button type="button" id="pause-dismiss">取消</button><button type="button" class="danger" id="pause-confirm">确认暂停</button></div></div>
+  </div>
+</dialog>
 <dialog class="drawer" id="drawer" aria-labelledby="drawer-title detail-title">
   <div class="drawer-sheet">
     <header class="drawer-header">

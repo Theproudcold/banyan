@@ -153,6 +153,9 @@ func (a *App) watchdogPanel(c *native.Context, snap state.AppSnapshot) {
 				muted(c, "重试任务 "+alert.ReplacementJobID).Selectable()
 			}
 			native.Row(c).Gap(theme.Space2).Wrap().Children(func() {
+				if secondary(c, "查看日志", disabled || !protocol.ValidJobID(alert.JobID)) {
+					a.deviceJobs(snap, alert.NodeID, "", alert.JobID)
+				}
 				if !alert.Acknowledged && secondary(c, "确认", disabled) {
 					a.store.AckWatchdogAlert(alert.AlertID, "ack")
 				}

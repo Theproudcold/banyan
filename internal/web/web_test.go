@@ -57,7 +57,10 @@ func TestEmbeddedDashboard(t *testing.T) {
 		"来自 banyan.json", "同时卸载远端服务并清理远端配置和二进制",
 		"'/api/ssh-hosts'", "sshPath + '/ssh-config'", "sshPath + '/settings'", "sshPath + '/test'", "'?cleanup_remote='",
 		"effective_binary_mirror_url", "default_binary_mirror_url", "secret_backend", "recent_stderr", "deploy_note",
-		"host_key_authorized", "host_key_fingerprint", "systemd_user_ok", "hosts.get(node.node_id)", "unregistered.map(host => offlineSSHCard(host))",
+		"host_key_authorized", "host_key_fingerprint", "systemd_user_ok", "hosts.get(node.node_id)",
+		"deviceSummary({node_id: host.config.id}, host)", "offlineSSHCard(host, node.remote_addr)",
+		"id=\"device-search\"", "id=\"device-filters\"", "id=\"node-detail\"", "id=\"confirm-pause\"",
+		"id=\"list-view\"", "id=\"nav-jobs\"", "id=\"pair-role\"", "api('/api/pair/create', postJSON({scope}))",
 		"status.hub_name", "appendNodeIdentity(identity, name, id, node.remote_addr)",
 	} {
 		if !strings.Contains(html, marker) {
@@ -200,6 +203,42 @@ func TestEmbeddedDashboardJavaScriptSyntax(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("dashboard JavaScript syntax: %v\n%s", err, out)
 		}
+	}
+}
+
+func TestDeviceSummary(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is unavailable")
+	}
+	source, err := os.ReadFile("static/js/nodes.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), node, "-")
+	cmd.Stdin = strings.NewReader(string(source) + `
+const assert = require('node:assert/strict');
+const status = {global_paused: false};
+const sshTarget = host => host.config.host;
+const worker = {node_id:'build', os:'darwin', online:true, paused:true, metrics:{active_jobs:1},
+  env:{devices:{docker_ready:true}}, agents:[{name:'Codex',status:'ready'}]};
+const active = deviceSummary(worker, null, [{job_id:'build-1'}]);
+assert.equal(active.running, 1);
+assert.equal(active.paused, true);
+assert.equal(active.idle, false);
+for (const term of ['macos','build','docker','codex']) assert.ok(active.search.includes(term));
+const offline = deviceSummary({...worker, online:false}, null, [{job_id:'build-1'}]);
+assert.equal(offline.offline, true);
+assert.equal(offline.running, 0);
+assert.equal(offline.active.length, 0);
+const ssh = deviceSummary({node_id:'cloud'}, {config:{id:'cloud',host:'example.test',name:'Runner'}});
+assert.ok(ssh.offline && ssh.search.includes('example.test'));
+assert.equal(ssh.name,'Runner');
+status.global_paused = true;
+assert.equal(deviceSummary({online:true}).idle, false);
+`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("device summaries: %v\n%s", err, out)
 	}
 }
 

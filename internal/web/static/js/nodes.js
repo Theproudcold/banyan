@@ -1,4 +1,5 @@
   const roleNames = {workstation: '工作站', runner: '执行机', server: '服务器'};
+  const systemName = os => ({windows: 'Windows', linux: 'Linux', darwin: 'macOS'}[os] || os);
   const refreshingNodes = new Set();
   let tokenVisit;
   let templateIndex = 0;
@@ -12,9 +13,10 @@
     const source = document.activeElement;
     pausePending = true;
     stopPoll();
-    by('error').textContent = '';
+    const note = by('node-detail').open ? by('node-message') : by('error');
+    note.textContent = '';
     by('pause-all').disabled = true;
-    for (const control of by('nodes').querySelectorAll('[data-pause-node]')) control.disabled = true;
+    for (const control of document.querySelectorAll('[data-pause-node], #resume-all')) control.disabled = true;
     try {
       const nextStatus = await api('/api/kill-switch', {
         method: 'POST', body: JSON.stringify({paused, ...(nodeID ? {node_id: nodeID} : {})})
@@ -22,8 +24,8 @@
       if (!scope.signal.aborted) status = nextStatus;
     } catch (error) {
       if (!scope.signal.aborted) {
-        delete by('error').dataset.source;
-        report(error, by('error'), '找不到该设备。');
+          delete note.dataset.source;
+          report(error, note, '找不到该设备。');
       }
     } finally {
       if (!scope.signal.aborted) {
@@ -41,7 +43,7 @@
     if (!status?.nodes?.some(node => node.node_id === id && node.online) || refreshingNodes.has(id)) return;
     const scope = session;
     const focusKey = document.activeElement?.dataset.focusKey;
-    const errorNote = by('error');
+    const errorNote = by('node-detail').open ? by('node-message') : by('error');
     refreshingNodes.add(id);
     errorNote.textContent = '';
     renderStatus();
@@ -90,7 +92,8 @@
   function renderStatus() {
     const hubHost = [status.hub_name, location.host].filter(Boolean).join(' · ');
     const connectionHost = by('connection-host');
-    connectionHost.textContent = connectionHost.title = hubHost;
+    connectionHost.textContent = status.hub_name || location.host;
+    connectionHost.title = hubHost;
     const nodes = status.nodes || [];
     const hosts = new Map(sshHosts.map(host => [host.config.id, host]));
     const registered = new Set(nodes.map(node => node.node_id));
@@ -101,8 +104,6 @@
     const saved = Number(stats.total_saved_bytes) || 0;
     const savings = stats.total_raw_bytes ? ' · ' + percent(100 * saved / stats.total_raw_bytes).toFixed(0) + '%' : '';
     by('online').textContent = online.length + ' / ' + count;
-    by('active').textContent = online.reduce((sum, node) => sum + (Number(node.metrics?.active_jobs) || 0), 0);
-    by('node-count').textContent = '共 ' + count + ' 台';
     by('saved').textContent = size(saved) + savings;
     by('saved').title = '原始 ' + size(stats.total_raw_bytes) + ' / 返回 ' + size(stats.total_returned_bytes);
     const cluster = by('cluster-state');
@@ -112,34 +113,160 @@
     const toggle = by('pause-all');
     toggle.textContent = paused ? '恢复分派' : '全部暂停';
     toggle.className = paused ? 'primary' : 'danger';
-    toggle.disabled = pausePending;
+    toggle.disabled = by('resume-all').disabled = pausePending;
+    by('paused-note').hidden = !paused;
+    renderDeviceGrid(nodes, hosts, unregistered);
+  }
 
+  function renderDeviceGrid(nodes, hosts, unregistered) {
+    const activeByNode = new Map();
+    for (const job of dashboardJobs()) {
+      if (!jobActive(job)) continue;
+      if (!activeByNode.has(job.node_id)) activeByNode.set(job.node_id, []);
+      activeByNode.get(job.node_id).push(job);
+    }
+    const devices = nodes.map(node => deviceSummary(node, hosts.get(node.node_id), activeByNode.get(node.node_id)));
+    for (const host of unregistered) devices.push(deviceSummary({node_id: host.config.id}, host));
+    const count = devices.reduce((sum, device) => sum + device.running, 0);
+    by('active').textContent = count;
+    by('active').hidden = count === 0;
+    by('running-jobs').textContent = count + ' 项任务运行中';
+    const query = by('device-search').value.trim().toLowerCase();
+    const matches = devices.filter(device => device.search.includes(query));
+    for (const filter of by('device-filters').children) {
+      const state = filter.dataset.state;
+      filter.setAttribute('aria-pressed', state === deviceFilter);
+      filter.querySelector('span').textContent = matches.filter(device => device[state]).length;
+    }
     const grid = by('nodes');
     const focusKey = grid.contains(document.activeElement) && document.activeElement.dataset.focusKey;
-    grid.replaceChildren(...nodes.map(node => {
-      const host = hosts.get(node.node_id);
-      return host && !node.online ? offlineSSHCard(host, node.remote_addr) : nodeCard(node, host);
-    }), ...unregistered.map(host => offlineSSHCard(host)));
-    if (!count) grid.append(make('p', '还没有设备。可添加 SSH 云主机或通过客户端接入。', 'empty'));
+    grid.replaceChildren(...matches.filter(device => device[deviceFilter]).map(nodeCard));
+    if (!devices.length) grid.append(make('p', '还没有设备。点击「添加设备」接入第一台副机。', 'empty'));
+    else if (!grid.childElementCount) {
+      const empty = make('div', '没有符合条件的设备。', 'empty');
+      empty.append(button('清除筛选', clearDeviceFilters, 'quiet'));
+      grid.append(empty);
+    }
     findFocus(grid, focusKey)?.focus({preventScroll: true});
+    if (by('node-detail').open) renderNodeDetail(devices.find(device => device.id === inspectedNode));
+  }
+
+  function deviceSummary(node, host, tasks = []) {
+    const id = node.node_id;
+    const name = node.name || host?.config.name || id;
+    const capabilities = (node.plugins || []).map(plugin => plugin.name);
+    for (const agent of node.agents || []) if (agent.status === 'ready') capabilities.push(agent.name);
+    const env = node.env?.devices;
+    if (env?.gpu_available) capabilities.push('GPU');
+    if (env?.docker_ready) capabilities.push('Docker');
+    if (env?.adb_authorized) capabilities.push('ADB · ' + env.adb_authorized + ' 台');
+    if (node.metrics?.interactive_desktop_ok) capabilities.push('图形桌面');
+    const active = node.online ? tasks : [];
+    const running = node.online ? Math.max(Number(node.metrics?.active_jobs) || 0, active.length) : 0;
+    const paused = node.online && (node.paused || status.global_paused);
+    const search = [id, name, node.remote_addr, node.os, systemName(node.os), node.arch, node.role, host && sshTarget(host),
+      ...capabilities, ...(node.capabilities || [])].join(' ').toLowerCase();
+    return {node, id, name, host, capabilities, active, search, all: true, paused, running,
+      offline: !node.online, idle: node.online && !paused && !running};
+  }
+
+  function machineArt(node) {
+    const kind = node.env?.devices?.gpu_available ? 'gpu' :
+      node.role === 'server' || node.os === 'linux' ? 'server' :
+      node.os === 'darwin' ? (node.role === 'runner' ? 'mini' : 'laptop') : 'desktop';
+    const art = by('device-art').content.querySelector('.art-' + kind + ' svg').cloneNode(true);
+    art.classList.add('machine');
+    art.setAttribute('aria-hidden', 'true');
+    return art;
+  }
+
+  function nodeCard(device) {
+    const {node, host, id, name, capabilities, running, paused, offline, active} = device;
+    const card = make('article', undefined, 'node' + (offline ? ' offline' : ''));
+    const head = make('div', undefined, 'node-head');
+    const inspect = () => {
+      inspectedNode = id;
+      renderNodeDetail(device);
+      by('node-detail').showModal();
+    };
+    const main = button('', inspect, 'device-title quiet');
+    main.dataset.focusKey = 'device:' + id;
+    main.setAttribute('aria-label', '查看 ' + name + ' 详情');
+    const identity = make('span', undefined, 'node-identity');
+    identity.append(make('strong', name), make('span', [systemName(node.os), node.arch].filter(Boolean).join(' · ') ||
+      (host ? sshTarget(host) : '系统未知'), 'muted'));
+    main.append(machineArt(node), identity);
+    main.title = [name, id, node.remote_addr].filter(Boolean).join(' · ');
+    const more = button('', inspect, 'quiet icon-only');
+    more.dataset.focusKey = 'more:' + id;
+    more.setAttribute('aria-label', name + ' 更多操作');
+    more.append(icon('more'));
+    head.append(main, more);
+    const metrics = node.metrics || {};
+    const meters = make('div', undefined, 'meters');
+    const memory = metrics.mem_total_mb ? 100 * metrics.mem_used_mb / metrics.mem_total_mb : null;
+    for (const [label, value] of [['CPU', metrics.cpu_percent], ['内存', memory]]) {
+      meters.append(meter(label, !offline && value != null ? Math.round(percent(value)) + '%' : '—', offline ? 0 : value));
+    }
+    const info = make('div', undefined, 'cap-line');
+    const copy = offline ? (host?.last_error || (host ? sshTarget(host) : '等待设备重新连接')) :
+      (paused && running ? '暂停接单 · ' : '') + (capabilities.join(' · ') || roleNames[node.role] || '通用任务');
+    info.append(icon('cube'), make('span', copy));
+    info.title = copy;
+    const foot = make('div', undefined, 'device-foot');
+    const state = offline ? '离线' : running ? '运行中' : paused ? '已暂停' : '空闲';
+    const label = make('span', undefined, offline ? 'muted' : paused && !running ? 'warn' : 'ok');
+    label.append(running ? icon('activity') : paused ? icon('pause') : dot(), state);
+    let action;
+    if (offline) {
+      action = button('连接详情', inspect, 'quiet');
+    } else if (running === 1 && active.length === 1) {
+      action = button('', event => void openJob(active[0], 'live', event.currentTarget), 'quiet');
+      action.append(make('span', jobTitle(active[0])));
+      action.title = '查看实时日志 · ' + jobTitle(active[0]);
+    } else if (paused && !status.global_paused && !running) {
+      action = button('恢复接单', () => void setPause(false, id), 'quiet');
+      action.disabled = pausePending;
+      action.dataset.pauseNode = id;
+    } else {
+      action = button(running ? '查看 ' + running + ' 项任务' : '查看任务', () => viewNodeJobs(id, !!running), 'quiet');
+    }
+    action.dataset.focusKey = 'action:' + id;
+    action.append(icon('expand'));
+    foot.append(label, action);
+    card.append(head, meters, info, foot);
+    return card;
+  }
+
+  function renderNodeDetail(device) {
+    const root = by('node-info');
+    const focus = root.contains(document.activeElement) && document.activeElement.dataset.focusKey;
+    if (!device) {
+      root.replaceChildren(make('p', '设备已移除。', 'muted'));
+      return;
+    }
+    const {node, host} = device;
+    const card = host && !node.online ? offlineSSHCard(host, node.remote_addr) : nodeDetail(node, host);
+    root.replaceChildren(card);
+    findFocus(root, focus)?.focus({preventScroll: true});
   }
   function appendNodeIdentity(identity, name, id, address) {
     if (address || (id && id !== name)) {
       identity.append(make('p', [id, address].filter(Boolean).join(' · '), 'muted mono'));
     }
   }
-  function nodeCard(node, host) {
+  function nodeDetail(node, host) {
     const {node_id: id, online, paused, metrics = {}} = node;
     const stopped = paused || status.global_paused;
     const card = make('article', undefined, 'node');
     const head = make('div', undefined, 'node-head');
     const thumb = make('span', undefined, 'node-thumb');
-    thumb.append(icon('device'));
+    thumb.append(machineArt(node));
     const identity = make('div', undefined, 'node-identity');
     const name = node.name || id;
     identity.append(make('h3', name));
     appendNodeIdentity(identity, name, id, node.remote_addr);
-    identity.append(make('p', [node.os, node.arch].filter(Boolean).join(' / ') || '系统未知', 'muted'));
+    identity.append(make('p', [systemName(node.os), node.arch].filter(Boolean).join(' / ') || '系统未知', 'muted'));
     head.append(thumb, identity, badge(!online ? '离线' : stopped ? '已暂停' : '在线', !online ? '' : stopped ? 'warn' : 'ok', true, online && !stopped));
 
     const meters = make('div', undefined, 'meters');
@@ -179,7 +306,7 @@
     const view = button('查看任务', () => viewNodeJobs(id), 'quiet');
     view.dataset.focusKey = 'view:' + id;
     view.setAttribute('aria-label', '查看 ' + name + ' 的任务');
-    const toggle = button(paused ? '恢复接单' : '暂停接单', () => void setPause(!paused, id), paused ? '' : 'danger');
+    const toggle = button(paused ? '恢复接单' : '暂停接单', () => requestPause(node), paused ? '' : 'danger');
     toggle.dataset.focusKey = 'pause:' + id;
     toggle.dataset.pauseNode = id;
     toggle.disabled = !online || status.global_paused || pausePending;
@@ -196,7 +323,13 @@
     actions.append(toggle);
     const active = make('small', (metrics.active_jobs || 0) + ' 个任务运行中', 'numeric');
     foot.append(active, actions);
-    card.append(head, meters, deviceInfo, foot);
+    card.append(head, meters, deviceInfo);
+    for (const job of dashboardJobs().filter(job => job.node_id === id && jobActive(job))) {
+      const link = button(jobTitle(job) + ' · 实时日志', event => void openJob(job, 'live', event.currentTarget), 'quiet job-link');
+      link.dataset.focusKey = 'active:' + job.job_id;
+      card.append(link);
+    }
+    card.append(foot);
     if (host) {
       labels.append(sshModeBadge(host));
       identity.append(make('p', sshTarget(host), 'muted mono ssh-target'));
