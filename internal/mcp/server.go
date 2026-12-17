@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"banyan/internal/bridge"
 	"banyan/internal/config"
 	"banyan/internal/logclean"
 	"banyan/internal/protocol"
@@ -81,6 +82,14 @@ func NewWithTLS(hubURL, token, tlsCA string, diagnostics io.Writer) (*Server, er
 	}, nil
 }
 
+func NewWithConfig(cfg config.Config, diagnostics io.Writer) (*Server, error) {
+	server, err := NewWithTLS(cfg.HubURL, cfg.Token, cfg.TLSCA, diagnostics)
+	if err != nil {
+		return nil, err
+	}
+	return server, bridge.Configure(server.client, cfg)
+}
+
 // SetOffload updates the policy for new calls and MCP handshakes.
 func (server *Server) SetOffload(cfg config.OffloadConfig) {
 	server.mu.Lock()
@@ -104,7 +113,7 @@ var tools = []protocol.MCPTool{
 	tool("call_plugin_tool", "Offload plugin calls to an eligible worker, including dedicated GUI nodes for browser or desktop tools.",
 		`"plugin":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},"timeout_sec":{"type":"integer"},`+jobRoutingFields, `"plugin","tool"`),
 	tool("run_command", "Offload a command to an idle worker or dedicated GUI node. Set timeout_sec. For long jobs use async=true, then job_inspect(job_id, wait_sec).",
-		`"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"},"env":{"type":"object"},"timeout_sec":{"type":"integer"},"gui_exclusive":{"type":"boolean"},`+shellCommandFields+`,`+jobRoutingFields, `"command"`),
+		`"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"},"env":{"type":"object"},"timeout_sec":{"type":"integer"},"gui_exclusive":{"type":"boolean"},`+shellCommandFields+`,`+jobRoutingFields+estimateFields, `"command"`),
 	tool("run_pipeline", "Sync an optional repo and offload steps to an idle worker or dedicated GUI node. Stops at the first failure. Supports timeout_sec and async.",
 		`"repo_path":{"type":"string"},"include_overlay":{"type":"boolean"},"timeout_sec":{"type":"integer"},"gui_exclusive":{"type":"boolean"},`+jobRoutingFields+
 			`,"steps":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"},"timeout_sec":{"type":"integer"},`+shellCommandFields+`},"required":["command"]}}`, `"steps"`),
@@ -253,6 +262,15 @@ func nodeSummaryLine(node protocol.NodeInfo, globalPaused bool) string {
 		slices.Sort(plugins)
 		fmt.Fprintf(&line, " · 插件 %s", strings.Join(slices.Compact(plugins), ", "))
 	}
+	if node.Draining {
+		line.WriteString(" · 维护中，停止接单")
+	}
+	if node.Network.Path != "" {
+		fmt.Fprintf(&line, " · %s RTT %.1fms", node.Network.Path, node.Network.RTTMillis)
+		if node.Network.Region != "" {
+			fmt.Fprintf(&line, " · 区域 %s", node.Network.Region)
+		}
+	}
 	return line.String()
 }
 
@@ -261,6 +279,7 @@ const (
 		`"session_id":{"type":"string","description":"Stable conversation or task ID. Reuse it. Without it, group by MCP connection, workspace, and idle window."},` +
 		`"session_title":{"type":"string","description":"Short title for the desktop Tasks view. Summarize the user's goal. Calls with the same session_id inherit the title."}`
 	nodeRoutingFields  = `"target_node":{"type":"string"},"os":{"type":"string"},"require_caps":{"type":"array","items":{"type":"string"}}`
+	estimateFields     = `,"estimated_input_bytes":{"type":"integer","minimum":0},"estimated_output_bytes":{"type":"integer","minimum":0}`
 	jobRoutingFields   = nodeRoutingFields + "," + jobModeFields
 	shellCommandFields = `"shell":{"enum":["auto","pwsh","powershell","cmd","sh","bash"]},"stdin":{"type":"string"}`
 )
@@ -472,6 +491,8 @@ func decodeArgs(raw json.RawMessage, destination any) error {
 }
 
 type routedArgs struct {
+	InputBytes   uint64   `json:"estimated_input_bytes"`
+	OutputBytes  uint64   `json:"estimated_output_bytes"`
 	TargetNode   string   `json:"target_node"`
 	OS           string   `json:"os"`
 	Caps         []string `json:"require_caps"`
@@ -495,7 +516,7 @@ func (args routedArgs) selector(defaultStrategy string) protocol.ScheduleSelecto
 	} else if strategy == protocol.Auto {
 		strategy = ""
 	}
-	return protocol.ScheduleSelector{TargetNode: args.TargetNode, OS: args.OS, RequireCaps: args.Caps, Strategy: strategy}
+	return protocol.ScheduleSelector{TargetNode: args.TargetNode, OS: args.OS, RequireCaps: args.Caps, Strategy: strategy, InputBytes: args.InputBytes, OutputBytes: args.OutputBytes}
 }
 
 func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {

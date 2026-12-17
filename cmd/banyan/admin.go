@@ -12,8 +12,8 @@ import (
 	"net/url"
 	"time"
 
+	"banyan/internal/bridge"
 	"banyan/internal/config"
-	"banyan/internal/tlsutil"
 )
 
 type adminCommand struct {
@@ -54,7 +54,7 @@ func (cmd *adminCommand) call(ctx context.Context, req adminRequest) (json.RawMe
 	if cfg.Token == "" {
 		return nil, errors.New("a Hub bearer token is required")
 	}
-	client, err := tlsutil.HTTPClient(150*time.Second, cfg.TLSCA, true)
+	client, err := bridge.HTTPClient(cfg, 150*time.Second, true)
 	if err != nil {
 		return nil, err
 	}

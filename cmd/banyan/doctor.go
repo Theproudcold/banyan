@@ -19,10 +19,10 @@ import (
 	"time"
 
 	"banyan/internal/agent"
+	"banyan/internal/bridge"
 	"banyan/internal/config"
 	"banyan/internal/metrics"
 	"banyan/internal/protocol"
-	"banyan/internal/tlsutil"
 	"banyan/internal/version"
 )
 
@@ -188,7 +188,7 @@ func doctorHub(ctx context.Context, cfg config.Config) doctorCheck {
 	if err != nil {
 		return doctorCheck{"hub", "fail", err.Error()}
 	}
-	client, err := tlsutil.HTTPClient(5*time.Second, cfg.TLSCA, false)
+	client, err := bridge.HTTPClient(cfg, 10*time.Second, true)
 	if err != nil {
 		return doctorCheck{"hub", "fail", err.Error()}
 	}

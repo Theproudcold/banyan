@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"banyan/internal/bridge"
 	"banyan/internal/config"
 	"banyan/internal/hub"
 	"banyan/internal/mcp"
@@ -41,11 +42,32 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprintln(os.Stdout, "Usage: banyan <init|hub|worker|status|ssh|token|watchdog|router|mcp|version|doctor|service> [flags]\n       banyan plugin ego-lite")
+		fmt.Fprintln(os.Stdout, "Usage: banyan <init|hub|worker|status|ssh|token|watchdog|router|mcp|version|doctor|service|identity|bridge|invite|join|maintenance> [flags]\n       banyan plugin ego-lite")
 		return nil
 	}
 	flags := flag.NewFlagSet("banyan "+args[0], flag.ContinueOnError)
 	switch args[0] {
+	case "bridge":
+		return runBridge(ctx, flags, args[1:])
+	case "join":
+		return runJoin(ctx, flags, args[1:])
+	case "maintenance", "invite":
+		return runAccess(ctx, args[0], args[1:])
+	case "identity":
+		path := flags.String("config", defaultConfig, "configuration path")
+		if err := parseFlags(flags, args[1:]); err != nil {
+			return err
+		}
+		cfg, err := load(*path)
+		if err != nil {
+			return err
+		}
+		id, err := bridge.LoadIdentity(cfg.DataDir)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(os.Stdout, id.Pin)
+		return nil
 	case "version":
 		asJSON := flags.Bool("json", false, "print build metadata as JSON")
 		if err := parseFlags(flags, args[1:]); err != nil {
@@ -127,6 +149,12 @@ func run(ctx context.Context, args []string) error {
 		fmt.Fprintln(os.Stdout, "Wrote", *out)
 		return nil
 	case "hub":
+		mobileCert := flags.String("mobile-cert", "", "mobile TLS certificate chain")
+		mobileKey := flags.String("mobile-key", "", "mobile TLS private key")
+		regions := flags.String("regions", "", "comma-separated name[@priority]=host:port relay regions")
+		mobileURL := flags.String("mobile-url", "", "HTTPS origin for mobile control")
+		relay := flags.String("bridge", "", "outbound Bridge address (host:port)")
+		relayCA := flags.String("bridge-ca", "", "private relay CA PEM path")
 		path := flags.String("config", defaultConfig, "configuration path")
 		listen := flags.String("listen", "", "HTTP listen address")
 		token := flags.String("token", "", "shared bearer token")
@@ -147,6 +175,17 @@ func run(ctx context.Context, args []string) error {
 		}
 		cfg.TLSCert = cmp.Or(*tlsCert, cfg.TLSCert)
 		cfg.TLSKey = cmp.Or(*tlsKey, cfg.TLSKey)
+		cfg.BridgeAddr = cmp.Or(*relay, cfg.BridgeAddr)
+		if *regions != "" {
+			cfg.BridgeRegions, err = config.ParseRegions(*regions)
+			if err != nil {
+				return err
+			}
+			cfg.BridgeAddr = *relay
+		}
+		cfg.MobileURL = cmp.Or(*mobileURL, cfg.MobileURL)
+		cfg.MobileCert, cfg.MobileKey = cmp.Or(*mobileCert, cfg.MobileCert), cmp.Or(*mobileKey, cfg.MobileKey)
+		cfg.BridgeCA = cmp.Or(*relayCA, cfg.BridgeCA)
 		return runHub(ctx, cfg)
 	case "worker", "status", "mcp":
 		path := flags.String("config", defaultConfig, "configuration path")
@@ -169,7 +208,7 @@ func run(ctx context.Context, args []string) error {
 			return showStatus(ctx, cfg)
 		}
 		if args[0] == "mcp" {
-			server, err := mcp.NewWithTLS(cfg.HubURL, cfg.Token, cfg.TLSCA, os.Stderr)
+			server, err := mcp.NewWithConfig(cfg, os.Stderr)
 			if err != nil {
 				return err
 			}
@@ -293,7 +332,7 @@ func showStatus(ctx context.Context, cfg config.Config) error {
 	if err != nil {
 		return err
 	}
-	client, err := tlsutil.HTTPClient(5*time.Second, cfg.TLSCA, false)
+	client, err := bridge.HTTPClient(cfg, 10*time.Second, true)
 	if err != nil {
 		return err
 	}
