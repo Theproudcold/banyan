@@ -405,12 +405,12 @@ func installMCP(client MCPClient, target, core, exe string) (MCPInstallResult, e
 	if err != nil {
 		return result, err
 	}
-	target, err = mcpTarget(client, target, core, exe, filepath.Join(filepath.Dir(core), "desktop.json"))
+	dest, err := mcpTarget(client, target, core, exe, filepath.Join(filepath.Dir(core), "desktop.json"))
 	if err != nil {
 		return result, err
 	}
-	result.Path = target
-	old, err := os.ReadFile(target)
+	result.Path = dest.display
+	old, err := os.ReadFile(dest.path)
 	exists := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return result, err
@@ -442,7 +442,7 @@ func installMCP(client MCPClient, target, core, exe string) (MCPInstallResult, e
 			return result, err
 		}
 	}
-	return commitMCP(client, result, old, updated, exists, &entry)
+	return commitMCP(client, dest, old, updated, exists, &entry)
 }
 
 func UninstallMCP(client MCPClient, targetPath string) (MCPInstallResult, error) {
@@ -473,12 +473,12 @@ func uninstallMCP(client MCPClient, target string, paths Paths) (MCPInstallResul
 	}
 	protected = append(protected, defaults.ExistingConfigs...)
 	protected = append(protected, paths.ExistingConfigs...)
-	target, err = mcpTarget(client, target, protected...)
+	dest, err := mcpTarget(client, target, protected...)
 	if err != nil {
 		return MCPInstallResult{}, err
 	}
-	result := MCPInstallResult{Path: target}
-	old, err := os.ReadFile(target)
+	result := MCPInstallResult{Path: dest.display}
+	old, err := os.ReadFile(dest.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return result, nil
 	}
@@ -519,41 +519,53 @@ func uninstallMCP(client MCPClient, target string, paths Paths) (MCPInstallResul
 		updated, _ = json.MarshalIndent(root, "", "  ")
 		updated = append(updated, '\n')
 	}
-	return commitMCP(client, result, old, updated, true, nil)
+	return commitMCP(client, dest, old, updated, true, nil)
 }
 
-func mcpTarget(client MCPClient, target string, protected ...string) (string, error) {
+type mcpDestination struct {
+	path    string // Resolved path for reads, protection checks and atomic writes.
+	display string // User-selected spelling when it also locates the backup.
+}
+
+func mcpTarget(client MCPClient, target string, protected ...string) (mcpDestination, error) {
 	if jsonMCPLabel(client) == "" && client != Codex {
-		return "", errors.New("无法识别接入工具")
+		return mcpDestination{}, errors.New("无法识别接入工具")
 	}
 	if target == "" {
 		target = defaultMCPPath(client)
 	}
 	if target == "" {
-		return "", errors.New("配置文件路径为空")
+		return mcpDestination{}, errors.New("配置文件路径为空")
 	}
 	target, err := filepath.Abs(target)
 	if err != nil {
-		return "", err
+		return mcpDestination{}, err
 	}
+	display := target
 	if resolved, err := filepath.EvalSymlinks(target); err == nil {
 		target = resolved
 	} else if _, statErr := os.Lstat(target); !errors.Is(statErr, os.ErrNotExist) {
-		return "", fmt.Errorf("无法解析目标路径：%w", err)
+		return mcpDestination{}, fmt.Errorf("无法解析目标路径：%w", err)
 	} else if parent, err := filepath.EvalSymlinks(filepath.Dir(target)); err == nil {
 		target = filepath.Join(parent, filepath.Base(target))
 	}
 	for _, path := range protected {
 		if path != "" && (sameConfigPath(target, path) || sameConfigPath(target+".banyan.bak", path)) {
-			return "", errors.New("请选择接入工具自己的配置文件")
+			return mcpDestination{}, errors.New("请选择接入工具自己的配置文件")
 		}
 	}
-	return target, nil
+	// A link to the file itself has its backup next to the referent, not
+	// next to the link. Directory aliases alone do not change that location.
+	if filepath.Base(display) != filepath.Base(target) || !sameConfigPath(filepath.Dir(display), filepath.Dir(target)) {
+		display = target
+	}
+	return mcpDestination{path: target, display: display}, nil
 }
 
 // A nil entry requires the staged config to contain no Banyan entry.
-func commitMCP(client MCPClient, result MCPInstallResult, old, updated []byte, exists bool, entry *mcpEntry) (MCPInstallResult, error) {
-	target := result.Path
+func commitMCP(client MCPClient, dest mcpDestination, old, updated []byte, exists bool, entry *mcpEntry) (MCPInstallResult, error) {
+	target := dest.path
+	result := MCPInstallResult{Path: dest.display}
 	temp, err := stage(target, updated)
 	if err != nil {
 		return result, err
@@ -577,7 +589,7 @@ func commitMCP(client MCPClient, result MCPInstallResult, old, updated []byte, e
 		if err := replaceFile(backup, old); err != nil {
 			return result, fmt.Errorf("备份失败：%w", err)
 		}
-		result.BackupPath = backup
+		result.BackupPath = dest.display + ".banyan.bak"
 	}
 	return result, os.Rename(temp, target)
 }
