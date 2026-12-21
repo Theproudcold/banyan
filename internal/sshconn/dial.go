@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/user"
 	"strings"
@@ -436,6 +437,26 @@ func newEndpoint(host string, port int, user string, entry SSHConfigEntry, keyPa
 		keys = []string{expandHome(keyPath)}
 	}
 	return endpoint{addr: addr, user: user, keys: keys, identitiesOnly: entry.IdentitiesOnly}, nil
+}
+
+// ParseDestination splits [user@]host[:port]. A zero port leaves the SSH
+// configuration and default port in effect. IPv6 ports require brackets.
+func ParseDestination(spec string) (user, host string, port int, err error) {
+	// Jump names may be aliases. Only a literal destination has to pass
+	// the host checks here, before it can be saved in the desktop form.
+	user, host, port, err = parseJump(spec)
+	if err != nil || strings.ContainsAny(user, ": \t\r\n") || strings.ContainsAny(host, "/\\[]@ \t\r\n") ||
+		strings.Count(spec, "[") != strings.Count(spec, "]") {
+		return "", "", 0, errors.New("invalid SSH destination")
+	}
+	if strings.Contains(host, ":") {
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.Is6() {
+			return "", "", 0, errors.New("invalid SSH IPv6 address")
+		}
+	} else if _, err := knownHostAddress(host); err != nil {
+		return "", "", 0, err
+	}
+	return user, host, port, nil
 }
 
 func parseJump(spec string) (user, host string, port int, err error) {

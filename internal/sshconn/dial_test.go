@@ -305,6 +305,20 @@ func writeConfig(t *testing.T, path, content string) {
 	}
 }
 
+func TestQuickDestinationAndProxyJump(t *testing.T) {
+	// A jump alias is resolved through SSH config before dialing. It need
+	// not be a literal hostname accepted by the quick-connect field.
+	path := filepath.Join(t.TempDir(), "config")
+	writeConfig(t, path, "Host team/gateway\n    HostName gateway.example\n")
+	route, err := dialRoute(DialOptions{SSHConfigPath: path, Host: "build.example", User: "deploy", ProxyJump: "team/gateway"})
+	if err != nil || len(route) != 2 || route[0].addr != "gateway.example:22" {
+		t.Fatalf("could not resolve jump alias: %+v, %v", route, err)
+	}
+	if _, _, _, err := ParseDestination("team/gateway"); err == nil {
+		t.Fatal("a path is not a quick-connect host")
+	}
+}
+
 func TestProxyJump(t *testing.T) {
 	first := startSSHServer(t, "password", "", nil)
 	second := startSSHServer(t, "password", "", nil)
