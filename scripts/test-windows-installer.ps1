@@ -38,7 +38,15 @@ try {
     Set-Content -LiteralPath "$profileDir\desktop.json" -Value 'keep-desktop'
     if (!(Test-Path -LiteralPath $run)) { New-Item -Path $run | Out-Null }
     Set-ItemProperty -LiteralPath $run -Name $name -Value ('"C:\Old Folder\Banyan-Portable.exe"' + $loginArgs)
-    Invoke-SetupTestProcess $setup ('/DIR="' + $app + '" /TASKS=desktopicon')
+    $installLog = Join-Path $bin 'setup-test.log'
+    Invoke-SetupTestProcess $setup ('/DIR="' + $app + '" /TASKS=desktopicon /LOG="' + $installLog + '"')
+    $label = Select-String -LiteralPath $installLog -Pattern 'BanyanDiskSpaceLabel=(.*)' |
+        Select-Object -First 1
+    if (!$label -or $label.Matches[0].Groups[1].Value -notmatch '\d+(?:[.,]\d+)? (?:MB|GB)\b' -or
+        $label.Line -match '%\d|\[(?:mb|gb)\]') {
+        throw "Missing or unexpanded disk space label: $label"
+    }
+    Write-Host $label.Matches[0].Groups[1].Value
     if ((Get-FileHash $exe).Hash -ne $ExpectedHash) { throw 'Installed file differs from portable' }
     if ((Get-TestLogin) -ne ('"' + $exe + '"' + $loginArgs)) { throw 'Login migration failed' }
     if ((Get-ItemPropertyValue $uninstallKey DisplayVersion) -ne $Version) { throw 'Wrong installed version' }

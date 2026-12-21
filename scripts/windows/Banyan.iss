@@ -74,6 +74,10 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   Exe, Args, Name: String;
 begin
+#ifdef SmokeTest
+  if CurStep = ssInstall then
+    Log('BanyanDiskSpaceLabel=' + WizardForm.DiskSpaceLabel.Caption);
+#endif
   if CurStep <> ssPostInstall then Exit;
   if not ReadLogin(Exe, Args) then Exit;
   Name := ExtractFileName(Exe);
