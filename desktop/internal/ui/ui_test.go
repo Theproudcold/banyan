@@ -257,6 +257,109 @@ func requireText(t *testing.T, tester *native.Tester, label string) {
 	}
 }
 
+func TestAddDeviceMotion(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := desktopFixture()
+	snap.Runtime.Addresses = []string{snap.HubURL}
+	snap.Pair = hub.PairCode{Scope: hub.PairScopeWorker, Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.nativeTheme(false))
+		native.Box(c).Fill().Background(theme.Page)
+		app.pairDialog(c, snap)
+	}, 800, 780)
+	dialog := func() native.Rect {
+		t.Helper()
+		d, ok := tester.AccessByRole(native.RoleDialog, "")
+		if !ok {
+			t.Fatal("missing add device dialog")
+		}
+		return d.Bounds
+	}
+	background := func() uint8 { return tester.Image().RGBAAt(10, 10).R }
+	clear := background()
+	app.pairOpen = true
+	tester.Frame()
+	start := dialog()
+	tester.Advance(60 * time.Millisecond)
+	mid, dimming := dialog(), background()
+	tester.Advance(240 * time.Millisecond)
+	tester.Frame()
+	end, dim := dialog(), background()
+	if !(start.Y > mid.Y && mid.Y > end.Y && clear > dimming && dimming > dim) {
+		t.Fatalf("expected lift and fade: y %v → %v → %v, backdrop %d → %d → %d", start.Y, mid.Y, end.Y, clear, dimming, dim)
+	}
+
+	bounds := func(role native.Role, label string) native.Rect {
+		t.Helper()
+		control, ok := tester.AccessByRole(role, label)
+		if !ok {
+			t.Fatalf("missing %q", label)
+		}
+		return control.Bounds
+	}
+	sshTab := bounds(native.RoleTab, "SSH 云主机")
+	track := bounds(native.RoleRadioGroup, "加入方式")
+	checkLayout := func() {
+		t.Helper()
+		if d := dialog(); d != end {
+			t.Fatalf("switching tabs moved the dialog: %v → %v", end, d)
+		}
+		if tab := bounds(native.RoleTab, "SSH 云主机"); tab != sshTab {
+			t.Fatalf("device tab moved: %v → %v", sshTab, tab)
+		}
+		if app.deviceTab == 0 {
+			if row := bounds(native.RoleRadioGroup, "加入方式"); row != track {
+				t.Fatalf("join methods moved: %v → %v", track, row)
+			}
+		}
+	}
+	clickControl(t, tester, native.RoleRadio, "安全邀请")
+	tester.Advance(60 * time.Millisecond)
+	checkLayout()
+	img := tester.Image()
+	y := int(track.Y) + 7
+	slider := 0
+	for x := int(track.X); x < int(track.X+track.W); x++ {
+		p := img.RGBAAt(x, y)
+		if p.R == theme.Surface.R && p.G == theme.Surface.G && p.B == theme.Surface.B {
+			slider++
+		}
+	}
+	if slider < 20 {
+		t.Fatalf("slider left the track: %d pixels", slider)
+	}
+	for _, label := range []string{"Linux 命令行加入", "桌面端配对", "安全邀请"} {
+		clickControl(t, tester, native.RoleRadio, label)
+		checkLayout()
+		tester.Advance(35 * time.Millisecond)
+		checkLayout()
+	}
+	for _, label := range []string{"SSH 云主机", "局域网配对"} {
+		clickControl(t, tester, native.RoleTab, label)
+		checkLayout()
+		tester.Advance(60 * time.Millisecond)
+		checkLayout()
+	}
+	tester.Advance(300 * time.Millisecond)
+	checkLayout()
+	requireText(t, tester, "生成一次性邀请")
+
+	tester.Key(0, native.KeyEscape)
+	tester.Advance(40 * time.Millisecond)
+	if fading := background(); app.pairOpen || fading <= dim || fading >= clear {
+		t.Fatalf("Escape should dismiss immediately and fade out: open=%t, backdrop=%d", app.pairOpen, fading)
+	}
+	tester.Advance(150 * time.Millisecond)
+	tester.SetPreferences(native.Preferences{ReduceMotion: true})
+	app.pairTab, app.pairOpen = 0, true
+	tester.Frame()
+	still := dialog()
+	tester.Advance(250 * time.Millisecond)
+	if still != dialog() {
+		t.Fatalf("dialog moved with reduced motion: %v → %v", still, dialog())
+	}
+}
+
 func TestAddDeviceSSHForm(t *testing.T) {
 	app := New(&state.AppStore{}, nil, nil)
 	snap := desktopFixture()
@@ -283,6 +386,11 @@ func TestAddDeviceSSHForm(t *testing.T) {
 		t.Fatalf("import did not fill the form: %+v", form)
 	}
 	requireText(t, tester, "私钥口令")
+	host, ok := tester.Find("主机地址")
+	if !ok {
+		t.Fatal("missing SSH form")
+	}
+	tester.Scroll(host.X+10, host.Y+10, 0, 300)
 	click(t, tester, "全局默认下载镜像")
 	for _, label := range []string{"https://mirror.example/banyan", "凭据后端 · test-store", "保存默认镜像", "恢复默认"} {
 		requireText(t, tester, label)
@@ -296,6 +404,7 @@ func TestSSHTestHostKeyFeedback(t *testing.T) {
 	form.ID, form.Host = "cloud", "build.example"
 	input := form.testInput()
 	form.tested = &input
+	form.showTestResult = true
 	snap.SSHTestResult = &sshhost.TestResult{
 		HostKeyStatus: "untrusted", HostKeyType: "ssh-ed25519", HostKeyFingerprint: "SHA256:sample", HostKeyAuthorized: "test-key",
 	}
@@ -305,6 +414,7 @@ func TestSSHTestHostKeyFeedback(t *testing.T) {
 		app.pairDialog(c, snap)
 	}, 1080, 900)
 	requireText(t, tester, "首次连接，请核对主机指纹")
+	tester.Advance(300 * time.Millisecond)
 	requireText(t, tester, "ssh-ed25519 SHA256:sample")
 	if button, ok := tester.AccessByRole(native.RoleButton, "保存并连接"); !ok || !button.Disabled {
 		t.Fatal("an unconfirmed host key must block save and connect")
@@ -1177,11 +1287,19 @@ func TestPairingDialogLayout(t *testing.T) {
 			if pane.Buffer.Language() == nil || pane.Buffer.String() != command {
 				t.Fatal("terminal should use Shell syntax and show the full clipboard command")
 			}
+			// Access bounds are clipped to the scroll viewport. Check the full
+			// editor layout and scroll the form to expose its bottom track.
 			last, visible := pane.Rect(len(command))
-			if !visible || preview.H-(last.Y+last.H) < codeTrackWidth-1 ||
-				preview.H-(last.Y+last.H) > codeTrackWidth+1 {
-				t.Fatalf("last line should sit immediately above the scrollbar area: last=%+v, preview=%+v", last, preview)
+			margin := float32(pane.ViewportHeight()) - last.Y - last.H
+			if !visible || margin < codeTrackWidth-1 || margin > codeTrackWidth+1 {
+				t.Fatalf("last line should sit immediately above the scrollbar area: last=%+v, margin=%v", last, margin)
 			}
+			tester.Scroll(heading.X+5, heading.Y+5, 0, 800)
+			tester.Move(5, 5)
+			tester.Advance(300 * time.Millisecond)
+			tester.Frame()
+			terminal, _ = tester.AccessByRole(native.RoleTextField, "加入命令预览")
+			preview = terminal.Bounds
 			var end, widestEnd int
 			var widestX float32
 			for line := range strings.SplitSeq(command, "\n") {

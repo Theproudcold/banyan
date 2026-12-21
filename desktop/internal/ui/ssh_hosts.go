@@ -147,55 +147,42 @@ func sshDisabled(snap state.AppSnapshot) bool {
 
 func (a *App) sshDeviceForm(c *native.Context, snap state.AppSnapshot) {
 	f := a.sshForm
-	if f == nil {
-		f = newSSHHostForm(snap, sshhost.HostView{})
-		a.sshForm = f
-	}
-	width, height := c.Size()
 	disabled := sshDisabled(snap)
 	editing := f.original.Config.ID != ""
-	native.Column(c).Width(min(600, max(0, width-56))).Gap(theme.Space3).Children(func() {
-		title := "添加设备"
-		if editing {
-			title = "编辑 SSH 云主机"
-		}
-		subheading(c, title)
-		a.deviceTabs(c, snap)
-		native.Scroll(c.Key("ssh-form")).FillWidth().MaxHeight(max(96, height-205)).
-			ScrollbarInsets(2, 0, 2, 0).Children(func() {
-			native.Column(c).FillWidth().Gap(theme.Space3).Padding(0, theme.Space3, 0, 0).Children(func() {
-				sshConfigImport(c, snap, f, disabled)
-				sshCoreFields(c, f, disabled, editing)
-				native.Collapsible(c.Key("ssh-advanced"), "高级设置", &f.advanced, func() {
-					sshAdvancedFields(c, f, disabled)
-				}).FillWidth()
-				a.sshMirrorSection(c, snap, f, disabled)
-				if f.tested != nil && *f.tested != f.testInput() {
-					f.tested, f.trust = nil, false
+	native.Scroll(c.Key("ssh-form")).FillWidth().Grow(1).MinHeight(0).Transition(pairContentTransition).
+		ScrollbarInsets(2, 0, 2, 0).Children(func() {
+		native.Column(c).FillWidth().Gap(theme.Space3).Padding(0, theme.Space3, 0, 0).Children(func() {
+			sshConfigImport(c, snap, f, disabled)
+			sshCoreFields(c, f, disabled, editing)
+			native.Collapsible(c.Key("ssh-advanced"), "高级设置", &f.advanced, func() {
+				sshAdvancedFields(c, f, disabled)
+			}).FillWidth()
+			a.sshMirrorSection(c, snap, f, disabled)
+			if f.tested != nil && *f.tested != f.testInput() {
+				f.tested, f.trust = nil, false
+				f.showTestResult = false
+				a.store.ClearSSHTest()
+				snap.SSHTestBusy, snap.SSHTestResult, snap.SSHTestError = false, nil, ""
+			}
+			if snap.SSHTestResult != nil || snap.SSHTestError != "" {
+				feedback := native.Column(c.Key("ssh-test-feedback")).FillWidth().Gap(theme.Space2).Children(func() {
+					sshTestFeedback(c, snap, &f.trust)
+				})
+				if f.showTestResult {
 					f.showTestResult = false
-					a.store.ClearSSHTest()
-					snap.SSHTestBusy, snap.SSHTestResult, snap.SSHTestError = false, nil, ""
+					feedback.ScrollIntoView()
 				}
-				if snap.SSHTestResult != nil || snap.SSHTestError != "" {
-					feedback := native.Column(c.Key("ssh-test-feedback")).FillWidth().Gap(theme.Space2).Children(func() {
-						sshTestFeedback(c, snap, &f.trust)
-					})
-					if f.showTestResult {
-						f.showTestResult = false
-						feedback.ScrollIntoView()
-					}
-				}
-				if snap.Notice.Error {
-					banner(c, snap.Notice.Message, bad)
-				}
-			})
+			}
+			if snap.Notice.Error {
+				banner(c, snap.Notice.Message, bad)
+			}
 		})
-		native.Divider(c).Background(paletteOf(c).Line)
-		if snap.SSHTestBusy {
-			busyLine(c, "正在测试 SSH 连接…")
-		}
-		a.sshFormActions(c, snap, f, disabled)
 	})
+	native.Divider(c).Background(paletteOf(c).Line)
+	if snap.SSHTestBusy {
+		busyLine(c, "正在测试 SSH 连接…")
+	}
+	a.sshFormActions(c, snap, f, disabled)
 }
 
 func sshConfigImport(c *native.Context, snap state.AppSnapshot, f *sshHostForm, disabled bool) {

@@ -527,18 +527,52 @@ func (a *App) selectedPairScope() string {
 	return cmp.Or(a.pairScope, hub.PairScopeWorker)
 }
 
+// Animate the overlay as a unit so the backdrop fades with the dialog.
+// The panel itself is nested in a new parent, so its Enter would be skipped.
+func pairModal(c *native.Context, open *bool, content func()) {
+	native.DialogBase(c.Key("pair"), open, func(backdrop, panel native.Element) {
+		t := c.Theme()
+		width, height := c.Size()
+		backdrop.Background(native.RGBA(0, 0, 0, 0.4)).Transition(native.ElementTransition{
+			Duration: 160 * time.Millisecond, Ease: native.EaseOut,
+			Enter: &native.Motion{}, Exit: &native.Motion{}, ExitDuration: 100 * time.Millisecond,
+		})
+		panel.Padding(t.Space(5)).Gap(t.Space(3)).Radius(t.Space(2.5)).Background(t.Background).
+			MaxWidth(width-t.Space(10)).MaxHeight(height-t.Space(10)).
+			Shadow(0, 10, 30, 0, native.RGBA(0, 0, 0, 0.3)).
+			Clip()
+		if t.Dark {
+			p := paletteOf(c)
+			panel.Background(p.ModalBg).Border(1, p.Line)
+		}
+		entered := native.Local(panel, "entered", func() bool { return c.Preferences().ReduceMotion })
+		pose := native.Pose{}
+		if !*entered {
+			*entered = true
+			pose.Y = 8
+			c.Invalidate()
+		}
+		panel.AnimatePose(pose, native.Animation{Duration: 180 * time.Millisecond, Ease: native.EaseOut})
+		content()
+	})
+}
+
+// Only fade the new content. Moving or resizing the viewport also moves the
+// tabs under the pointer when switching between short and long forms.
+var pairContentTransition = native.ElementTransition{
+	Duration: 120 * time.Millisecond, Ease: native.EaseOut,
+	Colors: true, Enter: &native.Motion{Opacity: 0.55},
+}
+
 func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 	if !a.pairOpen && a.sshForm != nil {
 		a.sshForm = nil
 		a.store.ClearSSHTest()
 	}
-	modalDialog(c, "pair", &a.pairOpen, func() {
-		width, _ := c.Size()
-		modalWidth := min(540, max(360, width-64))
-		if a.deviceTab == 1 {
-			a.sshDeviceForm(c, snap)
-			return
-		}
+	pairModal(c, &a.pairOpen, func() {
+		width, height := c.Size()
+		modalWidth := min(540, max(0, width-64))
+		modalHeight := min(540, max(0, height-88))
 		remaining := snap.Pair.ExpiresAt.Sub(c.Now())
 		validCode := snap.Pair.Code != "" && remaining > 0
 		generateDisabled := snap.Busy || snap.Connection != state.Connected
@@ -551,9 +585,16 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 			a.setPairAddress(address)
 		}
 		warnAddress := len(addresses) == 0 && snap.Prefs.Mode == host.Host
-		native.Column(c).Width(modalWidth).Gap(theme.Space3).Children(func() {
-			native.Row(c).FillWidth().AlignItems(native.Center).Justify(native.SpaceBetween).Gap(theme.Space2).Children(func() {
+		native.Column(c).Size(modalWidth, modalHeight).Gap(theme.Space3).Children(func() {
+			native.Row(c).FillWidth().MinHeight(28).AlignItems(native.Center).Justify(native.SpaceBetween).Gap(theme.Space2).Children(func() {
+				if a.deviceTab == 1 && a.sshForm != nil && a.sshForm.original.Config.ID != "" {
+					subheading(c, "编辑 SSH 云主机")
+					return
+				}
 				subheading(c, "添加设备")
+				if a.deviceTab == 1 {
+					return
+				}
 				switch {
 				case validCode && cmp.Or(snap.Pair.Scope, hub.PairScopeAdmin) == a.selectedPairScope():
 					statusPill(c, "剩余 "+remainingText(remaining), good)
@@ -564,50 +605,58 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 					statusPill(c, "配对码已过期", caution)
 				}
 			})
-			if snap.Notice.Error {
-				banner(c, snap.Notice.Message, bad)
-			}
 			a.deviceTabs(c, snap)
+			if a.deviceTab == 1 {
+				a.sshDeviceForm(c, snap)
+				return
+			}
 			desktopLabel, linuxLabel := "桌面端配对", "Linux 命令行加入"
 			if modalWidth < 420 {
 				// Leave room for all three methods with wider fallback fonts.
 				desktopLabel, linuxLabel = "桌面配对", "Linux 命令行"
 			}
 			smoothSegmented(c, "pair-mode", &a.pairTab, "加入方式", false, desktopLabel, linuxLabel, "安全邀请").AlignSelf(native.Start)
-			if a.pairTab == 2 {
-				a.invitePanel(c, snap, generateDisabled)
-				return
-			}
-			native.Column(c.Key(a.pairTab)).FillWidth().Gap(theme.Space3).Children(func() {
-				if a.pairTab == 0 {
-					if scope, changed := selectValue(c, "配对权限", a.selectedPairScope(), pairScopes, generateDisabled); changed {
-						a.pairScope = scope
-						a.store.CreatePairWithScope(scope)
-						c.Invalidate()
+			native.Scroll(c.Key(a.pairTab)).FillWidth().Grow(1).MinHeight(0).
+				Transition(pairContentTransition).Children(func() {
+				native.Column(c).FillWidth().Gap(theme.Space3).Children(func() {
+					if snap.Notice.Error {
+						banner(c, snap.Notice.Message, bad)
 					}
-					if a.selectedPairScope() == hub.PairScopeAdmin {
-						muted(c, "控制端可管理设备、派发任务和生成配对码。")
-					} else {
-						muted(c, "副机只接收任务并查看本机状态。")
+					if a.pairTab == 2 {
+						a.invitePanel(c, snap, generateDisabled)
+						return
 					}
-					active := validCode && cmp.Or(snap.Pair.Scope, hub.PairScopeAdmin) == a.selectedPairScope()
-					a.pairCodeCard(c, snap, active, generateDisabled)
-				}
-				if a.pairTab == 0 || len(addresses) > 1 {
-					a.pairAddressCard(c, addresses)
-				}
-				if warnAddress {
-					banner(c, "当前监听地址不可从局域网访问，请检查主机的监听地址", caution)
-				}
-				if a.pairTab == 1 {
-					a.pairCommandCard(c, snap, validCode && snap.Pair.Scope == hub.PairScopeWorker, generateDisabled)
-				}
+					if a.pairTab == 0 {
+						if scope, changed := selectValue(c, "配对权限", a.selectedPairScope(), pairScopes, generateDisabled); changed {
+							a.pairScope = scope
+							a.store.CreatePairWithScope(scope)
+							c.Invalidate()
+						}
+						if a.selectedPairScope() == hub.PairScopeAdmin {
+							muted(c, "控制端可管理设备、派发任务和生成配对码。")
+						} else {
+							muted(c, "副机只接收任务并查看本机状态。")
+						}
+						active := validCode && cmp.Or(snap.Pair.Scope, hub.PairScopeAdmin) == a.selectedPairScope()
+						a.pairCodeCard(c, snap, active, generateDisabled)
+					}
+					if a.pairTab == 0 || len(addresses) > 1 {
+						a.pairAddressCard(c, addresses)
+					}
+					if warnAddress {
+						banner(c, "当前监听地址不可从局域网访问，请检查主机的监听地址", caution)
+					}
+					if a.pairTab == 1 {
+						a.pairCommandCard(c, snap, validCode && snap.Pair.Scope == hub.PairScopeWorker, generateDisabled)
+					}
+				})
 			})
 			native.Box(c).FillWidth().Height(1).Background(paletteOf(c).Line)
-			native.Row(c).FillWidth().Justify(native.SpaceBetween).AlignItems(native.Center).Gap(theme.Space2).Children(func() {
-				if action(c, "生成新码", iconRefresh, false, generateDisabled) {
+			native.Row(c).FillWidth().AlignItems(native.Center).Gap(theme.Space2).Children(func() {
+				if a.pairTab != 2 && action(c, "生成新码", iconRefresh, false, generateDisabled) {
 					a.store.CreatePairWithScope(a.selectedPairScope())
 				}
+				native.Box(c).Grow(1)
 				if secondary(c, "关闭", false) {
 					a.pairOpen = false
 					c.Invalidate()
@@ -656,10 +705,6 @@ func (a *App) invitePanel(c *native.Context, s state.AppSnapshot, disabled bool)
 				a.copyText(c, "invite", i.Link, "已复制一次性邀请")
 			}
 		}
-	}
-	if secondary(c, "关闭", false) {
-		a.pairOpen = false
-		c.Invalidate()
 	}
 }
 
