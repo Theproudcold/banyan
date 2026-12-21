@@ -63,6 +63,14 @@ Banyan 把 Windows、Linux 和 macOS 设备组成任务集群，分发构建、�
 
 命令行内核（`banyan-*`）与桌面客户端（`banyan-desktop-*`）的发布目标均为 `windows/amd64`、`linux/amd64`、`linux/arm64`、`darwin/amd64` 和 `darwin/arm64`，随包提供 `SHA256SUMS.txt`。下载入口见 [GitHub Releases](https://github.com/Theproudcold/banyan/releases)。
 
+### Windows 安装与升级
+
+在发布页下载 `Banyan-Setup.exe`，按向导选择安装目录和桌面快捷方式。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\Banyan`，无需管理员权限。安装完成后可从开始菜单启动。临时使用可直接运行 `Banyan-Portable.exe`，旧文件名 `banyan-desktop-windows-amd64.exe` 仍提供相同程序。
+
+- **升级**：先从托盘退出 Banyan，并关闭使用该程序的 MCP 客户端，再运行新版安装包。安装程序复用上次的安装目录。两种版本共用 `%APPDATA%\Banyan` 下的默认配置和设备配对信息。
+- **从免安装版迁移**：安装程序会更新使用标准免安装文件名的 Banyan 登录启动项，并保留原来的 `--config` 参数。手动改名过的程序需在设置中重新开关登录启动。若 MCP 客户端仍指向旧文件，请在「插件与接入」更新配置后再移除旧文件。
+- **卸载**：在 Windows「设置 → 应用 → 已安装的应用」中卸载。默认保留配置，选择删除会移除默认目录中的 `banyan.json` 和 `desktop.json`，也会影响免安装版。工作区、任务数据和自定义路径的配置始终保留。静默卸载保留配置。
+
 ### 源码构建命令行内核
 
 在仓库根目录执行。构建需 Go 1.26 或更新版本，仓库同步功能还需 Git。
@@ -115,6 +123,16 @@ bash scripts/build-desktop.sh linux
 ```
 
 两个脚本都接受 `all`、`windows`、`darwin`、`linux` 或具体架构。输出到 `bin/`，支持 Windows amd64、Linux amd64 和 macOS amd64/arm64。详见 [桌面客户端构建与验收](docs/client-design.md#8-构建与验收)。
+
+在 Windows 上安装 Inno Setup 6.3 或更新的 6.x 版本后，可用 PowerShell 7 一次生成 `bin\Banyan-Setup.exe` 和 `bin\Banyan-Portable.exe`。可通过 `-Compiler` 指定 `ISCC.exe` 路径。发布工作流使用 `-DesktopBinary` 复用已编译的 Windows 桌面程序。
+
+```powershell
+./scripts/package-windows.ps1 -Version dev
+
+# 可选：用独立的应用标识、快捷方式和配置目录测试安装、覆盖升级及卸载
+./scripts/package-windows.ps1 -Version dev -DesktopBinary ./bin/banyan-desktop.exe -SmokeTest
+./scripts/test-windows-installer.ps1 -Version dev
+```
 
 ## 快速上手
 
