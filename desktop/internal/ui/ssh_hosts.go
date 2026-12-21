@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"net"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -55,7 +56,8 @@ func newSSHHostForm(snap state.AppSnapshot, host sshhost.HostView) *sshHostForm 
 	return f
 }
 
-func (f *sshHostForm) testInput() sshTestInput {
+func (f sshHostForm) testInput() sshTestInput {
+	f.splitAddress()
 	return sshTestInput{f.Host, f.SSHConfigAlias, f.port, f.User, f.ProxyJump, f.AuthType, f.KeyPath,
 		f.password, f.passphrase, f.clearSecret}
 }
@@ -73,6 +75,61 @@ func (f *sshHostForm) importConfig(entry sshconn.SSHConfigEntry) {
 	f.password, f.passphrase = "", ""
 }
 
+// While typing, resolve the address on a copy so the cursor stays in place.
+// Once focus leaves the field the individual values remain editable.
+func (f *sshHostForm) splitAddress() bool {
+	f.Host = strings.TrimSpace(f.Host)
+	if f.Host == "" {
+		return strings.TrimSpace(f.SSHConfigAlias) != ""
+	}
+	user, host, port, err := sshconn.ParseDestination(f.Host)
+	if err != nil {
+		return false
+	}
+	// Preserve the stored spelling of an unchanged IPv6 address. The Hub
+	// compares the literal host when deciding whether credentials still apply.
+	if f.Host == f.original.Config.Host && user == "" && port == 0 {
+		return true
+	}
+	f.Host = host
+	if user != "" {
+		f.User = user
+	}
+	if port != 0 {
+		f.port = strconv.Itoa(port)
+	}
+	return true
+}
+
+var sshIDSeparators = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+func sshSuggestedID(snap state.AppSnapshot, target string) string {
+	// Leave room for the direct-mode service prefix and a numeric suffix.
+	slug := strings.Trim(sshIDSeparators.ReplaceAllString(target, "-"), "._-")
+	base := "ssh-" + cmp.Or(slug[:min(len(slug), 36)], "host")
+	taken := map[string]bool{snap.Runtime.NodeID: true}
+	for _, node := range snap.Nodes {
+		taken[node.ID] = true
+	}
+	for _, host := range snap.SSHHosts {
+		taken[host.Config.ID] = true
+	}
+	id := base
+	for i := 2; taken[id]; i++ {
+		id = base + "-" + strconv.Itoa(i)
+	}
+	return id
+}
+
+func sshFormPort(value string) (int, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, true
+	}
+	port, err := strconv.Atoi(value)
+	return port, err == nil && port > 0 && port <= 65535
+}
+
 func sshFormList(value string) []string {
 	var items []string
 	for item := range strings.SplitSeq(value, ",") {
@@ -83,16 +140,20 @@ func sshFormList(value string) []string {
 	return items
 }
 
-func (f *sshHostForm) request() (sshhost.HostMutationRequest, bool) {
+func (f sshHostForm) request(snap state.AppSnapshot) (sshhost.HostMutationRequest, bool) {
+	validAddress := f.splitAddress()
 	cfg := f.SSHHostConfig
 	cfg.ID, cfg.Name = strings.TrimSpace(cfg.ID), strings.TrimSpace(cfg.Name)
 	cfg.Host, cfg.User, cfg.ProxyJump = strings.TrimSpace(cfg.Host), strings.TrimSpace(cfg.User), strings.TrimSpace(cfg.ProxyJump)
 	cfg.SSHConfigAlias, cfg.KeyPath = strings.TrimSpace(cfg.SSHConfigAlias), strings.TrimSpace(cfg.KeyPath)
-	port, validPort := 0, true
-	if value := strings.TrimSpace(f.port); value != "" {
-		n, err := strconv.Atoi(value)
-		port, validPort = n, err == nil && n > 0 && n <= 65535
+	target := cmp.Or(cfg.SSHConfigAlias, cfg.Host)
+	if f.original.Config.ID != "" {
+		cfg.ID = f.original.Config.ID
+	} else if cfg.ID == "" && validAddress {
+		cfg.ID = sshSuggestedID(snap, target)
 	}
+	cfg.Name = cmp.Or(cfg.Name, target)
+	port, validPort := sshFormPort(f.port)
 	cfg.Port = port
 	cfg.DirectHubURL, cfg.DirectTLSCA = strings.TrimSpace(cfg.DirectHubURL), strings.TrimSpace(cfg.DirectTLSCA)
 	cfg.WorkspaceRoot, cfg.BinaryMirrorURL = strings.TrimSpace(cfg.WorkspaceRoot), strings.TrimSpace(cfg.BinaryMirrorURL)
@@ -118,7 +179,7 @@ func (f *sshHostForm) request() (sshhost.HostMutationRequest, bool) {
 			req.Passphrase = f.passphrase
 		}
 	}
-	return req, validPort && (cfg.Host != "" || cfg.SSHConfigAlias != "")
+	return req, validPort && validAddress
 }
 
 func (a *App) deviceTabs(c *native.Context, snap state.AppSnapshot) {
@@ -152,12 +213,11 @@ func (a *App) sshDeviceForm(c *native.Context, snap state.AppSnapshot) {
 	native.Scroll(c.Key("ssh-form")).FillWidth().Grow(1).MinHeight(0).Transition(pairContentTransition).
 		ScrollbarInsets(2, 0, 2, 0).Children(func() {
 		native.Column(c).FillWidth().Gap(theme.Space3).Padding(0, theme.Space3, 0, 0).Children(func() {
-			sshConfigImport(c, snap, f, disabled)
-			sshCoreFields(c, f, disabled, editing)
+			sshCoreFields(c, snap, f, disabled, editing)
 			native.Collapsible(c.Key("ssh-advanced"), "高级设置", &f.advanced, func() {
-				sshAdvancedFields(c, f, disabled)
+				sshAdvancedFields(c, snap, f, disabled)
+				a.sshMirrorSection(c, snap, f, disabled)
 			}).FillWidth()
-			a.sshMirrorSection(c, snap, f, disabled)
 			if f.tested != nil && *f.tested != f.testInput() {
 				f.tested, f.trust = nil, false
 				f.showTestResult = false
@@ -186,33 +246,51 @@ func (a *App) sshDeviceForm(c *native.Context, snap state.AppSnapshot) {
 }
 
 func sshConfigImport(c *native.Context, snap state.AppSnapshot, f *sshHostForm, disabled bool) {
-	native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
-		native.PopoverMenuButton(c.Key("ssh-import"), "从 ~/.ssh/config 导入", func(menu *native.Menu) {
-			if len(snap.SSHConfigEntries) == 0 {
-				menu.Item("没有可导入的 SSH 配置").Disabled(true)
+	if len(snap.SSHConfigEntries) == 0 {
+		return
+	}
+	native.PopoverMenuButton(c.Key("ssh-import"), "从 ~/.ssh/config 导入", func(menu *native.Menu) {
+		for _, entry := range snap.SSHConfigEntries {
+			if menu.Item(entry.Alias).Chosen() {
+				f.importConfig(entry)
 			}
-			for _, entry := range snap.SSHConfigEntries {
-				if menu.Item(entry.Alias).Chosen() {
-					f.importConfig(entry)
-				}
-			}
-		}).Disabled(disabled)
-		muted(c, "读取 Hub 上的配置")
+		}
+	}).Disabled(disabled).Tooltip("读取 Hub 上的配置")
+}
+
+func sshCoreFields(c *native.Context, snap state.AppSnapshot, f *sshHostForm, disabled, editing bool) {
+	native.Column(c).FillWidth().Gap(theme.Space1).Children(func() {
+		native.Row(c).FillWidth().AlignItems(native.Center).Justify(native.SpaceBetween).Wrap().Children(func() {
+			text(c, "主机地址").FontWeight(550)
+			sshConfigImport(c, snap, f, disabled)
+		})
+		host := native.TextInput(c.Key("host"), &f.Host).FillWidth().MinHeight(36).Label("主机地址").
+			Placeholder(cmp.Or(f.SSHConfigAlias, "IP、域名或 user@host:2222")).Disabled(disabled)
+		if !host.Focused() && !f.splitAddress() && f.Host != "" {
+			muted(c, "请输入 IP、域名或 user@host:端口").TextColor(paletteOf(c).Red)
+		}
+		if f.SSHConfigAlias != "" {
+			muted(c, "SSH 配置 · "+f.SSHConfigAlias).MaxLines(1)
+		}
 	})
 	if snap.SSHConfigError != "" {
 		banner(c, snap.SSHConfigError, caution)
 	}
-}
-
-func sshCoreFields(c *native.Context, f *sshHostForm, disabled, editing bool) {
-	native.Grid(c).FillWidth().Columns(2).Gap(theme.Space2).Children(func() {
-		formText(c.Key("id"), "节点 ID", &f.ID, disabled || editing)
-		formText(c.Key("name"), "名称", &f.Name, disabled)
-		formText(c.Key("host"), "主机地址", &f.Host, disabled)
-		sshTextInput(c.Key("port"), "端口", "22", &f.port, false, disabled)
-		formText(c.Key("user"), "用户名", &f.User, disabled)
-		formText(c.Key("alias"), "SSH 配置别名", &f.SSHConfigAlias, disabled)
+	userHint, portHint := "默认使用 Hub 当前用户", "22"
+	if f.SSHConfigAlias != "" {
+		userHint, portHint = "使用 SSH 配置或 Hub 当前用户", "配置或 22"
+	}
+	native.Row(c).FillWidth().Gap(theme.Space3).Children(func() {
+		native.Box(c).Grow(1).MinWidth(0).Children(func() {
+			sshTextInput(c.Key("user"), "用户名", userHint, &f.User, false, disabled)
+		})
+		native.Box(c).Width(104).Children(func() {
+			sshTextInput(c.Key("port"), "端口", portHint, &f.port, false, disabled)
+		})
 	})
+	if _, valid := sshFormPort(f.port); !valid {
+		muted(c, "端口应为 1 到 65535 之间的整数").TextColor(paletteOf(c).Red)
+	}
 	native.Column(c).Gap(theme.Space1).Children(func() {
 		text(c, "认证方式").FontWeight(550)
 		native.RadioGroup(c.Key("ssh-auth"), func() {
@@ -223,8 +301,10 @@ func sshCoreFields(c *native.Context, f *sshHostForm, disabled, editing bool) {
 	})
 	switch f.AuthType {
 	case "key":
-		formText(c.Key("key-path"), "私钥路径（Hub）", &f.KeyPath, disabled)
-		sshTextInput(c.Key("passphrase"), "私钥口令", "可选", &f.passphrase, true, disabled || f.clearSecret)
+		native.Grid(c).FillWidth().Columns(2).Gap(theme.Space3).Children(func() {
+			formText(c.Key("key-path"), "私钥路径（Hub）", &f.KeyPath, disabled)
+			sshTextInput(c.Key("passphrase"), "私钥口令", "可选", &f.passphrase, true, disabled || f.clearSecret)
+		})
 	case "password":
 		sshTextInput(c.Key("password-field"), "密码", "", &f.password, true, disabled || f.clearSecret)
 	}
@@ -244,8 +324,15 @@ func sshTextInput(c *native.Context, label, placeholder string, value *string, m
 	})
 }
 
-func sshAdvancedFields(c *native.Context, f *sshHostForm, disabled bool) {
+func sshAdvancedFields(c *native.Context, snap state.AppSnapshot, f *sshHostForm, disabled bool) {
 	native.Column(c).FillWidth().Gap(theme.Space2).Padding(theme.Space2, 0).Children(func() {
+		req, _ := f.request(snap)
+		native.Grid(c).FillWidth().Columns(2).Gap(theme.Space2).Children(func() {
+			sshTextInput(c.Key("name"), "名称", cmp.Or(req.Name, "默认使用主机地址"), &f.Name, false, disabled)
+			sshTextInput(c.Key("id"), "节点 ID", cmp.Or(req.ID, "自动生成"), &f.ID, false, disabled || f.original.Config.ID != "")
+			formText(c.Key("alias"), "SSH 配置别名", &f.SSHConfigAlias, disabled)
+			formText(c.Key("jump"), "跳板机 ProxyJump", &f.ProxyJump, disabled)
+		})
 		text(c, "连接模式").FontWeight(550)
 		native.RadioGroup(c.Key("ssh-mode"), func() {
 			native.Radio(c.Key("stdio"), &f.Mode, "stdio", "SSH 穿透（默认）").Disabled(disabled)
@@ -255,7 +342,6 @@ func sshAdvancedFields(c *native.Context, f *sshHostForm, disabled bool) {
 			formText(c.Key("direct-url"), "直连 Hub URL", &f.DirectHubURL, disabled)
 			formText(c.Key("direct-ca"), "TLS CA 路径（Hub）", &f.DirectTLSCA, disabled)
 		}
-		formText(c.Key("jump"), "跳板机 ProxyJump", &f.ProxyJump, disabled)
 		formText(c.Key("workspace"), "远端工作目录", &f.WorkspaceRoot, disabled)
 		formText(c.Key("host-mirror"), "单机下载镜像 URL", &f.BinaryMirrorURL, disabled)
 		formText(c.Key("binary"), "本地二进制路径（Hub）", &f.LocalBinaryPath, disabled)
@@ -329,7 +415,7 @@ func sshTestFeedback(c *native.Context, snap state.AppSnapshot, trust *bool) {
 }
 
 func (a *App) sshFormActions(c *native.Context, snap state.AppSnapshot, f *sshHostForm, disabled bool) {
-	req, valid := f.request()
+	req, valid := f.request(snap)
 	saveDisabled := disabled || !valid || req.ID == "" || snap.SSHTestBusy ||
 		(req.Mode == "direct" && req.DirectHubURL == "")
 	if result := snap.SSHTestResult; result != nil && f.tested != nil && *f.tested == f.testInput() {
@@ -365,15 +451,16 @@ func (a *App) sshFormActions(c *native.Context, snap state.AppSnapshot, f *sshHo
 			}
 			a.store.TestSSHHost(sshhost.TestRequest{SSHHostConfig: cfg, Password: req.Password, Passphrase: req.Passphrase})
 		}
+		native.Box(c).Grow(1).MinWidth(0)
+		if secondary(c, "关闭", false) {
+			a.closeSSHForm()
+			c.Invalidate()
+		}
 		if secondary(c, "仅保存", saveDisabled) {
 			save(false)
 		}
 		if primary(c, "保存并连接", saveDisabled) {
 			save(true)
-		}
-		if secondary(c, "关闭", false) {
-			a.closeSSHForm()
-			c.Invalidate()
 		}
 	})
 }

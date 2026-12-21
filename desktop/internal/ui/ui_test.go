@@ -375,8 +375,13 @@ func TestAddDeviceSSHForm(t *testing.T) {
 	}, 1080, 950)
 	requireText(t, tester, "局域网配对")
 	clickControl(t, tester, native.RoleTab, "SSH 云主机")
-	for _, label := range []string{"节点 ID", "主机地址", "SSH Agent", "私钥文件", "账号密码", "高级设置", "全局默认下载镜像", "测试连接", "仅保存", "保存并连接"} {
+	for _, label := range []string{"主机地址", "用户名", "端口", "SSH Agent", "私钥文件", "账号密码", "高级设置", "测试连接", "仅保存", "保存并连接"} {
 		requireText(t, tester, label)
+	}
+	for _, label := range []string{"节点 ID", "名称", "SSH 配置别名", "全局默认下载镜像"} {
+		if _, ok := tester.Find(label); ok {
+			t.Fatalf("advanced field %q is visible on the initial form", label)
+		}
 	}
 	click(t, tester, "从 ~/.ssh/config 导入")
 	click(t, tester, "builder")
@@ -386,14 +391,95 @@ func TestAddDeviceSSHForm(t *testing.T) {
 		t.Fatalf("import did not fill the form: %+v", form)
 	}
 	requireText(t, tester, "私钥口令")
+	if req, valid := form.request(snap); !valid || req.ID != "ssh-builder" || req.Name != "builder" || req.AuthType != "key" {
+		t.Fatalf("imported host should be ready to save: %+v", req)
+	}
+	if save, ok := tester.AccessByRole(native.RoleButton, "保存并连接"); !ok || save.Disabled {
+		t.Fatal("import should not require entering a node ID")
+	}
 	host, ok := tester.Find("主机地址")
 	if !ok {
 		t.Fatal("missing SSH form")
 	}
-	tester.Scroll(host.X+10, host.Y+10, 0, 300)
+	click(t, tester, "高级设置")
+	tester.Advance(300 * time.Millisecond)
+	tester.Scroll(host.X+10, host.Y+10, 0, 1600)
 	click(t, tester, "全局默认下载镜像")
 	for _, label := range []string{"https://mirror.example/banyan", "凭据后端 · test-store", "保存默认镜像", "恢复默认"} {
 		requireText(t, tester, label)
+	}
+}
+
+func TestSSHQuickAddress(t *testing.T) {
+	snap := desktopFixture()
+	app := New(&state.AppStore{}, nil, nil)
+	form := newSSHHostForm(snap, sshhost.HostView{})
+	app.pairOpen, app.deviceTab, app.sshForm = true, 1, form
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.nativeTheme(false))
+		app.pairDialog(c, snap)
+	}, 800, 650)
+	if _, ok := tester.Find("从 ~/.ssh/config 导入"); ok {
+		t.Fatal("empty SSH config should not add a menu")
+	}
+	clickControl(t, tester, native.RoleTextField, "主机地址")
+	tester.Type("deploy@build.example:2222")
+	before, valid := form.request(snap)
+	if !valid || before.Host != "build.example" || before.User != "deploy" || before.Port != 2222 ||
+		before.ID != "ssh-build.example" || before.Name != "build.example" || form.Host != "deploy@build.example:2222" {
+		t.Fatalf("quick address before blur: %+v", before)
+	}
+	if save, ok := tester.AccessByRole(native.RoleButton, "保存并连接"); !ok || save.Disabled {
+		t.Fatal("quick address should enable saving before focus leaves the field")
+	}
+	input := form.testInput()
+	clickControl(t, tester, native.RoleTextField, "用户名")
+	if form.Host != before.Host || form.User != before.User || form.port != "2222" || input != form.testInput() {
+		t.Fatal("leaving the address should split it without changing the test target")
+	}
+	form.port = "65536"
+	tester.Frame()
+	requireText(t, tester, "端口应为 1 到 65535 之间的整数")
+	if test, ok := tester.AccessByRole(native.RoleButton, "测试连接"); !ok || !test.Disabled {
+		t.Fatal("invalid port should disable testing")
+	}
+}
+
+func TestSSHHostFormDefaults(t *testing.T) {
+	snap := desktopFixture()
+	snap.Nodes = append(snap.Nodes, state.Node{ID: "ssh-build"})
+	snap.SSHHosts = []sshhost.HostView{{Config: config.SSHHostConfig{ID: "ssh-build-2"}}}
+	f := newSSHHostForm(snap, sshhost.HostView{})
+	f.Host = "build"
+	if req, ok := f.request(snap); !ok || req.ID != "ssh-build-3" || req.Port != 0 || req.User != "" {
+		t.Fatalf("automatic ID or SSH defaults: %+v", req)
+	}
+	f.Host = "deploy@[2001:db8::1]:2200"
+	if req, ok := f.request(snap); !ok || req.Host != "2001:db8::1" || req.Port != 2200 || req.ID != "ssh-2001-db8-1" {
+		t.Fatalf("IPv6 address: %+v", req)
+	}
+	f.ID, f.Name, f.Host, f.SSHConfigAlias = "custom", "构建机", "", "build"
+	if req, ok := f.request(snap); !ok || req.ID != "custom" || req.Name != "构建机" || req.Host != "" {
+		t.Fatalf("alias-only connection with overrides: %+v", req)
+	}
+	f.SSHConfigAlias = ""
+	for _, address := range []string{"", "host:0", "host:65536", "user@", "@host", "user:password@host", "ssh host", "host:bad", "[::1", "[host:22]:2200", "user@host@other:22"} {
+		f.Host = address
+		if _, ok := f.request(snap); ok {
+			t.Errorf("accepted invalid address %q", address)
+		}
+	}
+}
+
+func TestSSHQuickAddressEdit(t *testing.T) {
+	cfg := config.SSHHostConfig{ID: "stable", Host: "[::1]", User: "deploy", SecretRef: "saved", HostKeyFingerprint: "known"}
+	f := newSSHHostForm(desktopFixture(), sshhost.HostView{Config: cfg})
+	if req, ok := f.request(state.AppSnapshot{}); !ok || req.SecretRef != "saved" || req.HostKeyFingerprint != "known" {
+		t.Fatal("opening an existing IPv6 host should retain its credentials and fingerprint")
+	}
+	f.Host = "new@other.example:2200"
+	if req, ok := f.request(state.AppSnapshot{}); !ok || req.ID != "stable" || req.SecretRef != "" || req.HostKeyFingerprint != "" {
+		t.Fatal("changing the destination should preserve the ID and discard credentials and trust")
 	}
 }
 
@@ -481,6 +567,8 @@ func TestSSHDeviceCardsAndDialogs(t *testing.T) {
 	click(t, tester, "云端构建")
 	click(t, tester, "编辑")
 	requireText(t, tester, "编辑 SSH 云主机")
+	click(t, tester, "高级设置")
+	tester.Advance(300 * time.Millisecond)
 	if id, ok := tester.AccessByRole(native.RoleTextField, "节点 ID"); !ok || !id.Disabled {
 		t.Fatal("the node ID must be locked when editing an SSH host")
 	}
