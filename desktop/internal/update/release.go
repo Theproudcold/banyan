@@ -111,6 +111,9 @@ func client() *http.Client {
 	}}
 }
 
+// ErrOffline distinguishes a failed connection from a withdrawn or invalid release.
+var ErrOffline = errors.New("无法连接 GitHub，请检查网络或代理设置")
+
 func get(ctx context.Context, c *http.Client, url string, limit int64, dst io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -119,7 +122,7 @@ func get(ctx context.Context, c *http.Client, url string, limit int64, dst io.Wr
 	req.Header.Set("User-Agent", "Banyan-Desktop")
 	res, err := c.Do(req)
 	if err != nil {
-		return errors.New("无法连接 GitHub，请检查网络或代理设置")
+		return ErrOffline
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {

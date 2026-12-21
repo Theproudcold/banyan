@@ -92,7 +92,7 @@ func (s *AppStore) CheckUpdates(auto bool) {
 		case ctx.Err() != nil:
 			s.snap.Update = current
 		case err != nil:
-			s.snap.Update = UpdateStatus{Error: true, Message: err.Error()}
+			s.snap.Update = current.checkFailed(err)
 		case pkg.Version == "":
 			s.snap.Update = UpdateStatus{Message: "已是最新版本"}
 		default:
@@ -101,6 +101,17 @@ func (s *AppStore) CheckUpdates(auto bool) {
 		}
 		s.changedLocked()
 	})
+}
+
+func (u UpdateStatus) checkFailed(err error) UpdateStatus {
+	result := UpdateStatus{Error: true, Message: err.Error()}
+	// A connection failure does not invalidate a previously verified package.
+	// Installation rechecks the cached bytes before replacing the executable.
+	if u.Available != "" && errors.Is(err, update.ErrOffline) {
+		result.Available = u.Available
+		result.Message += "。仍可安装已下载的 " + u.Available
+	}
+	return result
 }
 
 func (s *AppStore) InstallUpdate(confirmed string) {

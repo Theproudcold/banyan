@@ -1,9 +1,22 @@
 package state
 
 import (
-	"banyan/internal/config"
+	"errors"
 	"testing"
+
+	"banyan/desktop/internal/update"
+	"banyan/internal/config"
 )
+
+func TestVerifiedUpdateSurvivesOfflineCheck(t *testing.T) {
+	ready := UpdateStatus{Available: "v1.4.0"}
+	if got := ready.checkFailed(update.ErrOffline); got.Available != ready.Available || !got.Error || got.Checking {
+		t.Fatalf("lost offline install option: %+v", got)
+	}
+	if got := ready.checkFailed(errors.New("checksum mismatch")); got.Available != "" || !got.Error {
+		t.Fatalf("invalid release offered: %+v", got)
+	}
+}
 
 func TestAutoUpdatePreference(t *testing.T) {
 	paths := testConfigPaths(t)
