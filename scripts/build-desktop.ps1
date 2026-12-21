@@ -1,6 +1,8 @@
 ﻿param(
     [ValidateSet('all', 'windows', 'darwin', 'linux', 'windows/amd64', 'darwin/arm64', 'darwin/amd64', 'linux/amd64', 'linux/arm64')]
-    [string]$Target = 'all'
+    [string]$Target = 'all',
+    [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9._+-]*$')]
+    [string]$Version
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,9 +31,10 @@ try {
         if ($osName -eq 'windows') {
             $flags = '-s -w -H=windowsgui'
         }
+        if ($Version) { $flags += " -X banyan/internal/version.Version=$Version" }
         $output = Join-Path $bin $targets[$platform]
         Write-Host "正在构建 $platform"
-        go build -ldflags $flags -o $output .
+        go build -trimpath -ldflags $flags -o $output .
         if ($LASTEXITCODE -ne 0) {
             throw "构建失败：$platform（退出码 $LASTEXITCODE）"
         }

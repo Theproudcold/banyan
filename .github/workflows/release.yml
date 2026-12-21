@@ -107,6 +107,8 @@ jobs:
 
   build-desktop:
     needs: [verify-core, verify-desktop]
+    outputs:
+      version: ${{ steps.desktop.outputs.version }}
     if: always() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
     steps:
@@ -119,6 +121,7 @@ jobs:
             go.sum
             desktop/go.sum
       - name: Build desktop binaries
+        id: desktop
         working-directory: desktop
         shell: bash
         env:
@@ -137,6 +140,7 @@ jobs:
             exit 1
           fi
 
+          echo "version=$release_version" >> "$GITHUB_OUTPUT"
           mkdir -p ../dist
           build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           version_ldflags="-s -w -X banyan/internal/version.Version=${release_version} -X banyan/internal/version.Commit=${GITHUB_SHA} -X banyan/internal/version.BuildDate=${build_date}"
@@ -158,8 +162,35 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  windows-installer:
+    needs: build-desktop
+    runs-on: windows-latest
+    env:
+      APP_VERSION: ${{ needs.build-desktop.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: desktop-binaries
+          path: dist
+      - name: Package and test Windows desktop
+        shell: pwsh
+        run: |
+          $binary = 'dist/banyan-desktop-windows-amd64.exe'
+          ./scripts/package-windows.ps1 -Version $env:APP_VERSION -DesktopBinary $binary -SmokeTest
+          ./scripts/test-windows-installer.ps1 -Version $env:APP_VERSION
+          ./scripts/package-windows.ps1 -Version $env:APP_VERSION -DesktopBinary $binary
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-distribution
+          path: |
+            bin/Banyan-Setup.exe
+            bin/Banyan-Portable.exe
+          retention-days: 7
+          if-no-files-found: error
+
   package-and-release:
-    needs: [build-core, build-desktop]
+    needs: [build-core, build-desktop, windows-installer]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -176,11 +207,17 @@ jobs:
         with:
           name: desktop-binaries
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-distribution
+          path: dist
       - name: Verify binaries and generate checksums
         working-directory: dist
         shell: bash
         run: |
           expected=(
+            Banyan-Setup.exe
+            Banyan-Portable.exe
             banyan-windows-amd64.exe
             banyan-linux-amd64
             banyan-linux-arm64
@@ -199,13 +236,15 @@ jobs:
             fi
           done
           export LC_ALL=C
-          LC_ALL=C sha256sum banyan-* | sort -k2 > SHA256SUMS.txt
+          cmp Banyan-Portable.exe banyan-desktop-windows-amd64.exe
+          sha256sum "${expected[@]}" | sort -k2 > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
       - uses: actions/upload-artifact@v7
         with:
           name: banyan-release-bundle
           path: |
             dist/banyan-*
+            dist/Banyan-*.exe
             dist/SHA256SUMS.txt
           retention-days: 14
           if-no-files-found: error
@@ -286,11 +325,13 @@ jobs:
               "",
               "| 平台 | 命令行内核（CLI） | 桌面客户端（Desktop） |",
               "| --- | --- | --- |",
-              "| Windows (amd64) | `banyan-windows-amd64.exe` | `banyan-desktop-windows-amd64.exe` |",
+              "| Windows (amd64) | `banyan-windows-amd64.exe` | `Banyan-Setup.exe`（推荐）或 `Banyan-Portable.exe`（免安装） |",
               "| Linux (amd64) | `banyan-linux-amd64` | `banyan-desktop-linux-amd64` |",
               "| Linux (arm64) | `banyan-linux-arm64` | `banyan-desktop-linux-arm64` |",
               "| macOS (amd64) | `banyan-darwin-amd64` | `banyan-desktop-darwin-amd64` |",
               "| macOS (arm64) | `banyan-darwin-arm64` | `banyan-desktop-darwin-arm64` |",
+              "",
+              "> Windows 升级前请退出托盘中的 Banyan。安装版保留已有配置。原文件名 `banyan-desktop-windows-amd64.exe` 仍可用于下载免安装版。",
               "",
               "> Linux / macOS 下载后请先执行 `chmod +x <二进制文件名>` 赋予可执行权限。",
               "",
@@ -303,7 +344,7 @@ jobs:
               "",
               "```powershell",
               "# Windows PowerShell",
-              "Get-FileHash .\\banyan-windows-amd64.exe -Algorithm SHA256",
+              "Get-FileHash .\\Banyan-Setup.exe -Algorithm SHA256",
               "```",
               "",
           ])
@@ -317,6 +358,7 @@ jobs:
           body_path: dist/RELEASE_NOTES.md
           files: |
             dist/banyan-*
+            dist/Banyan-*.exe
             dist/SHA256SUMS.txt
           generate_release_notes: false
           overwrite_files: true
