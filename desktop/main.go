@@ -16,6 +16,7 @@ import (
 	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
 	"banyan/desktop/internal/ui"
+	"banyan/desktop/internal/update"
 	"banyan/internal/config"
 	"banyan/internal/mcp"
 	"github.com/egoist/mygo"
@@ -35,6 +36,7 @@ func run(args []string) error {
 	stdio := flags.Bool("mcp", false, "运行 MCP 标准输入输出服务")
 	configPath := flags.String("config", "", "内核配置文件路径")
 	flags.Bool("login", false, "从登录启动项打开")
+	parent := flags.Int("update-parent", 0, "等待更新前的桌面进程退出")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -50,6 +52,11 @@ func run(args []string) error {
 	}
 	if *stdio {
 		return runMCP(paths.Core, *configPath != "")
+	}
+	if *parent != 0 {
+		if err := update.WaitForParent(*parent); err != nil {
+			return err
+		}
 	}
 	return runGUI(paths)
 }

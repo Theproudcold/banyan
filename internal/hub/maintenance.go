@@ -36,9 +36,26 @@ func openMaintenance(dir string) (maintenance, error) {
 
 func (h *Hub) annotateMaintenance(n protocol.NodeInfo) protocol.NodeInfo {
 	n.NodeDrain = h.maintenance.Nodes[n.NodeID]
-	n.Draining = n.NodeDrain || h.maintenance.Global
+	n.Draining = n.NodeDrain || h.maintenance.Global || h.restarting
 	n.Drained = n.Draining && len(h.inflight[n.NodeID]) == 0 && n.Metrics.ActiveJobs == 0
 	return n
+}
+
+// ReserveRestart closes admission under the same lock as dispatch, without
+// changing the persisted maintenance policy. Call undo only on failed restart.
+func (h *Hub) ReserveRestart() (undo func(), ok bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.restarting || len(h.inflight) > 0 || len(h.pendingDispatch) > 0 || len(h.pendingAuto) > 0 {
+		return nil, false
+	}
+	for _, n := range h.nodes {
+		if n.Online && n.Metrics.ActiveJobs > 0 {
+			return nil, false
+		}
+	}
+	h.restarting = true
+	return func() { h.mu.Lock(); h.restarting = false; h.mu.Unlock() }, true
 }
 
 // Drain stops admission, including explicitly targeted dispatches. Inflight

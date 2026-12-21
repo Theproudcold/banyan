@@ -9,6 +9,30 @@ import (
 	"banyan/internal/protocol"
 )
 
+func TestRestartReservation(t *testing.T) {
+	cfg := config.Config{Token: "restart", DataDir: t.TempDir()}
+	h, s := startTokenTestHub(t, cfg)
+	c, _ := registerTestWorker(t, s, cfg.Token, protocol.NodeInfo{NodeID: "test", Role: protocol.Runner})
+	defer c.Close()
+	undo, ok := h.ReserveRestart()
+	if !ok {
+		t.Fatal("idle hub rejected")
+	}
+	req := protocol.JobRequest{Command: "go"}
+	for _, id := range []string{"", "test"} {
+		if _, _, err := h.dispatch(req, id, sessionInput{}); err == nil {
+			t.Fatal("admitted during restart")
+		}
+	}
+	undo()
+	if _, _, err := h.dispatch(req, "test", sessionInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.ReserveRestart(); ok {
+		t.Fatal("inflight job ignored")
+	}
+}
+
 func TestDrainCompletesWithoutCancellationAndPersists(t *testing.T) {
 	cfg := config.Config{Token: "maint", DataDir: t.TempDir()}
 	h, s := startTokenTestHub(t, cfg)

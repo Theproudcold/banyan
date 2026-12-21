@@ -133,6 +133,10 @@ func (a *App) Attach(ctx context.Context, window *mygo.Window, tray *Tray, trayF
 	first := true
 	update := func() {
 		snap := a.store.Snapshot()
+		if snap.Update.Restart {
+			a.beginExit()
+			return
+		}
 		if snap.Ready {
 			a.syncTheme(snap.Prefs.Theme)
 		}
@@ -141,6 +145,7 @@ func (a *App) Attach(ctx context.Context, window *mygo.Window, tray *Tray, trayF
 		}
 		if first && snap.Ready && !snap.Busy {
 			first = false
+			a.store.StartUpdates()
 			if tray == nil || !snap.Prefs.StartMinimized || !snap.Prefs.Onboarded || snap.LoadFailed {
 				a.Show()
 			}
@@ -344,6 +349,9 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 						count = online
 					case jobsPage:
 						count = running
+					}
+					if item.page == settingsPage && snap.Update.Available != "" {
+						badge(c, "有更新", good)
 					}
 					if item.page == nodesPage || (item.page == jobsPage && running > 0) {
 						countInk := ink
@@ -632,6 +640,9 @@ func (a *App) RequestExit() {
 		return
 	}
 	snap := a.store.Snapshot()
+	if snap.Update.Installing {
+		return
+	}
 	_, running := snap.OnlineAndRunning()
 	local, _ := snap.LocalNode()
 	if (snap.Runtime.HubRunning && !snap.Runtime.ExternalHub && running > 0) || local.Metrics.ActiveJobs > 0 {

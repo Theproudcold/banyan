@@ -64,6 +64,7 @@ type Worker struct {
 	GUIExclusive sync.Mutex
 	mu           sync.Mutex // Protects config, registration, workspace, discovery and job state.
 	paused       bool
+	restarting   bool
 	guiRunning   bool
 	active       map[string]activeJob
 	pending      map[string]protocol.JobResult
@@ -783,6 +784,18 @@ func (worker *Worker) queueLocked(result protocol.JobResult) {
 	}
 }
 
+// ReserveRestart prevents a new local job from starting between the idle
+// check and shutdown, including when the Hub is running on another machine.
+func (worker *Worker) ReserveRestart() (undo func(), ok bool) {
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	if worker.restarting || len(worker.active) > 0 || len(worker.pending) > 0 {
+		return nil, false
+	}
+	worker.restarting = true
+	return func() { worker.mu.Lock(); worker.restarting = false; worker.mu.Unlock() }, true
+}
+
 func (worker *Worker) start(ctx context.Context, request protocol.JobRequest) {
 	request.GUIExclusive = request.GUIExclusive || protocol.RequiresGUI(request.Selector.RequireCaps)
 	worker.mu.Lock()
@@ -799,7 +812,7 @@ func (worker *Worker) start(ctx context.Context, request protocol.JobRequest) {
 	if _, pending := worker.pending[request.JobID]; pending {
 		return
 	}
-	if worker.paused {
+	if worker.paused || worker.restarting {
 		worker.cancelLocked(request.JobID)
 		return
 	}
