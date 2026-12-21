@@ -121,16 +121,19 @@ func taskAvailability(snap state.AppSnapshot, form *taskForm) (string, bool) {
 		return "集群已暂停接单，请先恢复调度", false
 	}
 	ready, available := 0, 0
-	for _, node := range snap.Nodes {
-		if !acceptingTasks(node) || form.target != "" && node.ID != form.target {
-			continue
-		}
-		available++
-		if form.kind != protocol.RemoteAgent || slices.Contains(node.Capabilities, "agent:"+form.agent) ||
-			slices.ContainsFunc(node.Agents, func(agent protocol.AgentStatus) bool {
-				return agent.Name == form.agent && agent.Status == protocol.AgentReady
-			}) {
-			ready++
+	for _, group := range deviceGroups(snap) {
+		for _, node := range group {
+			if !acceptingTasks(*node) || !canDispatchTo(snap, node.ID) || form.target != "" && node.ID != form.target {
+				continue
+			}
+			available++
+			if form.kind != protocol.RemoteAgent || slices.Contains(node.Capabilities, "agent:"+form.agent) ||
+				slices.ContainsFunc(node.Agents, func(agent protocol.AgentStatus) bool {
+					return agent.Name == form.agent && agent.Status == protocol.AgentReady
+				}) {
+				ready++
+				break
+			}
 		}
 	}
 	if available == 0 {

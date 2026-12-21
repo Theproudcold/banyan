@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"banyan/desktop/internal/host"
 	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
 	"banyan/internal/deviceart"
@@ -32,10 +31,12 @@ type deviceView struct {
 }
 
 type deviceEntry struct {
-	node   state.Node
-	local  bool
-	ssh    *sshhost.HostView
-	active []protocol.WatchdogJobHealth
+	node          state.Node
+	registrations []*state.Node
+	local         bool
+	ssh           *sshhost.HostView
+	active        []protocol.WatchdogJobHealth
+	running       int
 }
 
 func deviceEntries(snap state.AppSnapshot) []deviceEntry {
@@ -53,14 +54,22 @@ func deviceEntries(snap state.AppSnapshot) []deviceEntry {
 			}
 		}
 	}
-	hasLocal := snap.Prefs.Mode == host.Host || snap.Prefs.Mode == host.Worker
-	for _, n := range snap.Nodes {
-		local := hasLocal && n.ID == snap.Runtime.NodeID && (snap.Prefs.Mode != host.Host || snap.Runtime.WorkerRunning)
+	for _, group := range deviceGroups(snap) {
+		n := group[0]
 		ssh := hosts[n.ID]
 		if ssh != nil && !n.Online {
 			continue
 		}
-		list = append(list, deviceEntry{node: n, local: local, ssh: ssh, active: jobs[n.ID]})
+		d := deviceEntry{node: *n, registrations: group, ssh: ssh}
+		for _, member := range group {
+			d.local = d.local || localRegistration(snap, member)
+			if member.Online {
+				active := jobs[member.ID]
+				d.active = append(d.active, active...)
+				d.running += max(member.Metrics.ActiveJobs, len(active))
+			}
+		}
+		list = append(list, d)
 		delete(hosts, n.ID)
 	}
 	for i := range snap.SSHHosts {
@@ -93,12 +102,16 @@ func (d deviceEntry) image() *native.SVG {
 	}
 }
 
-func (d deviceEntry) running() int {
-	if !d.node.Online {
-		return 0
+func deviceTotals(entries []deviceEntry) (online, running int) {
+	for _, d := range entries {
+		if d.node.Online {
+			online++
+			running += d.running
+		}
 	}
-	return max(d.node.Metrics.ActiveJobs, len(d.active))
+	return online, running
 }
+
 func (d deviceEntry) facts() string {
 	n := d.node
 	var tags []string
@@ -135,21 +148,34 @@ func (d deviceEntry) facts() string {
 }
 
 func (d deviceEntry) matches(query string) bool {
-	n := d.node
-	if strings.TrimSpace(query) == "" {
+	query = strings.ToLower(strings.TrimSpace(query))
+	if query == "" {
 		return true
 	}
+	if d.matchesRegistration(query) {
+		return true
+	}
+	for i := 1; i < len(d.registrations); i++ {
+		if (deviceEntry{node: *d.registrations[i]}).matchesRegistration(query) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d deviceEntry) matchesRegistration(query string) bool {
+	n := d.node
 	terms := []string{n.ID, n.Name, n.OS, platformName(n.OS), n.Arch, n.Role, n.RemoteAddr, d.facts(), strings.Join(n.Capabilities, " ")}
 	if d.ssh != nil {
 		terms = append(terms, d.ssh.Config.Host, d.ssh.Config.SSHConfigAlias)
 	}
-	return strings.Contains(strings.ToLower(strings.Join(terms, " ")), strings.ToLower(strings.TrimSpace(query)))
+	return strings.Contains(strings.ToLower(strings.Join(terms, " ")), query)
 }
 
 // A paused worker may still be finishing an ordinary build.
 func (d deviceEntry) states(global bool) [5]bool {
 	paused := global || d.node.Paused || d.node.Draining
-	running := d.running() > 0
+	running := d.running > 0
 	return [5]bool{true, running, d.node.Online && !paused && !running, d.node.Online && paused, !d.node.Online}
 }
 
@@ -217,7 +243,7 @@ func (a *App) deviceTile(c *native.Context, snap state.AppSnapshot, d deviceEntr
 			info = "等待连接主机"
 		} else if n.Draining {
 			info = "维护中 · " + info
-		} else if d.running() > 0 && n.Paused {
+		} else if d.running > 0 && n.Paused {
 			info = "暂停接单 · " + info
 		}
 		muted(c, info).FontSize(13).MaxLines(1).Tooltip(info).MinWidth(0)
@@ -281,15 +307,15 @@ func (a *App) deviceAction(c *native.Context, snap state.AppSnapshot, d deviceEn
 		if d.ssh != nil {
 			stateText, tone = sshHostStatus(snap, *d.ssh)
 		}
-	case d.running() > 0:
+	case d.running > 0:
 		stateText = "运行中"
-		action = fmt.Sprintf("查看 %d 项任务", d.running())
+		action = fmt.Sprintf("查看 %d 项任务", d.running)
 		run = open
-		if len(d.active) == 1 && d.running() == 1 {
+		if len(d.active) == 1 && d.running == 1 {
 			job := d.active[0]
 			action = activityTitle(job)
-			run = func() { a.deviceJobs(snap, n.ID, "", job.JobID) }
-		} else if len(d.active) == 0 {
+			run = func() { a.deviceJobs(snap, job.NodeID, "", job.JobID) }
+		} else if len(d.active) == 0 && len(d.registrations) == 1 {
 			run = func() { a.deviceJobs(snap, n.ID, "", "") }
 		}
 	case n.Draining || snap.GlobalDrain:
@@ -330,16 +356,18 @@ func (a *App) deviceInspector(c *native.Context, snap state.AppSnapshot) {
 	}
 	clusterDialog(c, "device-details", "设备详情", &v.inspecting, func() {
 		for _, d := range deviceEntries(snap) {
-			if d.node.ID != v.inspectID {
+			if d.node.ID != v.inspectID && !slices.ContainsFunc(d.registrations, func(n *state.Node) bool { return n.ID == v.inspectID }) {
 				continue
 			}
 			if !d.node.Online && d.ssh != nil {
 				a.sshHostCard(c, snap, *d.ssh)
 			} else {
-				a.nodeCard(c, snap, d.node, d.local, d.ssh)
+				for _, n := range d.registrations {
+					a.nodeCard(c.Key(n.ID), snap, *n, localRegistration(snap, n), d.ssh)
+				}
 				for _, j := range d.active {
 					if ghostAction(c.Key(j.JobID), activityTitle(j)+" · 查看日志") {
-						a.deviceJobs(snap, d.node.ID, "", j.JobID)
+						a.deviceJobs(snap, j.NodeID, "", j.JobID)
 					}
 				}
 			}

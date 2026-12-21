@@ -123,9 +123,10 @@ func trayStatus(snap state.AppSnapshot) (string, trayIcon, tone) {
 			return "本机接单已暂停", pausedIcon, bad
 		}
 	}
-	online, _ := snap.OnlineAndRunning()
-	if online < len(snap.Nodes) {
-		return "有设备离线", warningIcon, caution
+	for _, group := range deviceGroups(snap) {
+		if !group[0].Online {
+			return "有设备离线", warningIcon, caution
+		}
 	}
 	if snap.Runtime.WorkerRunning && !snap.Runtime.DesktopOK {
 		return "本机桌面不可用", warningIcon, caution

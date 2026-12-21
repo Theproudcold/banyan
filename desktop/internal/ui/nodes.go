@@ -20,18 +20,11 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 )
 
-func (a *App) nodes(c *native.Context, snap state.AppSnapshot) {
-	entries := deviceEntries(snap)
+func (a *App) nodes(c *native.Context, snap state.AppSnapshot, entries []deviceEntry) {
 	restricted := snap.Access.Scope == "viewer" || snap.Access.Scope == "operator"
 	view := &a.devices
 	disabled := snap.Connection != state.Connected || snap.Busy
-	online, running := 0, 0
-	for _, d := range entries {
-		if d.node.Online {
-			online++
-			running += d.running()
-		}
-	}
+	online, running := deviceTotals(entries)
 	native.Row(c.Key("device-toolbar")).FillWidth().Wrap().Gap(theme.Space2).AlignItems(native.Center).Children(func() {
 		native.Column(c).Grow(1).MinWidth(170).Gap(theme.Space1).Children(func() {
 			heading(c, "设备")

@@ -272,7 +272,8 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 			a.openTask(snap, "")
 		}
 	}
-	online, running := snap.OnlineAndRunning()
+	entries := deviceEntries(snap)
+	online, running := deviceTotals(entries)
 	native.Row(c).Fill().AlignItems(native.Stretch).Children(func() {
 		native.Column(c.Key("sidebar")).Width(navWidth).Shrink(0).Gap(theme.Space2).
 			Padding(sidebarTop, theme.Space3, theme.Gap, theme.Space3).Background(paletteOf(c).SidebarBg).DragWindow().Children(func() {
@@ -424,7 +425,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 					}
 					switch a.page {
 					case nodesPage:
-						a.nodes(c, snap)
+						a.nodes(c, snap, entries)
 					case jobsPage:
 						a.jobs(c, snap)
 					case pluginsPage:

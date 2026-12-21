@@ -48,16 +48,28 @@ func canDispatchTo(snap state.AppSnapshot, id string) bool {
 func deviceChoices(snap state.AppSnapshot, label, selected string, onlineOnly bool) []choice {
 	result := []choice{{"", label}}
 	names := map[string]int{label: 1}
-	for _, node := range snap.Nodes {
-		if !onlineOnly || (acceptingTasks(node) && canDispatchTo(snap, node.ID)) {
-			names[cmp.Or(node.Name, node.ID)]++
+	// Job history is scoped by registration ID. Only collapse dispatch targets,
+	// preserving an explicit selection from a retry or a registration's details.
+	nodes := snap.Nodes
+	if onlineOnly {
+		nodes = make([]state.Node, 0, len(snap.Nodes))
+		for _, group := range deviceGroups(snap) {
+			var target *state.Node
+			for _, n := range group {
+				if acceptingTasks(*n) && canDispatchTo(snap, n.ID) && (target == nil || n.ID == selected) {
+					target = n
+				}
+			}
+			if target != nil {
+				nodes = append(nodes, *target)
+			}
 		}
 	}
+	for _, node := range nodes {
+		names[cmp.Or(node.Name, node.ID)]++
+	}
 	found := selected == ""
-	for _, node := range snap.Nodes {
-		if onlineOnly && (!acceptingTasks(node) || !canDispatchTo(snap, node.ID)) {
-			continue
-		}
+	for _, node := range nodes {
 		name := cmp.Or(node.Name, node.ID)
 		if names[name] > 1 {
 			name += " · " + node.ID
