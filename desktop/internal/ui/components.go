@@ -57,8 +57,19 @@ func secondary(c *native.Context, label string, disabled bool) bool {
 
 var interaction = native.Animation{Duration: 150 * time.Millisecond, Ease: native.EaseInOut}
 
-type segmentIndicatorMatch struct{ key string }
-type tabIndicatorMatch struct{ key string }
+// Keep both edges relative to the track, even if its parent is moving.
+func slidingIndicator(c *native.Context, track, item native.Element, inset float32) native.Element {
+	box := item.LayoutBounds()
+	if box == (native.Rect{}) {
+		c.Invalidate()
+		return native.Box(c).Absolute().Left(inset).Right(inset)
+	}
+	left := box.X - track.LayoutBounds().X
+	right := left + box.W
+	x := track.AnimateTo("indicator-left", left, interaction)
+	end := track.AnimateTo("indicator-right", right, interaction)
+	return native.Box(c).Absolute().Left(inset + x - left).Right(inset + right - end)
+}
 
 var tabContentTransition = native.ElementTransition{
 	Duration: 140 * time.Millisecond,
@@ -80,9 +91,8 @@ func smoothSegmented(c *native.Context, key string, selected *int, label string,
 			}
 			segment.Children(func() {
 				if on {
-					native.Box(c).Absolute().Left(0).Right(0).Top(0).Bottom(0).ZIndex(-1).
-						Background(paletteOf(c).Surface).Radius(theme.Control-2).Shadow(0, 1, 2, 0, paletteOf(c).Shadow).
-						Transition(native.ElementTransition{Match: segmentIndicatorMatch{key}, Animation: &native.Snappy})
+					slidingIndicator(c, parts.Track, segment, 0).Top(0).Bottom(0).ZIndex(-1).
+						Background(paletteOf(c).Surface).Radius(theme.Control-2).Shadow(0, 1, 2, 0, paletteOf(c).Shadow)
 				}
 				native.Text(c, label).FontSize(theme.Small).SingleLine()
 			})
@@ -101,9 +111,8 @@ func smoothTabs(c *native.Context, key string, selected *int, labels ...string) 
 			styleTabLabel(c, tab, on)
 			tab.Children(func() {
 				if on {
-					native.Box(c).Absolute().Left(6).Right(6).Bottom(0).Height(2).
-						Radius(1).Background(paletteOf(c).Forest).
-						Transition(native.ElementTransition{Match: tabIndicatorMatch{key}, Animation: &native.Snappy})
+					slidingIndicator(c, parts.List, tab, 6).Bottom(0).Height(2).
+						Radius(1).Background(paletteOf(c).Forest)
 				}
 				native.Text(c, label).FontSize(theme.Small).SingleLine()
 			})
@@ -112,6 +121,8 @@ func smoothTabs(c *native.Context, key string, selected *int, labels ...string) 
 }
 
 func styleTabLabel(c *native.Context, el native.Element, selected bool) {
+	// A weight change can change the label width and shift every following tab.
+	el.FontWeight(500)
 	color := paletteOf(c).Muted
 	if !el.IsDisabled() {
 		el.Cursor(native.CursorPointer)
@@ -120,7 +131,6 @@ func styleTabLabel(c *native.Context, el native.Element, selected bool) {
 		}
 	}
 	if selected {
-		el.FontWeight(600)
 		color = paletteOf(c).Trunk
 	}
 	el.TextColor(el.AnimateColor("text", color, interaction))
