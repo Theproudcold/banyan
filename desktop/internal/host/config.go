@@ -39,15 +39,16 @@ func NormalizeTheme(mode ThemeMode) ThemeMode {
 }
 
 type DesktopConfig struct {
-	SchemaVersion  int          `json:"schema_version"`
-	Mode           Mode         `json:"mode"`
-	Onboarded      bool         `json:"onboarded"`
-	CloseToTray    bool         `json:"close_to_tray"`
-	LocalWorker    bool         `json:"local_worker"`
-	StartOnLogin   bool         `json:"start_on_login"`
-	StartMinimized bool         `json:"start_minimized"`
-	Theme          ThemeMode    `json:"theme,omitempty"`
-	Window         WindowBounds `json:"window"`
+	SchemaVersion     int          `json:"schema_version"`
+	Mode              Mode         `json:"mode"`
+	Onboarded         bool         `json:"onboarded"`
+	CloseToTray       bool         `json:"close_to_tray"`
+	DisableAutoUpdate bool         `json:"disable_auto_update,omitempty"`
+	LocalWorker       bool         `json:"local_worker"`
+	StartOnLogin      bool         `json:"start_on_login"`
+	StartMinimized    bool         `json:"start_minimized"`
+	Theme             ThemeMode    `json:"theme,omitempty"`
+	Window            WindowBounds `json:"window"`
 }
 
 type Paths struct {

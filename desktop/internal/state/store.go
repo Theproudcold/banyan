@@ -118,6 +118,7 @@ func nodeFromInfo(node protocol.NodeInfo) Node {
 }
 
 type AppSnapshot struct {
+	Update                                         UpdateStatus
 	Regions                                        []bridge.RegionStatus
 	RegionConfig, MobileURL, MobileCert, MobileKey string
 	BridgeReady                                    bool
@@ -195,8 +196,9 @@ type claimedPair struct {
 }
 
 type AppStore struct {
-	mu   sync.RWMutex
-	snap AppSnapshot
+	updates updateState
+	mu      sync.RWMutex
+	snap    AppSnapshot
 	// responseRevision changes when an operation invalidates an in-flight poll.
 	responseRevision  uint64
 	discoveryRevision uint64
@@ -729,6 +731,7 @@ func (s *AppStore) publish(core config.Config, prefs host.DesktopConfig, runtime
 		s.cancelDoctor()
 	}
 	snap := AppSnapshot{
+		Update:   s.snap.Update,
 		Revision: s.snap.Revision, Ready: true, Busy: s.snap.Busy, Prefs: s.preservePendingTheme(prefs),
 		NodeName: core.NodeName, ListenAddr: core.ListenAddr, TLSCA: core.TLSCA,
 		Connection: connection, HubURL: core.HubURL, HubName: hubName,

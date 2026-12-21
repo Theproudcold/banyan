@@ -11,12 +11,15 @@ import (
 	"banyan/desktop/internal/host"
 	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
+	"banyan/desktop/internal/update"
 	"banyan/internal/config"
 	"banyan/internal/protocol"
+	"banyan/internal/version"
 	native "github.com/egoist/mygo/ui"
 )
 
 type settingsForm struct {
+	updatesOpen                                                 bool
 	name, workspace, concurrency, cpu, memory, codex, codexArgs string
 	saving, advanced, testing                                   bool
 	tlsCA                                                       string
@@ -158,7 +161,19 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 	if form.remoteRevision != snap.RuntimeConfigRevision {
 		form.syncRemoteSettings(snap)
 	}
-	heading(c, "设置")
+	native.Row(c).FillWidth().AlignItems(native.Center).Gap(theme.Space2).Children(func() {
+		heading(c, "设置").Grow(1)
+		if snap.Update.Available != "" {
+			badge(c, snap.Update.Available+" 可用", good)
+		}
+		if ghostAction(c, "软件更新") {
+			form.updatesOpen = true
+			c.Invalidate()
+		}
+	})
+	if form.updatesOpen {
+		clusterDialog(c, "updates", "软件更新", &form.updatesOpen, func() { a.updateSettings(c, snap) })
+	}
 	if !snap.Busy {
 		form.testing = false
 		form.offloadSaving = false
@@ -274,6 +289,43 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 		}
 	})
 	a.offloadSettings(c, snap.Busy)
+}
+
+func (a *App) updateSettings(c *native.Context, snap state.AppSnapshot) {
+	u := snap.Update
+	busy := snap.Busy || u.Checking || u.Installing || u.Restart
+	card(c).FillWidth().Children(func() {
+		native.Row(c).FillWidth().AlignItems(native.Center).Gap(theme.Space2).Wrap().Children(func() {
+			muted(c, "当前版本 "+version.Version).Grow(1)
+			if !update.Stable(version.Version) {
+				badge(c, "开发版", neutral)
+				return
+			}
+			if secondary(c, "检查更新", busy) {
+				a.store.CheckUpdates(false)
+			}
+			if u.Available != "" && action(c, "重启更新", iconRefresh, true, busy || snap.Submitting || snap.SSHBusy) {
+				a.settings.updatesOpen = false
+				a.confirm("重启更新", "安装 "+u.Available+" 并重新启动 Banyan。请先保存未提交的设置。有任务正在执行时，本次更新会暂缓。", "安装并重启", func() { a.settings.updatesOpen = true; a.store.InstallUpdate(u.Available) })
+			}
+		})
+		if !update.Stable(version.Version) {
+			muted(c, "开发版不会自动替换本地程序。")
+			return
+		}
+		enabled := !snap.Prefs.DisableAutoUpdate
+		if preferenceSwitch(c.Key("auto-update"), "自动检查并下载更新", "启动时及每 12 小时检查 GitHub 正式版，确认后重启安装", &enabled, snap.Busy || u.Installing) {
+			a.store.SetAutoUpdate(enabled)
+		}
+		switch {
+		case u.Checking || u.Installing:
+			busyLine(c, u.Message)
+		case u.Error:
+			banner(c, u.Message, bad)
+		case u.Message != "":
+			muted(c, u.Message)
+		}
+	})
 }
 
 var offloadStrategies = []choice{

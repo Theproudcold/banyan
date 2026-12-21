@@ -82,6 +82,7 @@ type Hub struct {
 	events          map[chan protocol.ClusterEvent]struct{}
 	closedLogs      []string
 	globalPaused    bool
+	restarting      bool
 	closed          bool
 	closedCh        chan struct{}
 	gcDone          chan struct{}

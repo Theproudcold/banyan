@@ -318,6 +318,26 @@ func (r *Runtime) ConnectRemoteOnly(ctx context.Context, hubURL, token string) e
 	return nil
 }
 
+func (r *Runtime) ReserveRestart() (func(), error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	busy := errors.New("还有任务正在执行或等待同步，请稍后重试")
+	releaseHub, releaseWorker := func() {}, func() {}
+	var ok bool
+	if r.mesh != nil {
+		if releaseHub, ok = r.mesh.ReserveRestart(); !ok {
+			return nil, busy
+		}
+	}
+	if r.executor != nil {
+		if releaseWorker, ok = r.executor.ReserveRestart(); !ok {
+			releaseHub()
+			return nil, busy
+		}
+	}
+	return func() { releaseWorker(); releaseHub() }, nil
+}
+
 func (r *Runtime) StopLocalServices() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
