@@ -153,9 +153,8 @@ func taskAvailability(snap state.AppSnapshot, form *taskForm) (string, bool) {
 
 func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 	form := &a.tasks.form
-	width, height := c.Size()
 	modalDialog(c, "new-task", &form.open, func() {
-		native.Column(c).Width(min(640, width-64)).Gap(theme.Space3).Children(func() {
+		native.Column(c).Width(640).MaxWidthPercent(100).MinHeight(0).Gap(theme.Space3).Children(func() {
 			subheading(c, "新建任务")
 			kind := max(0, slices.Index(taskKinds, form.kind))
 			if smoothSegmented(c, "task-kind", &kind, "任务类型", snap.Submitting, "远程 Agent", "工作流", "流水线", "单条命令").Changed() {
@@ -166,7 +165,7 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 			if form.kind == taskKindWorkflow && snap.Paused {
 				banner(c, "集群已暂停接单，请先恢复调度", caution)
 			}
-			native.Scroll(c).FillWidth().Height(min(620, max(0, height-230))).Children(func() {
+			native.Scroll(c).FillWidth().Height(620).MinHeight(0).Children(func() {
 				native.Column(c).FillWidth().Gap(theme.Space3).Padding(0, 8).Children(func() {
 					if form.kind != taskKindWorkflow {
 						text(c, "目标设备")
