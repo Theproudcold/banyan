@@ -1,0 +1,69 @@
+package worker
+
+import (
+	"context"
+	"net"
+	"strconv"
+	"time"
+
+	"banyan/internal/protocol"
+)
+
+func localReady(ctx context.Context, port int) bool {
+	if port < 1 || port > 65535 {
+		return false
+	}
+	d := net.Dialer{Timeout: 200 * time.Millisecond}
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+		if err == nil {
+			conn.Close()
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Worker) observeProcess(id string, pid int) func() {
+	w.mu.Lock()
+	job, ok := w.active[id]
+	if !ok {
+		w.mu.Unlock()
+		return func() {}
+	}
+	job.activity = protocol.ProcessActivity{Running: true}
+	w.active[id] = job
+	w.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(10 * time.Second)
+		defer tick.Stop()
+		for {
+			a := protocol.ProcessActivity{Running: true, Progress: processCPU(pid), PortReady: localReady(ctx, job.port)}
+			w.mu.Lock()
+			current, exists := w.active[id]
+			if exists {
+				current.activity = a
+				w.active[id] = current
+			}
+			w.mu.Unlock()
+			select {
+			case <-tick.C:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if current, ok := w.active[id]; ok {
+			current.activity = protocol.ProcessActivity{}
+			w.active[id] = current
+		}
+	}
+}

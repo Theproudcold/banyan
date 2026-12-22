@@ -418,6 +418,15 @@ func (a *App) jobSummary(c *native.Context, job protocol.JobRecord) {
 		muted(c, fmt.Sprintf("输出 %s · 返回 %s · 节省 %s", bytesLabel(job.RawBytes), bytesLabel(job.ReturnedBytes), bytesLabel(job.SavedBytes)))
 	}
 	jobSteps(c, job)
+	if job.FailureReason != "" {
+		muted(c, "结束原因  "+failureLabel(job.FailureReason))
+	}
+	if job.RawExitCode != nil {
+		muted(c, fmt.Sprintf("原始进程退出码  %d", *job.RawExitCode))
+	}
+	if job.RecoveryHint != "" {
+		banner(c, job.RecoveryHint, caution)
+	}
 	if len(job.ErrorHighlights) > 0 {
 		subheading(c, "错误")
 		for _, line := range job.ErrorHighlights {

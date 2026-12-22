@@ -682,7 +682,7 @@ func (worker *Worker) runCommand(ctx context.Context, step protocol.PipelineStep
 	cmd.Stdout = output
 	cmd.Stderr = stderrWriter{output: output}
 	cmd.WaitDelay = 2 * time.Second
-	err = procutil.Run(ctx, cmd)
+	err = procutil.RunObserved(ctx, cmd, func(pid int) func() { return worker.observeProcess(output.jobID, pid) })
 	if cmd.ProcessState == nil {
 		return -1, err
 	}

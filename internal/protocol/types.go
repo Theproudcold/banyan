@@ -392,6 +392,7 @@ type PluginSummary struct {
 }
 
 type NodeMetrics struct {
+	Activity             *JobActivity    `json:"job_activity,omitempty"`
 	RTTMillis            float64         `json:"rtt_ms,omitempty"`
 	TransportStats       *TransportStats `json:"transport_stats,omitempty"`
 	CPUPercent           float64         `json:"cpu_percent"`
@@ -487,6 +488,7 @@ const (
 )
 
 type JobRequest struct {
+	WatchOptions
 	JobID        string            `json:"job_id,omitempty"`
 	Kind         string            `json:"kind"`
 	Command      string            `json:"command,omitempty"`
@@ -684,6 +686,7 @@ type SyncResponse struct {
 }
 
 type PipelineRequest struct {
+	WatchOptions
 	RepoPath       string           `json:"repo_path,omitempty"`
 	IncludeOverlay bool             `json:"include_overlay,omitempty"`
 	Selector       ScheduleSelector `json:"selector,omitempty"`
@@ -807,6 +810,7 @@ const (
 )
 
 type WatchdogAlert struct {
+	ResolvedAt       time.Time `json:"resolved_at,omitzero"`
 	AlertID          string    `json:"alert_id"`
 	Kind             string    `json:"kind"`
 	JobID            string    `json:"job_id"`
@@ -824,20 +828,24 @@ type WatchdogAlert struct {
 }
 
 type WatchdogJobHealth struct {
-	JobID         string   `json:"job_id"`
-	Title         string   `json:"title,omitempty"`
-	CancelOnPause bool     `json:"cancel_on_pause,omitempty"`
-	NodeID        string   `json:"node_id"`
-	Kind          string   `json:"kind"`
-	Agent         string   `json:"agent,omitempty"`
-	Status        string   `json:"status"`
-	IdleSec       int64    `json:"idle_sec"`
-	OutputBytes   uint64   `json:"output_bytes"`
-	NodeOnline    bool     `json:"node_online"`
-	Anomalies     []string `json:"anomalies,omitempty"`
+	ProcessRunning  bool     `json:"process_running,omitempty"`
+	PortReady       bool     `json:"port_ready,omitempty"`
+	StallTimeoutSec int      `json:"stall_timeout_sec,omitempty"`
+	JobID           string   `json:"job_id"`
+	Title           string   `json:"title,omitempty"`
+	CancelOnPause   bool     `json:"cancel_on_pause,omitempty"`
+	NodeID          string   `json:"node_id"`
+	Kind            string   `json:"kind"`
+	Agent           string   `json:"agent,omitempty"`
+	Status          string   `json:"status"`
+	IdleSec         int64    `json:"idle_sec"`
+	OutputBytes     uint64   `json:"output_bytes"`
+	NodeOnline      bool     `json:"node_online"`
+	Anomalies       []string `json:"anomalies,omitempty"`
 }
 
 type WatchdogStatus struct {
+	Health               []HealthRow         `json:"health,omitempty"`
 	Enabled              bool                `json:"enabled"`
 	Action               string              `json:"action"`
 	ScanIntervalSec      int                 `json:"scan_interval_sec"`

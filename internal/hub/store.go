@@ -38,6 +38,8 @@ type JobStore struct {
 	sessionOrder   uint64
 	archived       JobStats
 	liveStats      JobStats
+	healthRevision uint64
+	healthCache    []protocol.HealthRow
 	archiveDirty   bool
 }
 
@@ -221,6 +223,10 @@ func (store *JobStore) persist(record, existing storedJob, exists bool) error {
 	reindex := !exists || !sameSessionIndex(record.Session, existing.Session)
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	if record.Terminal() || exists && existing.Terminal() {
+		store.healthRevision++
+		store.healthCache = nil
+	}
 	if exists {
 		if reindex {
 			store.unindexLocked(existing)
@@ -530,6 +536,8 @@ func (store *JobStore) Prune(now time.Time, maxAge time.Duration, maxTerminal in
 }
 
 func (store *JobStore) removeTerminalLocked(job storedJob) {
+	store.healthRevision++
+	store.healthCache = nil
 	delete(store.jobs, job.JobID)
 	store.unindexLocked(job)
 	store.liveStats.subtract(job.JobRecord)

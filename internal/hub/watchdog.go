@@ -20,6 +20,7 @@ import (
 	"banyan/internal/atomicfile"
 	"banyan/internal/config"
 	"banyan/internal/gitsync"
+	"banyan/internal/logclean"
 	"banyan/internal/protocol"
 )
 
@@ -308,6 +309,7 @@ func (hub *Hub) watchdogHealth(now time.Time, job protocol.JobRecord) (protocol.
 	watchdog := hub.watchdog
 	hub.mu.Lock()
 	job = hub.withJobTelemetryLocked(job)
+	telemetry := hub.jobTelemetry[job.JobID]
 	node := hub.annotateMaintenance(hub.nodes[job.NodeID])
 	offline := hub.nodeOfflineAt[job.NodeID]
 	agent := job.Agent
@@ -324,6 +326,17 @@ func (hub *Hub) watchdogHealth(now time.Time, job protocol.JobRecord) (protocol.
 	}
 
 	lastActivity := cmp.Or(job.LastOutputAt, job.StartedAt, job.CreatedAt)
+	limit := watchdog.status.StallTimeoutSec
+	if job.Request.Workload == "build" || job.Request.Kind == protocol.Pipeline && job.Request.Workload == "" {
+		limit = min(86400, limit*3)
+		if telemetry.progressAt.After(lastActivity) {
+			lastActivity = telemetry.progressAt
+		}
+	}
+	if job.Request.StallTimeoutSec > 0 {
+		limit = job.Request.StallTimeoutSec
+	}
+	ready := node.Online && telemetry.running && telemetry.portReady && job.Request.Workload == "service" && job.Request.HealthPort > 0
 	// Omit arguments, prompts and output from the device overview.
 	var title string
 	if job.Session != nil {
@@ -336,6 +349,7 @@ func (hub *Hub) watchdogHealth(now time.Time, job protocol.JobRecord) (protocol.
 		title = cmp.Or(title, logclean.Redact(job.Request.Command))
 	}
 	health := protocol.WatchdogJobHealth{
+		ProcessRunning: node.Online && telemetry.running, PortReady: ready, StallTimeoutSec: limit,
 		Title:         protocol.CleanSessionText(strings.Join(strings.Fields(title), " "), 80),
 		CancelOnPause: (job.Request.GUIExclusive || job.Request.Kind == protocol.PluginJob) && !job.Terminal() && job.Status != protocol.Cancelling,
 		JobID:         job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Agent: agent, Status: job.Status,
@@ -362,8 +376,8 @@ func (hub *Hub) watchdogHealth(now time.Time, job protocol.JobRecord) (protocol.
 		}
 	}
 	if job.Status == protocol.Running {
-		if health.IdleSec >= int64(watchdog.status.StallTimeoutSec) {
-			add(protocol.WatchdogStalled, fmt.Sprintf("job has had no output for %d seconds", health.IdleSec), "")
+		if !ready && health.IdleSec >= int64(limit) {
+			add(protocol.WatchdogStalled, fmt.Sprintf("job has had no progress for %d seconds", health.IdleSec), "")
 		}
 		if line, count := repeatedWatchdogError(hub.liveLogTail(job.JobID, 120, 32<<10)); count >= watchdog.status.RepeatErrorThreshold {
 			add(protocol.WatchdogErrorLoop, fmt.Sprintf("an error line repeated %d times in recent output", count), line)
@@ -419,10 +433,12 @@ func (hub *Hub) scanWatchdog(ctx context.Context) (scanErr error) {
 	hub.mu.Unlock()
 
 	detected := make(map[watchdogKey]struct{})
+	recovered := make(map[string]bool)
 	for _, job := range hub.store.List() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		recovered[job.JobID] = job.Status == protocol.Succeeded || job.Status == protocol.Running
 		if job.Terminal() {
 			continue
 		}
@@ -453,6 +469,7 @@ func (hub *Hub) scanWatchdog(ctx context.Context) (scanErr error) {
 	}
 	hub.mu.Lock()
 	watchdog.activeKeys = detected
+	resolveCleared(watchdog, now, detected, recovered)
 	hub.mu.Unlock()
 	return ctx.Err()
 }
@@ -464,6 +481,10 @@ func (hub *Hub) recordWatchdogAlert(now time.Time, job protocol.JobRecord, agent
 	alerts := watchdog.alerts
 	key := watchdogKey{job.JobID, anomaly.kind}
 	alert, exists := alerts[key]
+	if !alert.ResolvedAt.IsZero() {
+		exists = false
+		delete(alerts, key)
+	}
 	_, active := watchdog.activeKeys[key]
 	watchdog.activeKeys[key] = struct{}{}
 	if !exists {
@@ -710,11 +731,11 @@ func (hub *Hub) watchdogStatus() protocol.WatchdogStatus {
 	hub.mu.Unlock()
 	slices.SortFunc(status.Alerts, compareWatchdogAlerts)
 	status.ActiveJobs = []protocol.WatchdogJobHealth{}
-	for _, job := range hub.store.List() {
-		if !job.Terminal() {
-			health, _ := hub.watchdogHealth(now, job)
-			status.ActiveJobs = append(status.ActiveJobs, health)
-		}
+	jobs, rows := hub.store.healthSnapshot()
+	status.Health = rows
+	for _, job := range jobs {
+		health, _ := hub.watchdogHealth(now, job)
+		status.ActiveJobs = append(status.ActiveJobs, health)
 	}
 	return status
 }

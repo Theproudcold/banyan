@@ -16,6 +16,7 @@ import (
 )
 
 type clusterView struct {
+	healthTab, healthLimit               int
 	watchdogOpen, routerOpen, tokensOpen bool
 	trigger                              triggerForm
 	tokenNode, tokenError                string
@@ -114,6 +115,7 @@ func (a *App) watchdogPanel(c *native.Context, snap state.AppSnapshot) {
 	if !status.LastScanAt.IsZero() {
 		muted(c, "上次扫描 "+status.LastScanAt.Local().Format("01-02 15:04:05"))
 	}
+	a.healthPanel(c, status.Health)
 	subheading(c, fmt.Sprintf("活跃任务（%d）", len(status.ActiveJobs)))
 	active := make(map[string]bool, len(status.ActiveJobs))
 	for _, job := range status.ActiveJobs {
@@ -123,6 +125,11 @@ func (a *App) watchdogPanel(c *native.Context, snap state.AppSnapshot) {
 			statusDot(c, label, colors)
 			text(c, fmt.Sprintf("%s · %s", nodeName(snap, job.NodeID), job.JobID)).Selectable()
 			muted(c, fmt.Sprintf("空闲 %d 秒 · 已输出 %d 字节", job.IdleSec, job.OutputBytes))
+			if job.PortReady {
+				muted(c, "服务端口可连接")
+			} else if job.ProcessRunning {
+				muted(c, fmt.Sprintf("进程运行中 · 静默阈值 %d 秒", job.StallTimeoutSec))
+			}
 			for _, anomaly := range job.Anomalies {
 				muted(c, watchdogKind(anomaly))
 			}
@@ -136,7 +143,9 @@ func (a *App) watchdogPanel(c *native.Context, snap state.AppSnapshot) {
 		card(c.Key(alert.AlertID)).FillWidth().MinWidth(0).Gap(theme.Space2).Children(func() {
 			native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
 				subheading(c, watchdogKind(alert.Kind)).Grow(1)
-				if alert.Acknowledged {
+				if !alert.ResolvedAt.IsZero() {
+					badge(c, "已恢复", good)
+				} else if alert.Acknowledged {
 					badge(c, "已确认", neutral)
 				} else {
 					badge(c, "待确认", caution)
@@ -156,7 +165,7 @@ func (a *App) watchdogPanel(c *native.Context, snap state.AppSnapshot) {
 				if secondary(c, "查看日志", disabled || !protocol.ValidJobID(alert.JobID)) {
 					a.deviceJobs(snap, alert.NodeID, "", alert.JobID)
 				}
-				if !alert.Acknowledged && secondary(c, "确认", disabled) {
+				if alert.ResolvedAt.IsZero() && !alert.Acknowledged && secondary(c, "确认", disabled) {
 					a.store.AckWatchdogAlert(alert.AlertID, "ack")
 				}
 				if active[alert.JobID] && danger(c, "取消任务", disabled) {

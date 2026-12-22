@@ -924,6 +924,8 @@ func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) boo
 	node := hub.nodes[id]
 	switch envelope.Type {
 	case protocol.Heartbeat:
+		hub.activityLocked(id, metrics.Activity)
+		metrics.Activity = nil
 		node.Metrics = metrics
 		worker.send(protocol.Heartbeat, envelope.RequestID, id, nil)
 	case protocol.NodeUpdate:
@@ -1123,6 +1125,9 @@ func (hub *Hub) dispatch(request protocol.JobRequest, fixedNode string, session 
 }
 
 func (hub *Hub) dispatchWithRetry(request protocol.JobRequest, fixedNode string, session sessionInput, retry retrySpec) (protocol.JobRecord, int, error) {
+	if err := request.WatchOptions.Validate(); err != nil {
+		return protocol.JobRecord{}, http.StatusBadRequest, err
+	}
 	if request.Kind == "" {
 		request.Kind = protocol.Command
 	}

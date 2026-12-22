@@ -55,8 +55,11 @@ type jobLogStream struct {
 }
 
 type jobTelemetry struct {
-	lastOutputAt time.Time
-	outputBytes  uint64
+	progressAt         time.Time
+	progress           uint64
+	running, portReady bool
+	lastOutputAt       time.Time
+	outputBytes        uint64
 }
 
 func (hub *Hub) withJobTelemetryLocked(job protocol.JobRecord) protocol.JobRecord {
@@ -854,7 +857,11 @@ func (hub *Hub) acceptPayload(w http.ResponseWriter, kind string, selector proto
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	hub.acceptJob(w, protocol.JobRequest{Kind: kind, Selector: selector, GUIExclusive: gui, Payload: payload}, nodeID, session)
+	request := protocol.JobRequest{Kind: kind, Selector: selector, GUIExclusive: gui, Payload: payload}
+	if p, ok := input.(protocol.PipelineRequest); ok {
+		request.WatchOptions = p.WatchOptions
+	}
+	hub.acceptJob(w, request, nodeID, session)
 }
 
 func (hub *Hub) selectJobNode(selector protocol.ScheduleSelector, gui bool) (protocol.NodeInfo, error) {

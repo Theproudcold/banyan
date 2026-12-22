@@ -77,12 +77,14 @@ type Worker struct {
 }
 
 type activeJob struct {
-	cancel context.CancelFunc
-	gui    bool
-	plugin bool
-	agent  string
-	rescan bool
-	probe  bool
+	activity protocol.ProcessActivity
+	port     int
+	cancel   context.CancelFunc
+	gui      bool
+	plugin   bool
+	agent    string
+	rescan   bool
+	probe    bool
 }
 
 type Option func(*Worker)
@@ -582,6 +584,17 @@ func (worker *Worker) sample() protocol.NodeMetrics {
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
 	sample.ActiveJobs = len(worker.active)
+	if len(worker.active) > 0 {
+		active := protocol.JobActivity{}
+		for id, job := range worker.active {
+			if job.activity.Running {
+				active[id] = job.activity
+			}
+		}
+		if len(active) > 0 {
+			sample.Activity = &active
+		}
+	}
 	sample.GUIBusy = worker.guiRunning
 	return sample
 }
@@ -819,6 +832,7 @@ func (worker *Worker) start(ctx context.Context, request protocol.JobRequest) {
 	}
 	jobCtx, cancel := context.WithCancel(ctx)
 	worker.active[request.JobID] = activeJob{
+		port:   request.HealthPort,
 		cancel: cancel, gui: request.GUIExclusive, plugin: request.Kind == protocol.PluginJob,
 		agent: agentName,
 	}
