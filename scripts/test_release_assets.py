@@ -28,14 +28,12 @@ class ReleaseAssetsTest(unittest.TestCase):
         expected = [hashlib.sha256(name.encode()).hexdigest() + "  " + name
                     for name in sorted(self.binaries)]
         self.assertEqual(lines, expected)
-        labels = release.labels()
-        self.assertEqual(set(labels), self.binaries | {"SHA256SUMS.txt"})
-        self.assertEqual(len(set(labels.values())), len(labels))
+        self.assertEqual(release.binary_names(), self.binaries)
         notes = "\n".join(release.downloads("owner/project", "v2.0.0+test"))
         self.assertTrue(notes.startswith("## 下载产物与校验\n"))
         links = re.findall(r"\]\(([^)]+)\)", notes)
         base = "https://github.com/owner/project/releases/download/v2.0.0%2Btest/"
-        self.assertCountEqual(links, [base + name for name in labels])
+        self.assertCountEqual(links, [base + name for name in self.binaries | {"SHA256SUMS.txt"}])
 
     def test_reject_incomplete_or_duplicate_bundle(self):
         duplicate = self.dist / "banyan-desktop-windows-amd64.exe"
@@ -52,21 +50,25 @@ class ReleaseAssetsTest(unittest.TestCase):
             release.prepare(self.dist)
 
     @patch("scripts.release_assets.subprocess.run")
-    def test_create_release_with_labels(self, run):
+    def test_create_release_with_original_filenames(self, run):
         run.return_value = subprocess.CompletedProcess([], 1)
         release.publish(self.dist, "v2.0.0")
         command = run.call_args.args[0]
         self.assertEqual(command[:4], ["gh", "release", "create", "v2.0.0"])
         self.assertIn("--verify-tag", command)
         self.assertIn("--prerelease=false", command)
-        self.assertCountEqual([arg for arg in command if "#" in arg],
-                              [f"{self.dist / name}#{label}" for name, label in release.labels().items()])
+        self.assert_upload_paths(command)
+
+    def assert_upload_paths(self, command):
+        paths = [arg for arg in command if Path(arg).parent == self.dist]
+        self.assertCountEqual(paths, [str(self.dist / name) for name in self.binaries | {"SHA256SUMS.txt"}])
 
     @patch("scripts.release_assets.subprocess.run")
     def test_resume_only_drafts(self, run):
         run.return_value = subprocess.CompletedProcess([], 0, stdout="true\n")
         release.publish(self.dist, "v2.0.0-rc.1")
         self.assertEqual([call.args[0][2] for call in run.call_args_list], ["view", "upload", "edit"])
+        self.assert_upload_paths(run.call_args_list[1].args[0])
         self.assertIn("--prerelease=true", run.call_args.args[0])
         run.reset_mock()
         run.return_value = subprocess.CompletedProcess([], 0, stdout="false\n")
