@@ -61,7 +61,15 @@ Banyan 把 Windows、Linux 和 macOS 设备组成任务集群，分发构建、�
 
 ### 预编译发布包
 
-命令行内核（`banyan-*`）与桌面客户端（`banyan-desktop-*`）的发布目标均为 `windows/amd64`、`linux/amd64`、`linux/arm64`、`darwin/amd64` 和 `darwin/arm64`，随包提供 `SHA256SUMS.txt`。下载入口见 [GitHub Releases](https://github.com/Theproudcold/banyan/releases)。
+在 [GitHub Releases](https://github.com/Theproudcold/banyan/releases/latest) 的下载表中选择系统和架构。日常使用选「桌面客户端」，在终端运行或部署无界面副机选「命令行 CLI」。每版附带 `SHA256SUMS.txt` 校验清单。
+
+| 系统 | 桌面客户端 | 命令行 CLI |
+| --- | --- | --- |
+| Windows x64 | [安装版（推荐）](https://github.com/Theproudcold/banyan/releases/latest/download/Banyan-Setup.exe) · [免安装版](https://github.com/Theproudcold/banyan/releases/latest/download/Banyan-Portable.exe) | [下载 CLI](https://github.com/Theproudcold/banyan/releases/latest/download/banyan-windows-amd64.exe) |
+| macOS Apple 芯片 | [下载桌面版](https://github.com/Theproudcold/banyan/releases/latest/download/banyan-desktop-darwin-arm64) | [下载 CLI](https://github.com/Theproudcold/banyan/releases/latest/download/banyan-darwin-arm64) |
+| macOS Intel | [下载桌面版](https://github.com/Theproudcold/banyan/releases/latest/download/banyan-desktop-darwin-amd64) | [下载 CLI](https://github.com/Theproudcold/banyan/releases/latest/download/banyan-darwin-amd64) |
+| Linux x64 | [下载桌面版](https://github.com/Theproudcold/banyan/releases/latest/download/banyan-desktop-linux-amd64) | [下载 CLI](https://github.com/Theproudcold/banyan/releases/latest/download/banyan-linux-amd64) |
+| Linux ARM64 | [下载桌面版](https://github.com/Theproudcold/banyan/releases/latest/download/banyan-desktop-linux-arm64) | [下载 CLI](https://github.com/Theproudcold/banyan/releases/latest/download/banyan-linux-arm64) |
 
 ### 桌面客户端自动更新
 
@@ -75,7 +83,7 @@ v1.3.0 及更早的版本需手动升级一次，安装带自动更新功能的�
 
 ### Windows 安装与升级
 
-在发布页下载 `Banyan-Setup.exe`，按向导选择安装目录和桌面快捷方式。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\Banyan`，无需管理员权限。安装完成后可从开始菜单启动。临时使用可直接运行 `Banyan-Portable.exe`，旧文件名 `banyan-desktop-windows-amd64.exe` 仍提供相同程序。
+下载 `Banyan-Setup.exe`，按向导选择安装目录和桌面快捷方式。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\Banyan`，无需管理员权限。安装完成后可从开始菜单启动。临时使用可直接运行 `Banyan-Portable.exe`。引用旧文件名 `banyan-desktop-windows-amd64.exe` 的下载脚本请改用 `Banyan-Portable.exe`。
 
 - 手动升级前先从托盘退出 Banyan，并关闭使用该程序的 MCP 客户端，再运行新版安装包。安装程序复用上次的安装目录。两种版本共用 `%APPDATA%\Banyan` 下的默认配置和设备配对信息。
 - **从免安装版迁移**：安装程序会更新使用标准免安装文件名的 Banyan 登录启动项，并保留原来的 `--config` 参数。手动改名过的程序需在设置中重新开关登录启动。若 MCP 客户端仍指向旧文件，请在「插件与接入」更新配置后再移除旧文件。
