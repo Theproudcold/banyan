@@ -86,10 +86,11 @@ const (
 )
 
 type NodeInfo struct {
-	Network   NetworkMetrics `json:"network,omitempty,omitzero"`
-	Draining  bool           `json:"draining,omitempty"`
-	Drained   bool           `json:"drained,omitempty"`
-	NodeDrain bool           `json:"node_drain,omitempty"`
+	PeerGUIBusy bool           `json:"-"`
+	Network     NetworkMetrics `json:"network,omitempty,omitzero"`
+	Draining    bool           `json:"draining,omitempty"`
+	Drained     bool           `json:"drained,omitempty"`
+	NodeDrain   bool           `json:"node_drain,omitempty"`
 	Negotiation
 	TransportStats          *TransportStats   `json:"transport_stats,omitempty"`
 	NodeID                  string            `json:"node_id"`
@@ -115,6 +116,7 @@ type NodeInfo struct {
 }
 
 type NodeEnvironment struct {
+	ToolVersions         map[string]string   `json:"tool_versions,omitempty"`
 	WorkspaceRoot        string              `json:"workspace_root,omitempty"`
 	AllowedTransferRoots []string            `json:"allowed_transfer_roots,omitempty"`
 	DefaultShell         string              `json:"default_shell,omitempty"`
@@ -409,6 +411,7 @@ const (
 )
 
 type ScheduleSelector struct {
+	RequireTools  []string `json:"require_tools,omitempty"`
 	InputBytes    uint64   `json:"estimated_input_bytes,omitempty"`
 	OutputBytes   uint64   `json:"estimated_output_bytes,omitempty"`
 	TargetNode    string   `json:"target_node,omitempty"`

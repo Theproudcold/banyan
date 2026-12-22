@@ -192,6 +192,7 @@ func (worker *Worker) updateNodeConfig(ctx context.Context, state runtimeConfig,
 	env := nodeEnvironment(state.transferWorkspace, state.transferRoots, cmp.Or(agents["codex"].Bin, "codex"))
 	if previous := watcher.current().Env; previous != nil {
 		env.Devices = previous.Devices
+		env.ToolVersions = previous.ToolVersions
 	}
 	// Finish applying a saved update even if its request disconnects during the write.
 	statuses, fingerprintChanged, _ := watcher.scan(context.WithoutCancel(ctx), false, agents, env)

@@ -1099,6 +1099,10 @@ func (hub *Hub) schedulingNodes() []protocol.NodeInfo {
 
 func (hub *Hub) schedulingNode(node protocol.NodeInfo) protocol.NodeInfo {
 	jobs := hub.inflight[node.NodeID]
+	if !node.Online {
+		node.Metrics.ActiveJobs = 0
+		node.Metrics.GUIBusy = false
+	}
 	node.Metrics.ActiveJobs = max(node.Metrics.ActiveJobs, len(jobs))
 	for _, gui := range jobs {
 		if gui {
@@ -1147,13 +1151,12 @@ func (hub *Hub) dispatchWithRetry(request protocol.JobRequest, fixedNode string,
 	selector := request.Selector
 	request.GUIExclusive = request.GUIExclusive || requiresGUI(nodes, selector)
 	if fixedNode != "" {
-		node, ok := hub.nodes[fixedNode]
+		_, ok := hub.nodes[fixedNode]
 		if !ok {
 			hub.mu.Unlock()
 			return protocol.JobRecord{}, http.StatusConflict, errUnknownNode
 		}
-		nodes = []protocol.NodeInfo{hub.schedulingNode(hub.enrichLocked(node))}
-		selector.TargetNode = ""
+		selector.TargetNode = fixedNode
 	}
 	if selector.InputBytes == 0 {
 		selector.InputBytes = uint64(len(request.Payload) + len(request.Stdin))

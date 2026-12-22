@@ -227,7 +227,7 @@ func nodeEnvironment(workspace string, roots []transferRoot, codexBin string) *p
 			}
 		}
 	}
-	for _, tool := range []string{"git", "go", "node", "npm", "npx", "pnpm", "python", "python3", "uv", "uvx", "docker", "adb", "ego-browser"} {
+	for _, tool := range []string{"git", "go", "node", "npm", "npx", "pnpm", "python", "python3", "uv", "uvx", "docker", "adb", "ego-browser", "java", "javac"} {
 		if _, err := exec.LookPath(tool); err == nil {
 			env.Tools = append(env.Tools, tool)
 		}
@@ -618,6 +618,7 @@ func (worker *Worker) sampleRegistration() protocol.NodeInfo {
 		env := *info.Env
 		env.Shells = slices.Clone(env.Shells)
 		env.Tools = slices.Clone(env.Tools)
+		env.ToolVersions = maps.Clone(env.ToolVersions)
 		env.AllowedTransferRoots = slices.Clone(env.AllowedTransferRoots)
 		if env.Devices != nil {
 			devices := *env.Devices
