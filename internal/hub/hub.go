@@ -23,9 +23,11 @@ import (
 
 	"banyan/internal/bridge"
 	"banyan/internal/config"
+	"banyan/internal/logclean"
 	"banyan/internal/protocol"
 	"banyan/internal/sshhost"
 	"banyan/internal/transport"
+	"banyan/internal/version"
 	"banyan/internal/web"
 	"banyan/internal/ws"
 )
@@ -116,6 +118,7 @@ type authAttempt struct {
 }
 
 type Status struct {
+	Version       string                `json:"version,omitempty"`
 	BridgeRegions []bridge.RegionStatus `json:"bridge_regions,omitempty"`
 	MobileURL     string                `json:"mobile_url,omitempty"`
 	BridgeReady   bool                  `json:"bridge_ready,omitempty"`
@@ -273,6 +276,7 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	api.HandleFunc("GET /api/nodes/{id}/config", hub.serveGetNodeConfig)
 	api.HandleFunc("PUT /api/nodes/{id}/config", hub.serveUpdateNodeConfig)
 	api.HandleFunc("GET /api/jobs", hub.serveJobs)
+	api.HandleFunc("POST /api/history/redact", hub.serveRedactHistory)
 	api.HandleFunc("GET /api/jobs/{id}", hub.serveJob)
 	api.HandleFunc("GET /api/jobs/{id}/wait", hub.serveJobWait)
 	api.HandleFunc("GET /api/jobs/{id}/stream", hub.serveJobStream)
@@ -922,6 +926,8 @@ func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) boo
 	node := hub.nodes[id]
 	switch envelope.Type {
 	case protocol.Heartbeat:
+		hub.activityLocked(id, metrics.Activity)
+		metrics.Activity = nil
 		node.Metrics = metrics
 		worker.send(protocol.Heartbeat, envelope.RequestID, id, nil)
 	case protocol.NodeUpdate:
@@ -932,6 +938,7 @@ func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) boo
 			telemetry.lastOutputAt = hub.now().UTC()
 			telemetry.outputBytes += uint64(len(chunk.Chunk))
 			hub.jobTelemetry[chunk.JobID] = telemetry
+			chunk.Chunk = logclean.Limit(logclean.Redact(chunk.Chunk), maxJobLogBytes)
 			hub.jobLogLocked(chunk.JobID).append(chunk)
 		}
 	case protocol.SyncResult, protocol.ArtifactResult, protocol.PluginResult, protocol.FetchFilesResult, protocol.RefreshNodeResult, protocol.ProbeReadyResult,
@@ -1016,7 +1023,7 @@ func (hub *Hub) Status() Status {
 	for i := range nodes {
 		nodes[i].Paused = nodes[i].Paused || hub.globalPaused
 	}
-	result := Status{HubName: hub.hubName, GlobalPaused: hub.globalPaused, Nodes: nodes, Stats: hub.store.Stats(), GlobalDrain: hub.maintenance.Global, BridgeAddr: hub.bridgeAddr}
+	result := Status{Version: version.Version, HubName: hub.hubName, GlobalPaused: hub.globalPaused, Nodes: nodes, Stats: hub.store.Stats(), GlobalDrain: hub.maintenance.Global, BridgeAddr: hub.bridgeAddr}
 	result.Drained = result.GlobalDrain && len(hub.inflight) == 0 && !slices.ContainsFunc(nodes, func(n protocol.NodeInfo) bool { return !n.Drained })
 	if hub.endpoint != nil {
 		result.HubPin = hub.endpoint.Pin()
@@ -1096,6 +1103,10 @@ func (hub *Hub) schedulingNodes() []protocol.NodeInfo {
 
 func (hub *Hub) schedulingNode(node protocol.NodeInfo) protocol.NodeInfo {
 	jobs := hub.inflight[node.NodeID]
+	if !node.Online {
+		node.Metrics.ActiveJobs = 0
+		node.Metrics.GUIBusy = false
+	}
 	node.Metrics.ActiveJobs = max(node.Metrics.ActiveJobs, len(jobs))
 	for _, gui := range jobs {
 		if gui {
@@ -1116,6 +1127,9 @@ func (hub *Hub) dispatch(request protocol.JobRequest, fixedNode string, session 
 }
 
 func (hub *Hub) dispatchWithRetry(request protocol.JobRequest, fixedNode string, session sessionInput, retry retrySpec) (protocol.JobRecord, int, error) {
+	if err := request.WatchOptions.Validate(); err != nil {
+		return protocol.JobRecord{}, http.StatusBadRequest, err
+	}
 	if request.Kind == "" {
 		request.Kind = protocol.Command
 	}
@@ -1144,13 +1158,12 @@ func (hub *Hub) dispatchWithRetry(request protocol.JobRequest, fixedNode string,
 	selector := request.Selector
 	request.GUIExclusive = request.GUIExclusive || requiresGUI(nodes, selector)
 	if fixedNode != "" {
-		node, ok := hub.nodes[fixedNode]
+		_, ok := hub.nodes[fixedNode]
 		if !ok {
 			hub.mu.Unlock()
 			return protocol.JobRecord{}, http.StatusConflict, errUnknownNode
 		}
-		nodes = []protocol.NodeInfo{hub.schedulingNode(hub.enrichLocked(node))}
-		selector.TargetNode = ""
+		selector.TargetNode = fixedNode
 	}
 	if selector.InputBytes == 0 {
 		selector.InputBytes = uint64(len(request.Payload) + len(request.Stdin))
@@ -1385,6 +1398,7 @@ func (hub *Hub) serveRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request := input.JobRequest
+	request.Payload = nil
 	session, ok := readJobSession(w, r, input.SessionID, request.SessionTitle)
 	if !ok {
 		return
@@ -1424,11 +1438,7 @@ func (hub *Hub) acceptJob(w http.ResponseWriter, request protocol.JobRequest, fi
 }
 
 func publicJob(job protocol.JobRecord) protocol.JobRecord {
-	job.Request.Stdin = ""
-	if job.Request.Kind != protocol.Command {
-		job.Request.Payload = nil
-	}
-	return job
+	return cleanJob(job)
 }
 
 func (hub *Hub) serveCancel(w http.ResponseWriter, r *http.Request) {

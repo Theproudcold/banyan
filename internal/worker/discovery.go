@@ -29,6 +29,8 @@ type capabilityWatcher struct {
 	resolveBin                  func(string) (string, bool)
 	probeVersion                func(context.Context, string, []string, map[string]string) (string, error)
 	probeDevices                func(context.Context) protocol.DeviceCapabilities
+	toolProbeAt                 time.Time // Guarded by gate.
+	toolFingerprint             string
 
 	gate     chan struct{} // Serializes periodic scans and refresh RPCs.
 	scanNow  chan struct{}
@@ -154,7 +156,9 @@ func (watcher *capabilityWatcher) refresh(ctx context.Context, deep bool) error 
 	previous := watcher.current()
 	if previous.Env != nil {
 		env.Devices = previous.Env.Devices
+		env.ToolVersions = previous.Env.ToolVersions
 	}
+	watcher.updateToolVersions(ctx, env, deep)
 	statuses, fingerprintChanged, err := watcher.scan(ctx, deep, state.agents, env)
 	if err != nil {
 		return err
@@ -292,6 +296,9 @@ func (watcher *capabilityWatcher) publishLocked(statuses []protocol.AgentStatus,
 		j, previous := slices.BinarySearchFunc(watcher.snapshot.Agents, job.agent, compare)
 		if found && previous && readiness(statuses[i].Status) < readiness(watcher.snapshot.Agents[j].Status) {
 			statuses[i] = watcher.snapshot.Agents[j]
+			if job.agent == "codex" && watcher.snapshot.Env != nil && slices.Contains(watcher.snapshot.Env.Tools, "codex") && !slices.Contains(env.Tools, "codex") {
+				env.Tools = append(env.Tools, "codex")
+			}
 			job.rescan = true
 			worker.active[id] = job
 		}
@@ -331,7 +338,9 @@ func (watcher *capabilityWatcher) publishLocked(statuses []protocol.AgentStatus,
 		Capabilities []string
 		Agents       []protocol.AgentStatus
 		Devices      *protocol.DeviceCapabilities
-	}{caps, stable, env.Devices})
+		Tools        []string
+		Versions     map[string]string
+	}{caps, stable, env.Devices, env.Tools, env.ToolVersions})
 	hash := sha256.Sum256(raw)
 	rev := watcher.snapshot.CapabilityRev
 	if configChanged || rev == 0 || hash != watcher.hash {

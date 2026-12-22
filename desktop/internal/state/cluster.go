@@ -78,6 +78,7 @@ func cloneTrigger(record protocol.TriggerRecord) protocol.TriggerRecord {
 func (features ClusterFeatures) clone() ClusterFeatures {
 	if features.Watchdog != nil {
 		watchdog := *features.Watchdog
+		watchdog.Health = copySlice(watchdog.Health)
 		watchdog.ActiveJobs = copySlice(watchdog.ActiveJobs)
 		for i := range watchdog.ActiveJobs {
 			watchdog.ActiveJobs[i].Anomalies = copySlice(watchdog.ActiveJobs[i].Anomalies)
@@ -115,7 +116,7 @@ func (features ClusterFeatures) clone() ClusterFeatures {
 func (s *AppStore) setWatchdogLocked(status protocol.WatchdogStatus) {
 	count := 0
 	for _, alert := range status.Alerts {
-		if !alert.Acknowledged {
+		if !alert.Acknowledged && alert.ResolvedAt.IsZero() {
 			count++
 		}
 	}

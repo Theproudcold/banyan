@@ -77,12 +77,14 @@ type Worker struct {
 }
 
 type activeJob struct {
-	cancel context.CancelFunc
-	gui    bool
-	plugin bool
-	agent  string
-	rescan bool
-	probe  bool
+	activity protocol.ProcessActivity
+	port     int
+	cancel   context.CancelFunc
+	gui      bool
+	plugin   bool
+	agent    string
+	rescan   bool
+	probe    bool
 }
 
 type Option func(*Worker)
@@ -227,7 +229,7 @@ func nodeEnvironment(workspace string, roots []transferRoot, codexBin string) *p
 			}
 		}
 	}
-	for _, tool := range []string{"git", "go", "node", "npm", "npx", "pnpm", "python", "python3", "uv", "uvx", "docker", "adb", "ego-browser"} {
+	for _, tool := range []string{"git", "go", "node", "npm", "npx", "pnpm", "python", "python3", "uv", "uvx", "docker", "adb", "ego-browser", "java", "javac"} {
 		if _, err := exec.LookPath(tool); err == nil {
 			env.Tools = append(env.Tools, tool)
 		}
@@ -582,6 +584,17 @@ func (worker *Worker) sample() protocol.NodeMetrics {
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
 	sample.ActiveJobs = len(worker.active)
+	if len(worker.active) > 0 {
+		active := protocol.JobActivity{}
+		for id, job := range worker.active {
+			if job.activity.Running {
+				active[id] = job.activity
+			}
+		}
+		if len(active) > 0 {
+			sample.Activity = &active
+		}
+	}
 	sample.GUIBusy = worker.guiRunning
 	return sample
 }
@@ -618,6 +631,7 @@ func (worker *Worker) sampleRegistration() protocol.NodeInfo {
 		env := *info.Env
 		env.Shells = slices.Clone(env.Shells)
 		env.Tools = slices.Clone(env.Tools)
+		env.ToolVersions = maps.Clone(env.ToolVersions)
 		env.AllowedTransferRoots = slices.Clone(env.AllowedTransferRoots)
 		if env.Devices != nil {
 			devices := *env.Devices
@@ -818,6 +832,7 @@ func (worker *Worker) start(ctx context.Context, request protocol.JobRequest) {
 	}
 	jobCtx, cancel := context.WithCancel(ctx)
 	worker.active[request.JobID] = activeJob{
+		port:   request.HealthPort,
 		cancel: cancel, gui: request.GUIExclusive, plugin: request.Kind == protocol.PluginJob,
 		agent: agentName,
 	}

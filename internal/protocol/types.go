@@ -86,10 +86,11 @@ const (
 )
 
 type NodeInfo struct {
-	Network   NetworkMetrics `json:"network,omitempty,omitzero"`
-	Draining  bool           `json:"draining,omitempty"`
-	Drained   bool           `json:"drained,omitempty"`
-	NodeDrain bool           `json:"node_drain,omitempty"`
+	PeerGUIBusy bool           `json:"-"`
+	Network     NetworkMetrics `json:"network,omitempty,omitzero"`
+	Draining    bool           `json:"draining,omitempty"`
+	Drained     bool           `json:"drained,omitempty"`
+	NodeDrain   bool           `json:"node_drain,omitempty"`
 	Negotiation
 	TransportStats          *TransportStats   `json:"transport_stats,omitempty"`
 	NodeID                  string            `json:"node_id"`
@@ -115,6 +116,7 @@ type NodeInfo struct {
 }
 
 type NodeEnvironment struct {
+	ToolVersions         map[string]string   `json:"tool_versions,omitempty"`
 	WorkspaceRoot        string              `json:"workspace_root,omitempty"`
 	AllowedTransferRoots []string            `json:"allowed_transfer_roots,omitempty"`
 	DefaultShell         string              `json:"default_shell,omitempty"`
@@ -390,6 +392,7 @@ type PluginSummary struct {
 }
 
 type NodeMetrics struct {
+	Activity             *JobActivity    `json:"job_activity,omitempty"`
 	RTTMillis            float64         `json:"rtt_ms,omitempty"`
 	TransportStats       *TransportStats `json:"transport_stats,omitempty"`
 	CPUPercent           float64         `json:"cpu_percent"`
@@ -409,6 +412,7 @@ const (
 )
 
 type ScheduleSelector struct {
+	RequireTools  []string `json:"require_tools,omitempty"`
 	InputBytes    uint64   `json:"estimated_input_bytes,omitempty"`
 	OutputBytes   uint64   `json:"estimated_output_bytes,omitempty"`
 	TargetNode    string   `json:"target_node,omitempty"`
@@ -484,6 +488,7 @@ const (
 )
 
 type JobRequest struct {
+	WatchOptions
 	JobID        string            `json:"job_id,omitempty"`
 	Kind         string            `json:"kind"`
 	Command      string            `json:"command,omitempty"`
@@ -510,6 +515,9 @@ type JobResult struct {
 	SavedBytes        uint64               `json:"saved_bytes"`
 	ArtifactID        string               `json:"artifact_id,omitempty"`
 	ExitCode          int                  `json:"exit_code"`
+	RawExitCode       *int                 `json:"raw_exit_code,omitempty"`
+	FailureReason     string               `json:"failure_reason,omitempty"`
+	RecoveryHint      string               `json:"recovery_hint,omitempty"`
 	DurationMS        int64                `json:"duration_ms"`
 	Summary           string               `json:"summary,omitempty"`
 	ErrorHighlights   []string             `json:"error_highlights,omitempty"`
@@ -678,6 +686,7 @@ type SyncResponse struct {
 }
 
 type PipelineRequest struct {
+	WatchOptions
 	RepoPath       string           `json:"repo_path,omitempty"`
 	IncludeOverlay bool             `json:"include_overlay,omitempty"`
 	Selector       ScheduleSelector `json:"selector,omitempty"`
@@ -699,9 +708,11 @@ type PipelineStep struct {
 }
 
 type PipelineStepResult struct {
-	Name     string `json:"name"`
-	Status   string `json:"status"`
-	ExitCode int    `json:"exit_code"`
+	RawExitCode   *int   `json:"raw_exit_code,omitempty"`
+	FailureReason string `json:"failure_reason,omitempty"`
+	Name          string `json:"name"`
+	Status        string `json:"status"`
+	ExitCode      int    `json:"exit_code"`
 }
 
 type RemoteCodexRequest struct {
@@ -799,6 +810,7 @@ const (
 )
 
 type WatchdogAlert struct {
+	ResolvedAt       time.Time `json:"resolved_at,omitzero"`
 	AlertID          string    `json:"alert_id"`
 	Kind             string    `json:"kind"`
 	JobID            string    `json:"job_id"`
@@ -816,20 +828,24 @@ type WatchdogAlert struct {
 }
 
 type WatchdogJobHealth struct {
-	JobID         string   `json:"job_id"`
-	Title         string   `json:"title,omitempty"`
-	CancelOnPause bool     `json:"cancel_on_pause,omitempty"`
-	NodeID        string   `json:"node_id"`
-	Kind          string   `json:"kind"`
-	Agent         string   `json:"agent,omitempty"`
-	Status        string   `json:"status"`
-	IdleSec       int64    `json:"idle_sec"`
-	OutputBytes   uint64   `json:"output_bytes"`
-	NodeOnline    bool     `json:"node_online"`
-	Anomalies     []string `json:"anomalies,omitempty"`
+	ProcessRunning  bool     `json:"process_running,omitempty"`
+	PortReady       bool     `json:"port_ready,omitempty"`
+	StallTimeoutSec int      `json:"stall_timeout_sec,omitempty"`
+	JobID           string   `json:"job_id"`
+	Title           string   `json:"title,omitempty"`
+	CancelOnPause   bool     `json:"cancel_on_pause,omitempty"`
+	NodeID          string   `json:"node_id"`
+	Kind            string   `json:"kind"`
+	Agent           string   `json:"agent,omitempty"`
+	Status          string   `json:"status"`
+	IdleSec         int64    `json:"idle_sec"`
+	OutputBytes     uint64   `json:"output_bytes"`
+	NodeOnline      bool     `json:"node_online"`
+	Anomalies       []string `json:"anomalies,omitempty"`
 }
 
 type WatchdogStatus struct {
+	Health               []HealthRow         `json:"health,omitempty"`
 	Enabled              bool                `json:"enabled"`
 	Action               string              `json:"action"`
 	ScanIntervalSec      int                 `json:"scan_interval_sec"`

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"banyan/internal/logclean"
 	"banyan/internal/protocol"
 )
 
@@ -246,7 +247,7 @@ func summarizeSession(id string, jobs []storedJob) protocol.SessionSummary {
 	latest := jobs[0]
 	summary := protocol.SessionSummary{
 		SessionID: id, JobCount: len(jobs), LatestJobID: latest.JobID, LatestKind: latest.Request.Kind,
-		LatestCommand: latest.Request.Command, LatestStatus: latest.Status, CreatedAt: jobs[len(jobs)-1].CreatedAt,
+		LatestCommand: logclean.Redact(latest.Request.Command), LatestStatus: latest.Status, CreatedAt: jobs[len(jobs)-1].CreatedAt,
 	}
 	statuses := make(map[string]int)
 	nodes := make(map[string]struct{})
@@ -309,6 +310,8 @@ func summarizeSession(id string, jobs []storedJob) protocol.SessionSummary {
 		summary.Status = protocol.Succeeded
 	}
 	summary.Title = cmp.Or(summary.Title, agentTitle, fallbackSessionTitle(summary, latest.SessionTitleHint))
+	summary.Title = logclean.Redact(summary.Title)
+	summary.ErrorSummary = logclean.Redact(summary.ErrorSummary)
 	return summary
 }
 

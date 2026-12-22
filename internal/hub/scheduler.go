@@ -31,6 +31,7 @@ func requiresGUI(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector) 
 }
 
 func selectNode(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector, gui bool) (protocol.NodeInfo, error) {
+	nodes = deviceLoad(nodes, gui)
 	switch selector.Strategy {
 	case "", protocol.Auto, protocol.LeastLoaded, protocol.PreferNonWorkstation:
 	default:
@@ -51,6 +52,17 @@ func selectNode(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector, g
 			return protocol.NodeInfo{}, fmt.Errorf("target node %q is missing or ambiguous", target)
 		}
 		if reason := ineligible(matches[0], selector, gui); reason != "" {
+			var alternatives []string
+			if len(selector.RequireTools) > 0 {
+				for _, n := range nodes {
+					if n.NodeID != matches[0].NodeID && ineligible(n, selector, gui) == "" {
+						alternatives = append(alternatives, n.NodeID)
+					}
+				}
+			}
+			if len(alternatives) > 0 {
+				reason += "; available nodes: " + strings.Join(alternatives, ", ")
+			}
 			return protocol.NodeInfo{}, fmt.Errorf("target node %q is ineligible (%s)", target, reason)
 		}
 		return matches[0], nil
@@ -123,6 +135,8 @@ func ineligible(node protocol.NodeInfo, selector protocol.ScheduleSelector, gui 
 		return "node is draining for maintenance"
 	case node.Paused:
 		return "node is paused"
+	case gui && node.PeerGUIBusy:
+		return "another registration on this device holds the GUI lock"
 	case gui && (node.Role == protocol.Workstation || node.Labels["gui"] == "protected"):
 		return "GUI jobs are blocked by workstation desktop protection"
 	case gui && !node.Metrics.InteractiveDesktopOK:
@@ -134,6 +148,9 @@ func ineligible(node protocol.NodeInfo, selector protocol.ScheduleSelector, gui 
 		return "OS does not match " + selector.OS
 	case node.MaxConcurrentJobs > 0 && node.Metrics.ActiveJobs >= node.MaxConcurrentJobs:
 		return fmt.Sprintf("at max concurrency (%d/%d)", node.Metrics.ActiveJobs, node.MaxConcurrentJobs)
+	}
+	if reason := missingTool(node.Env, selector.RequireTools); reason != "" {
+		return reason
 	}
 	for _, capability := range selector.RequireCaps {
 		if !slices.Contains(node.Capabilities, capability) {

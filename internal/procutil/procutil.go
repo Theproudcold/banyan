@@ -32,6 +32,11 @@ func (p *Process) Wait() error {
 
 // Run terminates the whole process tree if ctx is cancelled.
 func Run(ctx context.Context, cmd *exec.Cmd) error {
+	return RunObserved(ctx, cmd, nil)
+}
+
+// RunObserved brackets process monitoring with the actual lifetime of the command.
+func RunObserved(ctx context.Context, cmd *exec.Cmd, observe func(int) func()) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -41,6 +46,9 @@ func Run(ctx context.Context, cmd *exec.Cmd) error {
 	}
 	stop := context.AfterFunc(ctx, p.Kill)
 	defer stop()
+	if observe != nil {
+		defer observe(cmd.Process.Pid)()
+	}
 	err = p.Wait()
 	if ctx.Err() != nil {
 		return ctx.Err()

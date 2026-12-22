@@ -35,6 +35,7 @@ func (worker *Worker) execute(ctx context.Context, request protocol.JobRequest) 
 	maxOutputBytes := worker.runtimeConfig().cfg.MaxOutputBytes
 	result = protocol.JobResult{JobID: request.JobID, Status: protocol.Failed, ExitCode: -1}
 	defer func() {
+		result.NormalizeOutcome()
 		result.DurationMS = time.Since(start).Milliseconds()
 		result.Summary = logclean.Limit(strings.ToValidUTF8(result.Summary, ""), maxOutputBytes)
 		if result.Plugin != nil {
@@ -77,6 +78,10 @@ func (worker *Worker) execute(ctx context.Context, request protocol.JobRequest) 
 		result.Status = protocol.Cancelled
 	case err == nil:
 		result.Status = protocol.Succeeded
+	}
+	var timeout *jobTimeoutError
+	if errors.As(err, &timeout) || errors.Is(err, context.DeadlineExceeded) {
+		result.FailureReason = "timeout"
 	}
 	if err != nil && result.Summary == "" {
 		result.Summary = err.Error()
@@ -365,9 +370,14 @@ func (worker *Worker) runPipeline(ctx context.Context, request protocol.JobReque
 				status = protocol.Cancelled
 			}
 		}
-		result.Steps = append(result.Steps, protocol.PipelineStepResult{Name: name, Status: status, ExitCode: code})
+		stepResult := protocol.PipelineStepResult{Name: name, Status: status, ExitCode: code}
+		if _, ok := err.(*jobTimeoutError); ok {
+			stepResult.FailureReason = "timeout"
+		}
+		stepResult.NormalizeOutcome()
+		result.Steps = append(result.Steps, stepResult)
 		result.ExitCode = code
-		_, _ = fmt.Fprintf(output, "\n[banyan] %s %s (exit %d)\n", name, status, code)
+		_, _ = fmt.Fprintf(output, "\n[banyan] %s %s (exit %d)\n", name, status, stepResult.ExitCode)
 		if err != nil {
 			if _, timedOut := err.(*jobTimeoutError); timedOut {
 				return err
@@ -672,7 +682,7 @@ func (worker *Worker) runCommand(ctx context.Context, step protocol.PipelineStep
 	cmd.Stdout = output
 	cmd.Stderr = stderrWriter{output: output}
 	cmd.WaitDelay = 2 * time.Second
-	err = procutil.Run(ctx, cmd)
+	err = procutil.RunObserved(ctx, cmd, func(pid int) func() { return worker.observeProcess(output.jobID, pid) })
 	if cmd.ProcessState == nil {
 		return -1, err
 	}

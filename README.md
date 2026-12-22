@@ -339,6 +339,35 @@ Hub 计算文件和补丁的 SHA-256，Worker 写入前复核。调用方可用 
 
 `dry_run: true` 在已存在的目标目录预检将写入、删除或打补丁的路径。正式的文件投递可在允许的根目录下创建子目录。
 
+### 任务调度与运行诊断
+
+同一物理机上有多个 Worker 时，建议给这些注册配置相同的 `labels.device_id`，每台机器用不同的值。未配置时，Hub 只在局域网私有地址、主机名、系统和架构均一致时合计负载。并发上限取在线注册中最小的正数，全部为零时沿用不限额设置。显式派发和自动调度都检查共享额度。同机已有 GUI 任务时，其他注册不能同时占用该桌面。各注册独立校验权限、暂停状态、插件和工具。
+
+MCP 的 `run_command`、`run_pipeline` 可声明 `require_tools`。HTTP 请求将该字段放入 `selector`。先用 `cluster_status(refresh: true)` 深度刷新 PATH 和版本。支持工具名、最低版本和精确版本，例如 `go>=1.26`、`node=22.14.0`、`pnpm`、`jdk>=17`（检查 javac）。版本未知时不满足版本约束。显式目标缺少工具时会列出符合条件的其他注册，调用方自行决定是否改派。
+
+```json
+{
+  "command": "go",
+  "args": ["test", "./..."],
+  "require_tools": ["go>=1.26"],
+  "workload": "build",
+  "stall_timeout_sec": 900,
+  "timeout_sec": 1800
+}
+```
+
+- 普通命令按全局静默阈值检查。构建任务和未指定类别的流水线默认使用三倍阈值，在 Windows 和 Linux 上还会参考当前步骤主进程的 CPU 时间变化。子进程单独工作时可显式增加静默阈值。
+- 常驻服务使用 `workload: "service"` 和 `health_port`。Worker 每 10 秒检查本机回环 TCP 端口，进程存活且端口可连接时抑制静默告警。TCP 连通只代表监听可用。任务级 `stall_timeout_sec` 可覆盖默认阈值，不延长 `timeout_sec`。
+- 告警在恢复或任务成功后的扫描中标记 `resolved_at`，与人工确认分开。桌面端「告警 → 任务健康」和 `watchdog_inspect` 的 `health` 按保留的终态任务汇总。工具维度使用插件工具、Agent、Shell 或可执行文件名，项目维度按工作目录末级名称分组。失败率、超时率和耗时分位数排除取消任务。
+- 失败或取消时，原始退出码为零的结果会返回 `exit_code: -1` 和 `raw_exit_code: 0`。优先检查 `status`、`failure_reason` 和可选的 `recovery_hint`。
+- MCP 在初始化时检测 Hub 版本差异并写入标准错误。支持自动重连的客户端可设置环境变量 `BANYAN_MCP_IDLE_TIMEOUT=30m`。默认不回收，启用后仅在空闲且无待处理调用时退出当前 MCP 进程。
+
+### 日志与历史记录
+
+桌面运行日志位于配置目录的 `logs/runtime.log`，每份约 2 MiB，保留三份轮转备份。Hub 会对任务命令、参数、摘要、错误提示及日志展示中的常见密码、令牌、连接串和认证头进行模式脱敏，隐藏请求环境变量、标准输入和载荷。需要恢复的非终态原始请求使用加密副本，终态写入时移除。妥善保管数据目录下的 `jobs/private` 及既有 `BANYAN_SECRET_KEY` 设置。
+
+管理员可向 `POST /api/history/redact` 发送 `{}` 预览涉及的终态记录数，审核后发送 `{"apply":true}` 原地更新。历史清理还会补齐旧记录的失败分类。保留期限沿用 `job_retention_days` 与 `max_stored_jobs`。清理不改动 Worker 原始产物、补丁和历史导出文件。模式匹配无法识别所有不带标签或跨日志分块的秘密，请避免把凭据直接写入命令或输出。
+
 ## CLI 命令与运维管理
 
 | 子命令 | 用途 |

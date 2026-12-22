@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -106,22 +107,22 @@ func tool(name, description, fields, required string) protocol.MCPTool {
 }
 
 var tools = []protocol.MCPTool{
-	tool("cluster_status", "Read cluster health and byte savings. Optionally refresh worker capabilities.",
+	tool("cluster_status", "Read cluster health or refresh workers.",
 		`"refresh":{"type":"boolean"},"node_id":{"type":"string"}`, ""),
 	tool("discover_plugins", "List a plugin's tools and schemas.",
 		`"plugin":{"type":"string"},"target_node":{"type":"string"},"refresh":{"type":"boolean"}`, `"plugin"`),
-	tool("call_plugin_tool", "Offload plugin calls to an eligible worker, including dedicated GUI nodes for browser or desktop tools.",
+	tool("call_plugin_tool", "Run a plugin tool on an eligible worker.",
 		`"plugin":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"},"timeout_sec":{"type":"integer"},`+jobRoutingFields, `"plugin","tool"`),
-	tool("run_command", "Offload a command to an idle worker or dedicated GUI node. Set timeout_sec. For long jobs use async=true, then job_inspect(job_id, wait_sec).",
-		`"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"},"env":{"type":"object"},"timeout_sec":{"type":"integer"},"gui_exclusive":{"type":"boolean"},`+shellCommandFields+`,`+jobRoutingFields+estimateFields, `"command"`),
-	tool("run_pipeline", "Sync an optional repo and offload steps to an idle worker or dedicated GUI node. Stops at the first failure. Supports timeout_sec and async.",
-		`"repo_path":{"type":"string"},"include_overlay":{"type":"boolean"},"timeout_sec":{"type":"integer"},"gui_exclusive":{"type":"boolean"},`+jobRoutingFields+
+	tool("run_command", "Offload a command. For long jobs use async and job_inspect.",
+		watchFields+`"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"},"env":{"type":"object"},"timeout_sec":{"type":"integer"},"gui_exclusive":{"type":"boolean"},`+shellCommandFields+`,`+jobRoutingFields+estimateFields, `"command"`),
+	tool("run_pipeline", "Sync an optional repo and run steps until failure.",
+		watchFields+`"repo_path":{"type":"string"},"include_overlay":{"type":"boolean"},"timeout_sec":{"type":"integer"},"gui_exclusive":{"type":"boolean"},`+jobRoutingFields+
 			`,"steps":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"dir":{"type":"string"},"timeout_sec":{"type":"integer"},`+shellCommandFields+`},"required":["command"]}}`, `"steps"`),
-	tool("run_remote_codex", "Offload Codex to an idle worker on an isolated branch and return its diff.",
+	tool("run_remote_codex", "Run Codex on an isolated branch and return its diff.",
 		`"repo_path":{"type":"string"},"prompt":{"type":"string"},"target_node":{"type":"string"},"timeout_sec":{"type":"integer"},"sandbox":{"enum":["workspace-write","read-only","danger-full-access"],"default":"workspace-write"},"extra_args":{"type":"array","items":{"type":"string"}},`+jobModeFields, `"repo_path","prompt"`),
-	tool("job_inspect", "List, inspect, or cancel jobs, sessions, and workflows. Wait for completion or readiness, or read job logs and artifacts.",
+	tool("job_inspect", "Inspect, wait or cancel. Read logs and artifacts.",
 		`"job_id":{"type":"string"},"session_id":{"type":"string"},"workflow_id":{"type":"string"},"list":{"enum":["jobs","sessions","workflows"]},"status":{"type":"string"},"cancel":{"type":"boolean"},"wait_sec":{"type":"integer"},"wait_for_log":{"type":"string"},"wait_for_port":{"type":"integer"},"artifact_id":{"type":"string"},"node_id":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"grep":{"type":"string"},"tail":{"type":"boolean"},"raw":{"type":"boolean"}`, ""),
-	tool("transfer_files", "Send Hub files, inline files, or a unified patch to an allowed Worker directory. Use dry_run to preflight.",
+	tool("transfer_files", "Send files or a patch. Preview with dry_run.",
 		`"target_dir":{"type":"string"},"source_dir":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"git_dirty":{"type":"boolean"},`+
 			`"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"data":{"type":"string"},"encoding":{"enum":["","utf8","base64"]},"sha256":{"type":"string"},"executable":{"type":"boolean"},"delete":{"type":"boolean"}},"required":["path"]}},`+
 			`"patch":{"type":"string"},"patch_encoding":{"enum":["","utf8","base64"]},"patch_sha256":{"type":"string"},"dry_run":{"type":"boolean"},`+jobRoutingFields, `"target_dir"`),
@@ -129,7 +130,7 @@ var tools = []protocol.MCPTool{
 		`"mode":{"enum":["list","read","pull"]},"source_dir":{"type":"string"},"path":{"type":"string"},"paths":{"type":"array","items":{"type":"string"}},"dest_dir":{"type":"string"},`+
 			`"max_depth":{"type":"integer"},"glob":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"tail":{"type":"boolean"},"grep":{"type":"string"},"raw":{"type":"boolean"},"dry_run":{"type":"boolean"},`+
 			nodeRoutingFields+`,"strategy":{"type":"string"}`, `"mode","source_dir"`),
-	tool("run_remote_agent", "Offload a named agent to an idle worker on an isolated branch and return its diff.",
+	tool("run_remote_agent", "Run an agent on an isolated branch and return its diff.",
 		`"agent":{"type":"string"},"repo_path":{"type":"string"},"prompt":{"type":"string"},"model":{"type":"string"},`+
 			`"sandbox":{"enum":["workspace-write","read-only","danger-full-access"],"default":"workspace-write"},"include_overlay":{"type":"boolean"},`+
 			`"continue_job_id":{"type":"string"},"base_branch":{"type":"string"},"timeout_sec":{"type":"integer"},"extra_args":{"type":"array","items":{"type":"string"}},`+
@@ -141,9 +142,9 @@ var tools = []protocol.MCPTool{
 			`"sandbox":{"enum":["workspace-write","read-only","danger-full-access"]},"timeout_sec":{"type":"integer"},"extra_args":{"type":"array","items":{"type":"string"}},`+
 			nodeRoutingFields+`,"strategy":{"type":"string"}},"required":["agent"]}},`+
 			`"async":{"type":"boolean"},"session_id":{"type":"string"},"session_title":{"type":"string"},"thread_ref":{"type":"string"}`, `"mode","repo_path","stages"`),
-	tool("watchdog_inspect", "Read watchdog health and alerts, trigger a scan, or acknowledge an alert with optional intervention.",
+	tool("watchdog_inspect", "Inspect task health, scan or act on alerts.",
 		`"scan":{"type":"boolean"},"ack_alert_id":{"type":"string"},"action":{"enum":["ack","cancel","retry"]}`, ""),
-	tool("router_control", "Inspect router status, recall thread context, list triggers, emit a trigger event, or pause/resume/close a thread.",
+	tool("router_control", "Manage router threads and triggers.",
 		`"action":{"enum":["status","threads","thread","triggers","emit","set_thread_state"]},"thread_ref":{"type":"string"},"status":{"type":"string"},`+
 			`"source":{"type":"string"},"decision":{"type":"string"},"limit":{"type":"integer"},"event":{"type":"object"}`, `"action"`),
 }
@@ -151,6 +152,7 @@ var tools = []protocol.MCPTool{
 const instructions = `# Banyan
 
 Find workers and agents with cluster_status(refresh: true). Add node_id to refresh one. Use discover_plugins for schemas and call_plugin_tool with timeout_sec for deadlines.
+For commands and pipelines, declare require_tools (e.g. ["go>=1.25","node>=22","pnpm","jdk>=17"]). Use workload=build for quiet builds or workload=service with health_port for background servers.
 
 Commands and pipeline steps accept shell for scripts and stdin up to 1 MiB.
 
@@ -195,6 +197,7 @@ func (server *Server) nodeSummary(ctx context.Context) string {
 	}
 	defer response.Body.Close()
 	var status struct {
+		Version      string              `json:"version"`
 		GlobalPaused bool                `json:"global_paused"`
 		Nodes        []protocol.NodeInfo `json:"nodes"`
 	}
@@ -203,6 +206,9 @@ func (server *Server) nodeSummary(ctx context.Context) string {
 	}
 
 	var workers, workstations []string
+	if status.Version != "" && status.Version != version.Version {
+		fmt.Fprintf(server.diag, "Banyan MCP %s 与 Hub %s 版本不一致，请检查客户端配置的可执行文件路径\n", version.Version, protocol.CleanSessionText(status.Version, 32))
+	}
 	for _, node := range status.Nodes {
 		if !node.Online || node.NodeID == "" {
 			continue
@@ -276,10 +282,11 @@ func nodeSummaryLine(node protocol.NodeInfo, globalPaused bool) string {
 
 const (
 	jobModeFields = `"strategy":{"type":"string"},"async":{"type":"boolean"},` +
-		`"session_id":{"type":"string","description":"Stable conversation or task ID. Reuse it. Without it, group by MCP connection, workspace, and idle window."},` +
-		`"session_title":{"type":"string","description":"Short title for the desktop Tasks view. Summarize the user's goal. Calls with the same session_id inherit the title."}`
+		`"session_id":{"type":"string","description":"Stable conversation or task ID. Reuse it. Default by MCP connection, workspace, and idle window."},` +
+		`"session_title":{"type":"string","description":"Show user's goal in desktop Tasks view. Calls with same session_id inherit the title."}`
 	nodeRoutingFields  = `"target_node":{"type":"string"},"os":{"type":"string"},"require_caps":{"type":"array","items":{"type":"string"}}`
 	estimateFields     = `,"estimated_input_bytes":{"type":"integer","minimum":0},"estimated_output_bytes":{"type":"integer","minimum":0}`
+	watchFields        = `"require_tools":{"type":"array","items":{"type":"string"}},"workload":{"enum":["command","build","service"]},"stall_timeout_sec":{"type":"integer","minimum":0,"maximum":86400},"health_port":{"type":"integer","minimum":1,"maximum":65535},`
 	jobRoutingFields   = nodeRoutingFields + "," + jobModeFields
 	shellCommandFields = `"shell":{"enum":["auto","pwsh","powershell","cmd","sh","bash"]},"stdin":{"type":"string"}`
 )
@@ -348,10 +355,28 @@ func (server *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) er
 	var pendingMu sync.Mutex
 	pending := make(map[string]context.CancelFunc)
 	initialized := false
+	// Only opt in for clients which can reconnect a closed stdio server.
+	idle, _ := time.ParseDuration(os.Getenv("BANYAN_MCP_IDLE_TIMEOUT"))
+	var expiry <-chan time.Time
+	var timer *time.Timer
+	if idle > 0 {
+		timer = time.NewTimer(idle)
+		defer timer.Stop()
+		expiry = timer.C
+	}
 	loopErr := func() error {
 		for {
 			var frame input
 			select {
+			case <-expiry:
+				pendingMu.Lock()
+				busy := len(pending) > 0
+				pendingMu.Unlock()
+				if !busy {
+					return nil
+				}
+				timer.Reset(idle)
+				continue
 			case <-ctx.Done():
 				return ctx.Err()
 			case read, ok := <-lines:
@@ -359,6 +384,9 @@ func (server *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) er
 					return nil
 				}
 				frame = read
+				if timer != nil {
+					timer.Reset(idle)
+				}
 			}
 			if frame.err != nil {
 				return frame.err
@@ -496,6 +524,7 @@ type routedArgs struct {
 	TargetNode   string   `json:"target_node"`
 	OS           string   `json:"os"`
 	Caps         []string `json:"require_caps"`
+	Tools        []string `json:"require_tools"`
 	Strategy     *string  `json:"strategy"`
 	Async        bool     `json:"async"`
 	SessionID    string   `json:"session_id,omitempty"`
@@ -516,7 +545,7 @@ func (args routedArgs) selector(defaultStrategy string) protocol.ScheduleSelecto
 	} else if strategy == protocol.Auto {
 		strategy = ""
 	}
-	return protocol.ScheduleSelector{TargetNode: args.TargetNode, OS: args.OS, RequireCaps: args.Caps, Strategy: strategy, InputBytes: args.InputBytes, OutputBytes: args.OutputBytes}
+	return protocol.ScheduleSelector{TargetNode: args.TargetNode, OS: args.OS, RequireCaps: args.Caps, RequireTools: args.Tools, Strategy: strategy, InputBytes: args.InputBytes, OutputBytes: args.OutputBytes}
 }
 
 func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {

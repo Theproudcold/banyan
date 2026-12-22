@@ -55,8 +55,11 @@ type jobLogStream struct {
 }
 
 type jobTelemetry struct {
-	lastOutputAt time.Time
-	outputBytes  uint64
+	progressAt         time.Time
+	progress           uint64
+	running, portReady bool
+	lastOutputAt       time.Time
+	outputBytes        uint64
 }
 
 func (hub *Hub) withJobTelemetryLocked(job protocol.JobRecord) protocol.JobRecord {
@@ -74,6 +77,7 @@ func (hub *Hub) jobWithTelemetry(id string) (protocol.JobRecord, bool) {
 }
 
 func prepareTerminalJob(job protocol.JobRecord, now time.Time, live jobTelemetry) protocol.JobRecord {
+	job.NormalizeOutcome()
 	job.UpdatedAt = now
 	job.Request.Stdin = ""
 	if job.Request.Kind != protocol.Command {
@@ -178,7 +182,7 @@ func (hub *Hub) liveLogTail(jobID string, maxLines, maxBytes int) string {
 func (hub *Hub) jobChangedLocked(job protocol.JobRecord) {
 	hub.publishEventLocked(protocol.ClusterEvent{
 		Type: "job.updated", JobID: job.JobID, NodeID: job.NodeID, SessionID: jobSessionID(job),
-		Status: job.Status, Summary: job.Summary,
+		Status: job.Status, Summary: logclean.Redact(job.Summary),
 	})
 	hub.notifyJobLocked(job.JobID)
 	if job.Terminal() {
@@ -853,7 +857,11 @@ func (hub *Hub) acceptPayload(w http.ResponseWriter, kind string, selector proto
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	hub.acceptJob(w, protocol.JobRequest{Kind: kind, Selector: selector, GUIExclusive: gui, Payload: payload}, nodeID, session)
+	request := protocol.JobRequest{Kind: kind, Selector: selector, GUIExclusive: gui, Payload: payload}
+	if p, ok := input.(protocol.PipelineRequest); ok {
+		request.WatchOptions = p.WatchOptions
+	}
+	hub.acceptJob(w, request, nodeID, session)
 }
 
 func (hub *Hub) selectJobNode(selector protocol.ScheduleSelector, gui bool) (protocol.NodeInfo, error) {
@@ -968,6 +976,9 @@ func (hub *Hub) serveArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	input.LimitLines = min(input.LimitLines, logclean.MaxSliceLines)
 	if result, ok := hub.readArtifact(w, r, input, 15*time.Second); ok {
+		for i, line := range result.Lines {
+			result.Lines[i] = logclean.Redact(line)
+		}
 		writeJSON(w, http.StatusOK, result)
 	}
 }
