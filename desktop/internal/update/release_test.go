@@ -49,12 +49,28 @@ func TestReleaseSelection(t *testing.T) {
 	}
 }
 
+func TestReleaseNotes(t *testing.T) {
+	for _, tc := range []struct{ body, want string }{
+		{"# Banyan v2.0.0\r\n\r\n## 发布说明\r\n\r\n- **新增**任务统计\r\n- 修复 `SSH`\r\n\r\n## 变更日志\r\n提交列表", "• 新增任务统计\n• 修复 SSH"},
+		{"# Banyan v2.0.0\n\n## 变更日志\n\n对比 v1 到 v2：\n\n### 新特性\n- 支持预检\n\n## 下载产物与校验\n安装命令", "新特性\n• 支持预检"},
+		{"修复连接错误", "修复连接错误"},
+		{"## 发布说明\n\n## 变更日志\n- 修复连接错误", "• 修复连接错误"},
+		{"## 下载产物与校验\n安装命令", ""},
+		{"", ""},
+		{strings.Repeat("新", 2001), strings.Repeat("新", 2000) + "…"},
+	} {
+		if got := releaseNotes(tc.body); got != tc.want {
+			t.Errorf("releaseNotes = %q, want %q", got, tc.want)
+		}
+	}
+}
+
 func TestVerifiedDownloadAndInstall(t *testing.T) {
 	dir := t.TempDir()
 	name := assetName(runtime.GOOS, runtime.GOARCH)
 	content := "verified executable"
 	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
-	info, _ := json.Marshal(release{Tag: "v2.0.0", Assets: []asset{{Name: name, Digest: "sha256:" + sum, Size: int64(len(content))}}})
+	info, _ := json.Marshal(release{Tag: "v2.0.0", Body: "## 发布说明\n新增任务统计", Assets: []asset{{Name: name, Digest: "sha256:" + sum, Size: int64(len(content))}}})
 	files := map[string]string{"latest": string(info), "SHA256SUMS.txt": sum + "  " + name + "\n", name: content}
 	downloads := 0
 	c := &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
@@ -86,8 +102,8 @@ func TestVerifiedDownloadAndInstall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := check(); err != nil || downloads != 2 {
-		t.Fatalf("cache: %v, downloads %d", err, downloads)
+	if cached, err := check(); err != nil || downloads != 2 || p.Notes != "新增任务统计" || cached.Notes != p.Notes {
+		t.Fatalf("cache: %v, downloads %d, notes %q / %q", err, downloads, p.Notes, cached.Notes)
 	}
 	exe := filepath.Join(dir, "Banyan.exe")
 	write := func(path, data string) {

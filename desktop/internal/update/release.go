@@ -66,15 +66,44 @@ type asset struct {
 
 type release struct {
 	Tag               string `json:"tag_name"`
+	Body              string `json:"body"`
 	Draft, Prerelease bool
 	Assets            []asset
 }
 
 type Package struct {
 	Version string
+	Notes   string
 	path    string
 	sum     [sha256.Size]byte
 	size    int64
+}
+
+// Prefer the annotated tag's summary over the generated commit list. Never
+// include the download table or platform-specific install instructions.
+func releaseNotes(body string) string {
+	body = "\n" + strings.TrimSpace(strings.ReplaceAll(body, "\r\n", "\n")) + "\n"
+	body, _, _ = strings.Cut(body, "\n## 下载产物与校验\n")
+	summary, changes, _ := strings.Cut(body, "\n## 变更日志\n")
+	if _, notes, ok := strings.Cut(summary, "\n## 发布说明\n"); ok {
+		summary = notes
+	}
+	summary = strings.TrimSpace(summary)
+	if strings.HasPrefix(summary, "# Banyan ") {
+		_, summary, _ = strings.Cut(summary, "\n")
+	}
+	if strings.TrimSpace(summary) == "" {
+		summary = strings.TrimSpace(changes)
+		if strings.HasPrefix(summary, "对比 ") {
+			_, summary, _ = strings.Cut(summary, "\n")
+		}
+	}
+	plain := strings.NewReplacer("**", "", "`", "", "### ", "", "\n- ", "\n• ").Replace("\n" + strings.TrimSpace(summary))
+	notes := []rune(strings.TrimSpace(plain))
+	if len(notes) > 2000 {
+		return string(notes[:2000]) + "…"
+	}
+	return string(notes)
 }
 
 func (r release) selectAsset(current, name string) (asset, error) {
@@ -165,7 +194,7 @@ func fetch(ctx context.Context, c *http.Client, current, cache string, downloadi
 	if err != nil || f.Name == "" {
 		return empty, err
 	}
-	p := Package{Version: r.Tag, size: f.Size}
+	p := Package{Version: r.Tag, Notes: releaseNotes(r.Body), size: f.Size}
 	digest, ok := strings.CutPrefix(f.Digest, "sha256:")
 	raw, err := hex.DecodeString(digest)
 	if !ok || err != nil || len(raw) != len(p.sum) {
