@@ -11,7 +11,7 @@ import (
 
 type UpdateStatus struct {
 	Checking, Installing, Restart bool
-	Available, Message            string
+	Available, Notes, Message     string
 	Error                         bool
 }
 
@@ -101,7 +101,7 @@ func (s *AppStore) checkUpdates(auto bool) bool {
 			s.snap.Update = UpdateStatus{Message: "已是最新版本"}
 		default:
 			s.updates.pkg = pkg
-			s.snap.Update = UpdateStatus{Available: pkg.Version, Message: pkg.Version + " 已下载并通过校验"}
+			s.snap.Update = UpdateStatus{Available: pkg.Version, Notes: pkg.Notes, Message: pkg.Version + " 已下载并通过校验"}
 		}
 		s.changedLocked()
 	})
@@ -114,6 +114,7 @@ func (u UpdateStatus) checkFailed(err error) UpdateStatus {
 	// Installation rechecks the cached bytes before replacing the executable.
 	if u.Available != "" && errors.Is(err, update.ErrOffline) {
 		result.Available = u.Available
+		result.Notes = u.Notes
 		result.Message += "。仍可安装已下载的 " + u.Available
 	}
 	return result

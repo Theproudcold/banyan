@@ -305,8 +305,7 @@ func (a *App) updateSettings(c *native.Context, snap state.AppSnapshot) {
 				a.store.CheckUpdates(false)
 			}
 			if u.Available != "" && action(c, "重启更新", iconRefresh, true, busy || snap.Submitting || snap.SSHBusy) {
-				a.settings.updatesOpen = false
-				a.confirm("重启更新", "安装 "+u.Available+" 并重新启动 Banyan。请先保存未提交的设置。有任务正在执行时，本次更新会暂缓。", "安装并重启", func() { a.settings.updatesOpen = true; a.store.InstallUpdate(u.Available) })
+				a.openUpdate(u.Available)
 			}
 		})
 		if !update.Stable(version.Version) {
@@ -325,6 +324,57 @@ func (a *App) updateSettings(c *native.Context, snap state.AppSnapshot) {
 		case u.Message != "":
 			muted(c, u.Message)
 		}
+	})
+}
+
+func (a *App) openUpdate(tag string) {
+	a.settings.updatesOpen = false
+	a.promptedVersion, a.updateOpen = tag, true
+}
+
+func (a *App) syncUpdatePrompt(snap state.AppSnapshot) {
+	u := snap.Update
+	if u.Installing || u.Checking || u.Available == a.promptedVersion {
+		return
+	}
+	a.updateOpen = false
+	if u.Available == "" || u.Error || snap.Busy || snap.Submitting || snap.SSHBusy ||
+		a.otherDialogOpen() || a.editingRole || a.picking {
+		return
+	}
+	a.openUpdate(u.Available)
+}
+
+func (a *App) updateDialog(c *native.Context, snap state.AppSnapshot) {
+	u := snap.Update
+	modalDialog(c, "update-confirm-"+a.promptedVersion, &a.updateOpen, func() {
+		width, height := c.Size()
+		native.Column(c).Width(min(520, width-64)).Gap(theme.Space3).Children(func() {
+			if u.Installing || u.Checking {
+				busyLine(c, u.Message)
+				return
+			}
+			subheading(c, "Banyan "+a.promptedVersion+" 更新已就绪")
+			muted(c, "当前版本 "+version.Version+" · 更新包已通过校验")
+			if u.Error {
+				banner(c, u.Message, bad)
+			}
+			native.Divider(c).Background(paletteOf(c).Line)
+			text(c, "本次更新").FontWeight(600)
+			native.Scroll(c.Key(a.promptedVersion)).FillWidth().MaxHeight(min(280, max(80, height-340))).Children(func() {
+				text(c, cmp.Or(u.Notes, "此版本未提供更新说明。")).FillWidth().Selectable()
+			})
+			muted(c, "安装会重启 Banyan，请先保存更改。有任务正在执行或等待同步时，需稍后重试。").FillWidth()
+			native.Row(c).FillWidth().Justify(native.End).Gap(theme.Space2).Children(func() {
+				if secondary(c, "稍后", false) {
+					a.updateOpen = false
+					c.Invalidate()
+				}
+				if primary(c, "安装并重启", snap.Busy || snap.Submitting || snap.SSHBusy) {
+					a.store.InstallUpdate(a.promptedVersion)
+				}
+			})
+		})
 	})
 }
 
