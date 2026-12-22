@@ -74,6 +74,7 @@ func (hub *Hub) jobWithTelemetry(id string) (protocol.JobRecord, bool) {
 }
 
 func prepareTerminalJob(job protocol.JobRecord, now time.Time, live jobTelemetry) protocol.JobRecord {
+	job.NormalizeOutcome()
 	job.UpdatedAt = now
 	job.Request.Stdin = ""
 	if job.Request.Kind != protocol.Command {

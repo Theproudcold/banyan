@@ -510,6 +510,9 @@ type JobResult struct {
 	SavedBytes        uint64               `json:"saved_bytes"`
 	ArtifactID        string               `json:"artifact_id,omitempty"`
 	ExitCode          int                  `json:"exit_code"`
+	RawExitCode       *int                 `json:"raw_exit_code,omitempty"`
+	FailureReason     string               `json:"failure_reason,omitempty"`
+	RecoveryHint      string               `json:"recovery_hint,omitempty"`
 	DurationMS        int64                `json:"duration_ms"`
 	Summary           string               `json:"summary,omitempty"`
 	ErrorHighlights   []string             `json:"error_highlights,omitempty"`
@@ -699,9 +702,11 @@ type PipelineStep struct {
 }
 
 type PipelineStepResult struct {
-	Name     string `json:"name"`
-	Status   string `json:"status"`
-	ExitCode int    `json:"exit_code"`
+	RawExitCode   *int   `json:"raw_exit_code,omitempty"`
+	FailureReason string `json:"failure_reason,omitempty"`
+	Name          string `json:"name"`
+	Status        string `json:"status"`
+	ExitCode      int    `json:"exit_code"`
 }
 
 type RemoteCodexRequest struct {
