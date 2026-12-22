@@ -27,6 +27,7 @@ import (
 	"banyan/internal/protocol"
 	"banyan/internal/sshhost"
 	"banyan/internal/transport"
+	"banyan/internal/version"
 	"banyan/internal/web"
 	"banyan/internal/ws"
 )
@@ -117,6 +118,7 @@ type authAttempt struct {
 }
 
 type Status struct {
+	Version       string                `json:"version,omitempty"`
 	BridgeRegions []bridge.RegionStatus `json:"bridge_regions,omitempty"`
 	MobileURL     string                `json:"mobile_url,omitempty"`
 	BridgeReady   bool                  `json:"bridge_ready,omitempty"`
@@ -1021,7 +1023,7 @@ func (hub *Hub) Status() Status {
 	for i := range nodes {
 		nodes[i].Paused = nodes[i].Paused || hub.globalPaused
 	}
-	result := Status{HubName: hub.hubName, GlobalPaused: hub.globalPaused, Nodes: nodes, Stats: hub.store.Stats(), GlobalDrain: hub.maintenance.Global, BridgeAddr: hub.bridgeAddr}
+	result := Status{Version: version.Version, HubName: hub.hubName, GlobalPaused: hub.globalPaused, Nodes: nodes, Stats: hub.store.Stats(), GlobalDrain: hub.maintenance.Global, BridgeAddr: hub.bridgeAddr}
 	result.Drained = result.GlobalDrain && len(hub.inflight) == 0 && !slices.ContainsFunc(nodes, func(n protocol.NodeInfo) bool { return !n.Drained })
 	if hub.endpoint != nil {
 		result.HubPin = hub.endpoint.Pin()
