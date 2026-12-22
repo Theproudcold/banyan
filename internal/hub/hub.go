@@ -23,6 +23,7 @@ import (
 
 	"banyan/internal/bridge"
 	"banyan/internal/config"
+	"banyan/internal/logclean"
 	"banyan/internal/protocol"
 	"banyan/internal/sshhost"
 	"banyan/internal/transport"
@@ -273,6 +274,7 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	api.HandleFunc("GET /api/nodes/{id}/config", hub.serveGetNodeConfig)
 	api.HandleFunc("PUT /api/nodes/{id}/config", hub.serveUpdateNodeConfig)
 	api.HandleFunc("GET /api/jobs", hub.serveJobs)
+	api.HandleFunc("POST /api/history/redact", hub.serveRedactHistory)
 	api.HandleFunc("GET /api/jobs/{id}", hub.serveJob)
 	api.HandleFunc("GET /api/jobs/{id}/wait", hub.serveJobWait)
 	api.HandleFunc("GET /api/jobs/{id}/stream", hub.serveJobStream)
@@ -932,6 +934,7 @@ func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) boo
 			telemetry.lastOutputAt = hub.now().UTC()
 			telemetry.outputBytes += uint64(len(chunk.Chunk))
 			hub.jobTelemetry[chunk.JobID] = telemetry
+			chunk.Chunk = logclean.Limit(logclean.Redact(chunk.Chunk), maxJobLogBytes)
 			hub.jobLogLocked(chunk.JobID).append(chunk)
 		}
 	case protocol.SyncResult, protocol.ArtifactResult, protocol.PluginResult, protocol.FetchFilesResult, protocol.RefreshNodeResult, protocol.ProbeReadyResult,
@@ -1385,6 +1388,7 @@ func (hub *Hub) serveRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	request := input.JobRequest
+	request.Payload = nil
 	session, ok := readJobSession(w, r, input.SessionID, request.SessionTitle)
 	if !ok {
 		return
@@ -1424,11 +1428,7 @@ func (hub *Hub) acceptJob(w http.ResponseWriter, request protocol.JobRequest, fi
 }
 
 func publicJob(job protocol.JobRecord) protocol.JobRecord {
-	job.Request.Stdin = ""
-	if job.Request.Kind != protocol.Command {
-		job.Request.Payload = nil
-	}
-	return job
+	return cleanJob(job)
 }
 
 func (hub *Hub) serveCancel(w http.ResponseWriter, r *http.Request) {

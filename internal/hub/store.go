@@ -2,18 +2,21 @@ package hub
 
 import (
 	"cmp"
+	"crypto/cipher"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"banyan/internal/protocol"
+	"banyan/internal/secretstore"
 )
 
 type JobStats struct {
@@ -23,23 +26,25 @@ type JobStats struct {
 }
 
 type JobStore struct {
+	recordCipher func() (cipher.AEAD, error)
 	// Writers take a job stripe before mu and release mu for disk I/O.
-	jobLocks     [64]sync.Mutex
-	pruneMu      sync.Mutex
-	mu           sync.RWMutex
-	dir          string
-	jobs         map[string]storedJob
-	bySession    map[string]map[string]struct{}
-	byAutoOwner  map[autoOwnerKey]map[string]struct{}
-	sessionOrder uint64
-	archived     JobStats
-	liveStats    JobStats
-	archiveDirty bool
+	jobLocks       [64]sync.Mutex
+	pruneMu        sync.Mutex
+	mu             sync.RWMutex
+	dir            string
+	jobs           map[string]storedJob
+	bySession      map[string]map[string]struct{}
+	byAutoOwner    map[autoOwnerKey]map[string]struct{}
+	sessionOrder   uint64
+	archived       JobStats
+	liveStats      JobStats
+	archiveDirty   bool
 }
 
 type autoOwnerKey struct{ origin, owner string }
 
 type storedJob struct {
+	ProtectedRequest []byte `json:"protected_request,omitempty"`
 	protocol.JobRecord
 	sessionMetadata
 }
@@ -54,6 +59,9 @@ func OpenJobStore(dataDir string) (*JobStore, error) {
 		return nil, err
 	}
 	store := &JobStore{
+		recordCipher: sync.OnceValues(func() (cipher.AEAD, error) {
+			return secretstore.NewRecordCipher(filepath.Join(dataDir, "jobs", "private"))
+		}),
 		dir: dir, jobs: make(map[string]storedJob),
 		bySession: make(map[string]map[string]struct{}), byAutoOwner: make(map[autoOwnerKey]map[string]struct{}),
 	}
@@ -85,6 +93,22 @@ func OpenJobStore(dataDir string) (*JobStore, error) {
 		}
 		if job.JobID != id {
 			return nil, fmt.Errorf("job ID does not match file %s", file.Name())
+		}
+		if len(job.ProtectedRequest) > 0 && !job.Terminal() {
+			aead, err := store.recordCipher()
+			if err != nil {
+				return nil, err
+			}
+			plain, err := aead.Open(nil, nil, job.ProtectedRequest, []byte("job:"+id))
+			if err != nil {
+				return nil, fmt.Errorf("restore pending request %s: %w", id, err)
+			}
+			var request protocol.JobRequest
+			if err := json.Unmarshal(plain, &request); err != nil {
+				return nil, err
+			}
+			job.Request = request
+			job.ProtectedRequest = nil
 		}
 		store.jobs[id] = job
 		store.indexLocked(job)
@@ -170,8 +194,27 @@ func (store *JobStore) jobLock(id string) *sync.Mutex {
 
 // persist requires the job stripe and acquires mu only to publish the commit.
 func (store *JobStore) persist(record, existing storedJob, exists bool) error {
-	if err := store.writeJSON(record.JobID+".json", record); err != nil {
+	safe := diskJob(record)
+	if !record.Terminal() && !reflect.DeepEqual(safe.Request, record.Request) {
+		aead, err := store.recordCipher()
+		if err != nil {
+			return err
+		}
+		plain, err := json.Marshal(record.Request)
+		if err != nil {
+			return err
+		}
+		safe.ProtectedRequest = aead.Seal(nil, nil, plain, []byte("job:"+record.JobID))
+	}
+	if err := store.writeJSON(record.JobID+".json", safe); err != nil {
 		return err
+	}
+	if record.Terminal() {
+		// An old command may carry opaque worker metadata. Keep it in memory only.
+		if record.Request.Kind == protocol.Command {
+			safe.Request.Payload = record.Request.Payload
+		}
+		record = safe
 	}
 	// Replacing a record preserves its job ID and owner metadata. Status-only
 	// writes can leave the existing index entries in place.
@@ -463,7 +506,7 @@ func (store *JobStore) Prune(now time.Time, maxAge time.Duration, maxTerminal in
 		var lost []storedJob
 		pruneErr := errors.Join(removeErr, err)
 		for _, job := range removed {
-			if err := store.writeJSON(job.JobID+".json", job); err != nil {
+			if err := store.writeJSON(job.JobID+".json", diskJob(job)); err != nil {
 				pruneErr = errors.Join(pruneErr, fmt.Errorf("restore job %s: %w", job.JobID, err))
 				lost = append(lost, job)
 			}

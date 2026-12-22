@@ -14,7 +14,7 @@ import (
 
 type EncryptedFileStore struct{ *fileStore }
 
-func NewEncryptedFileStore(dataDir string) (*EncryptedFileStore, error) {
+func NewRecordCipher(dataDir string) (cipher.AEAD, error) {
 	key, err := encryptionKey(dataDir)
 	if err != nil {
 		return nil, err
@@ -24,7 +24,11 @@ func NewEncryptedFileStore(dataDir string) (*EncryptedFileStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	aead, err := cipher.NewGCMWithRandomNonce(block)
+	return cipher.NewGCMWithRandomNonce(block)
+}
+
+func NewEncryptedFileStore(dataDir string) (*EncryptedFileStore, error) {
+	aead, err := NewRecordCipher(dataDir)
 	if err != nil {
 		return nil, err
 	}

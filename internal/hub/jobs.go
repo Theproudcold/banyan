@@ -179,7 +179,7 @@ func (hub *Hub) liveLogTail(jobID string, maxLines, maxBytes int) string {
 func (hub *Hub) jobChangedLocked(job protocol.JobRecord) {
 	hub.publishEventLocked(protocol.ClusterEvent{
 		Type: "job.updated", JobID: job.JobID, NodeID: job.NodeID, SessionID: jobSessionID(job),
-		Status: job.Status, Summary: job.Summary,
+		Status: job.Status, Summary: logclean.Redact(job.Summary),
 	})
 	hub.notifyJobLocked(job.JobID)
 	if job.Terminal() {
@@ -969,6 +969,9 @@ func (hub *Hub) serveArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	input.LimitLines = min(input.LimitLines, logclean.MaxSliceLines)
 	if result, ok := hub.readArtifact(w, r, input, 15*time.Second); ok {
+		for i, line := range result.Lines {
+			result.Lines[i] = logclean.Redact(line)
+		}
 		writeJSON(w, http.StatusOK, result)
 	}
 }

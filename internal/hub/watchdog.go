@@ -124,6 +124,8 @@ func openWatchdog(dataDir string, cfg config.WatchdogConfig) (*watchdogState, er
 		if duplicateKey || duplicateID {
 			continue
 		}
+		alert.Detail = logclean.Redact(alert.Detail)
+		alert.SampleLine = logclean.Redact(alert.SampleLine)
 		watchdog.alerts[key] = alert
 		seenIDs[alert.AlertID] = struct{}{}
 		if len(watchdog.alerts) == maxWatchdogAlerts {
@@ -325,13 +327,13 @@ func (hub *Hub) watchdogHealth(now time.Time, job protocol.JobRecord) (protocol.
 	// Omit arguments, prompts and output from the device overview.
 	var title string
 	if job.Session != nil {
-		title = job.Session.Title
+		title = logclean.Redact(job.Session.Title)
 	}
 	if job.Plugin != nil {
 		title = cmp.Or(title, job.Plugin.Tool)
 	}
 	if job.Request.Kind == protocol.Command {
-		title = cmp.Or(title, job.Request.Command)
+		title = cmp.Or(title, logclean.Redact(job.Request.Command))
 	}
 	health := protocol.WatchdogJobHealth{
 		Title:         protocol.CleanSessionText(strings.Join(strings.Fields(title), " "), 80),
@@ -474,7 +476,7 @@ func (hub *Hub) recordWatchdogAlert(now time.Time, job protocol.JobRecord, agent
 			SessionID: jobSessionID(job), Severity: "warning", DetectedAt: now, ActionTaken: protocol.WatchdogActionAlert,
 		}
 	}
-	alert.UpdatedAt, alert.Detail, alert.SampleLine = now, anomaly.detail, anomaly.sample
+	alert.UpdatedAt, alert.Detail, alert.SampleLine = now, logclean.Redact(anomaly.detail), logclean.Redact(anomaly.sample)
 	alerts[key] = alert
 	watchdog.alertsDirty = true
 	if !exists {

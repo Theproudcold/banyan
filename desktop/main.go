@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
 	"os"
 	"os/signal"
 	"runtime"
@@ -104,7 +103,7 @@ func runGUI(paths host.Paths) error {
 		return nil
 	}
 	mygo.App.WhenReady(func() {
-		logger := log.New(os.Stderr, "Banyan: ", log.LstdFlags)
+		logger := state.RuntimeLogger(paths.Core)
 		store = state.New(paths, logger)
 		store.SetWindowVisible(false)
 		var saveWindow func()
