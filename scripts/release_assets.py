@@ -1,4 +1,4 @@
-"""Keep GitHub download links, display labels and checksum entries in sync."""
+"""Keep GitHub release filenames, download links and checksums in sync."""
 
 import hashlib
 import os
@@ -8,7 +8,7 @@ import sys
 from urllib.parse import quote
 
 
-# Updaters and SSH deployment use the filenames, not the display labels.
+# Updaters and SSH deployment rely on these filenames.
 SETUP = "Banyan-Setup.exe"
 PORTABLE = "Banyan-Portable.exe"
 CHECKSUMS = "SHA256SUMS.txt"
@@ -21,17 +21,12 @@ TARGETS = (
 )
 
 
-def labels():
-    assets = {SETUP: "Windows x64 · 桌面安装版（推荐）"}
-    for platform, desktop, cli in TARGETS:
-        assets[desktop] = platform + (" · 桌面免安装版" if desktop == PORTABLE else " · 桌面版")
-        assets[cli] = platform + " · 命令行 CLI"
-    assets[CHECKSUMS] = "SHA256SUMS.txt · 文件校验清单"
-    return assets
+def binary_names():
+    return {SETUP} | {name for _, desktop, cli in TARGETS for name in (desktop, cli)}
 
 
 def prepare(dist):
-    names = set(labels()) - {CHECKSUMS}
+    names = binary_names()
     unexpected = {p.name for p in dist.iterdir()} - names - {CHECKSUMS}
     if unexpected:
         raise ValueError(f"Unexpected release files: {sorted(unexpected)}")
@@ -70,7 +65,7 @@ def downloads(repository, tag):
 
 
 def publish(dist, tag):
-    files = [f"{dist / name}#{label}" for name, label in labels().items()]
+    files = [str(dist / name) for name in sorted(binary_names() | {CHECKSUMS})]
     options = [
         "--title", f"Banyan {tag}", "--notes-file", "RELEASE_NOTES.md",
         "--prerelease=" + str("-" in tag).lower(),

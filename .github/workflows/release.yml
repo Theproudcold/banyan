@@ -307,7 +307,7 @@ jobs:
 
           Path("RELEASE_NOTES.md").write_text("\n".join(lines), encoding="utf-8")
           EOF
-      - name: Publish labeled release assets
+      - name: Publish release assets
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
