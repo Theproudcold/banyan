@@ -43,6 +43,7 @@ const (
 )
 
 type Hub struct {
+	management       Management
 	mobileURL        string
 	maintenance      maintenance
 	links            map[string]*linkHistory
@@ -196,7 +197,8 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 		}
 	}()
 	hub := &Hub{
-		token: adminDigest, store: store, tokens: tokens, workflows: workflows, router: router,
+		management: Management{Defaults: SettingsFrom(cfg)},
+		token:      adminDigest, store: store, tokens: tokens, workflows: workflows, router: router,
 		bridgeAddr: cfg.BridgeAddr, hubName: pairHubName(cfg), invites: make(map[string]invitation), sessionsByDevice: make(map[string]map[*http.Request]context.CancelFunc),
 		authAttempts: make(map[string]authAttempt),
 		nodes:        make(map[string]protocol.NodeInfo), workers: make(map[string]*peer),
@@ -257,6 +259,10 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	mux.HandleFunc("/ws/worker", hub.authWorker)
 	mux.HandleFunc("GET /api/worker/self", hub.serveWorkerSelf)
 	api := http.NewServeMux()
+	api.HandleFunc("GET /api/management/config", hub.manageConfig)
+	api.HandleFunc("PATCH /api/management/config", hub.manageConfig)
+	api.HandleFunc("GET /api/management/system", hub.manageSystem)
+	api.HandleFunc("POST /api/management/system", hub.manageSystem)
 	api.HandleFunc("POST /api/maintenance", hub.serveMaintenance)
 	api.HandleFunc("POST /api/invites", hub.createInvite)
 	api.HandleFunc("GET /api/status", hub.serveStatus)
@@ -273,6 +279,7 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	mux.HandleFunc("POST /api/triggers/im", hub.authenticateWebhook(
 		cfg.Router.IMWebhookSecret, "X-Banyan-Signature-256", hub.serveIMTrigger))
 	api.HandleFunc("POST /api/nodes/{id}/refresh", hub.serveRefreshNode)
+	api.HandleFunc("DELETE /api/nodes/{id}", hub.removeNode)
 	api.HandleFunc("GET /api/nodes/{id}/config", hub.serveGetNodeConfig)
 	api.HandleFunc("PUT /api/nodes/{id}/config", hub.serveUpdateNodeConfig)
 	api.HandleFunc("GET /api/jobs", hub.serveJobs)

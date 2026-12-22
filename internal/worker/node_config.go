@@ -106,7 +106,7 @@ func (worker *Worker) GetNodeConfig(ctx context.Context, request protocol.GetNod
 		WorkstationMaxCPU: cfg.WorkstationMaxCPU, WorkstationMinFreeMemMB: cfg.WorkstationMinFreeMemMB,
 		CodexBin: cmp.Or(codex.Bin, "codex"), CodexArgs: slices.Clone(codex.Args), Agents: settings,
 		Plugins: config.ListPluginSettings(info.OS, cfg.Plugins), AgentStatuses: cloneAgentStatuses(statuses),
-		Writable: worker.configSaver != nil, ConfigRevision: revision,
+		Writable: worker.configSaver != nil, ConfigRevision: revision, PluginManagement: true,
 	}
 	if request.IncludeTools {
 		result.Tools = probeNodeTools(ctx, result.CodexBin, cfg.Plugins)
@@ -241,6 +241,12 @@ func patchNodeConfig(cfg config.Config, goos string, request protocol.UpdateNode
 		cfg.WorkstationMinFreeMemMB = *request.WorkstationMinFreeMemMB
 	}
 	patchAgentSettings(&cfg, request)
+	if change := request.PluginChange; change != nil {
+		if len(request.Plugins) != 0 {
+			return cfg, errors.New("cannot combine plugin_change with plugins")
+		}
+		return changePlugin(cfg, goos, *change)
+	}
 	if len(request.Plugins) == 0 {
 		return cfg, nil
 	}

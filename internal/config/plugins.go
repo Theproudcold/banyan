@@ -78,6 +78,7 @@ func ListPluginSettings(goos string, configured []PluginConfig) []protocol.NodeP
 	}
 	var result []protocol.NodePluginSetting
 	add := func(plugin PluginConfig) {
+		_, installed := current[plugin.Name]
 		metadata, known := StandardPluginMetadata(plugin.Name)
 		if !known {
 			metadata.Label, metadata.Description = plugin.Name, plugin.Description
@@ -86,7 +87,8 @@ func ListPluginSettings(goos string, configured []PluginConfig) []protocol.NodeP
 			}
 		}
 		result = append(result, protocol.NodePluginSetting{
-			Name: plugin.Name, Label: metadata.Label, Description: metadata.Description,
+			Installed: installed,
+			Name:      plugin.Name, Label: metadata.Label, Description: metadata.Description,
 			Capabilities: slices.Clone(plugin.Capabilities), Tools: metadata.Tools,
 			Enabled: plugin.Enabled, GUIExclusive: plugin.GUIExclusive,
 		})

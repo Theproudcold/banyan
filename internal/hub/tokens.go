@@ -19,6 +19,7 @@ import (
 
 	"banyan/internal/bridge"
 	"banyan/internal/config"
+	"banyan/internal/protocol"
 	"banyan/internal/ws"
 )
 
@@ -323,6 +324,10 @@ func (hub *Hub) RevokeWorkerToken(nodeID string) error {
 func (hub *Hub) revokeWorkerToken(nodeID string) error {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
+	return hub.revokeWorkerTokenLocked(nodeID)
+}
+
+func (hub *Hub) revokeWorkerTokenLocked(nodeID string) error {
 	token, exists := hub.tokens.issued[nodeID]
 	if !exists {
 		if _, configured := hub.tokens.configured[nodeID]; configured {
@@ -337,6 +342,43 @@ func (hub *Hub) revokeWorkerToken(nodeID string) error {
 	}
 	hub.closeWorkerWithTokenLocked(nodeID, token.digest)
 	return nil
+}
+
+// Removing a paired node also retires its registration. Shared credentials,
+// SSH supervisors and static grants must be managed at their source.
+func (hub *Hub) removeNode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := hub.sshHosts.Get(id); ok {
+		writeError(w, 409, "use host_manage to remove SSH hosts")
+		return
+	}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	node, known := hub.nodes[id]
+	_, issued := hub.tokens.issued[id]
+	_, configured := hub.tokens.configured[id]
+	worker := hub.workers[id]
+	switch {
+	case configured || worker != nil && (worker.credential.trusted || worker.credential.nodeID != id):
+		writeError(w, 409, "cannot remove a configured or shared credential, disconnect it at its source")
+		return
+	case !known && !issued:
+		writeError(w, 404, "unknown node")
+		return
+	case len(hub.inflight[id]) != 0 || node.Online && node.Metrics.ActiveJobs > 0 || hub.maintenance.Nodes[id]:
+		writeError(w, 409, "finish active jobs and clear node drain before removal")
+		return
+	}
+	if issued {
+		if err := hub.revokeWorkerTokenLocked(id); err != nil {
+			writeError(w, 500, "could not revoke worker token")
+			return
+		}
+	}
+	delete(hub.nodes, id)
+	delete(hub.nodeOfflineAt, id)
+	hub.publishEventLocked(protocol.ClusterEvent{Type: "node.removed", NodeID: id})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (hub *Hub) closeWorkerWithTokenLocked(nodeID string, digest [sha256.Size]byte) {

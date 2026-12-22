@@ -281,8 +281,52 @@ BANYAN_TOKEN = "替换为主机AdminToken"
 | `router_control` | 查看路由状态、追溯线程与触发历史、手动发出事件，或暂停、恢复和关闭线程。 |
 | `transfer_files` | 向 Worker 的 `target_dir` 投递 Hub 文件、内联文件或补丁，可预检。 |
 | `fetch_files` | 浏览 Worker 目录（`list`）、读取文件（`read`，图片可原样返回）或拉取到 Hub 主机（`pull`）。 |
+| `host_manage` | 管理 SSH 主机、核对指纹、连接、部署和设置下载镜像。 |
+| `node_manage` | 创建 Worker 配对码、查看授权、暂停、排空、急停、恢复和移除节点。 |
+| `plugin_manage` | 管理指定 Worker 上的插件注册和启用状态。 |
+| `config_manage` | 查看或部分更新 Hub 的任务保留和 Watchdog 设置，也可指定 Worker。 |
+| `policy_manage` | 查看、修改或重置分流策略，更新当前 MCP 会话的默认调度策略。 |
+| `system_manage` | 查看运行版本和支持的操作，管理桌面更新、本机服务或 CLI Hub 服务。 |
 
 插件会话按需启动并在多次调用间复用，空闲达到 `idle_timeout_sec` 后回收。
+
+### 通过 MCP 管理集群
+
+更新 MCP 可执行文件和 Hub 后重新连接客户端。增删和更新插件注册还需要新版 Worker。六个管理工具均使用现有 Hub 连接及身份认证。先用 `system_manage` 的 `status` 查询 Hub 类型、版本和可用操作。
+
+在 MCP 进程的环境中设置 `BANYAN_MCP_ACCESS`。`read` 仅开放集群快照和管理查询，`execute` 同时保留原有执行工具，`admin`（默认）还开放管理写操作。Hub 会独立检查令牌权限。该选项限制 MCP 工具入口，允许任意命令的执行环境仍需另行隔离。获得用户授权后才传 `confirm: true`，它用于防止误调用，不提供独立的人机审批。
+
+**添加 SSH 主机**。先用 `ssh_config` 查看 Hub 账号的别名，再用 `test` 探测。`test` 可以接收一组新 `settings` 或一个已保存的 `host_id`。查看返回的 `ok`、`host_key_status` 和 `host_key_fingerprint`。首次信任或更换密钥前，从独立可信渠道核对指纹。只有指纹与再次探测得到的公钥匹配才能写入信任。
+
+```json
+{"action":"test","settings":{"ssh_config_alias":"cloud-build","auth_type":"agent"},"confirm":true}
+```
+
+```json
+{"action":"add","host_id":"cloud-build","settings":{"ssh_config_alias":"cloud-build","auth_type":"agent","mode":"stdio","auto_connect":true},"fingerprint":"SHA256:替换为已核对的指纹","connect_now":true,"confirm":true}
+```
+
+已信任的主机可省略 `fingerprint`。用 `get` 查看部署状态，`list` 查询全部主机。`update` 按字段合并，`connect`、`disconnect`、`redeploy`、`remove` 使用 `host_id`。仅在需要清理远端托管文件时设置 `cleanup_remote: true`。可使用 `key_path`、`password_env`、`passphrase_env` 引用 Hub 上的凭据，不要向模型发送密码、私钥或口令。`clear_secret` 用于清除已保存凭据。`settings` 查看镜像，`set_mirror` 接收 `default_binary_mirror_url`，空字符串恢复默认。
+
+**节点管理**。`list` 查看节点，`tokens` 查看授权元数据。`pair` 创建一次性 Worker 配对码，`ttl_sec` 可为 30 至 600 秒。配对码仅交给目标设备。`refresh` 和 `remove` 必须指定 `node_id`。移除会撤销已签发的凭据并清理节点记录。SSH 主机从 `host_manage` 移除，静态授权从配置文件维护。`pause` 与 `resume` 控制暂停，`drain` 与 `undrain` 控制排空，`stop` 暂停并尝试取消运行中的任务。以上五个操作必须指定 `node_id` 或显式传入 `global: true`。
+
+**插件管理**。用 `list` 和 `node_id` 查看 `installed`、`enabled` 和持久化能力。`install` 使用 `plugin` 指定预设，或在 `settings` 中提供自定义 `command`、`args`、`capabilities`、`gui_exclusive`、`timeout_sec`、`description`。`update` 只修改指定字段，更新包版本可修改启动参数。`enable` 和 `disable` 控制启停。`uninstall` 删除注册并回收会话，保留系统依赖。插件所需的工具链须在 Worker 上可用。
+
+**配置和策略**。`config_manage` 和 `policy_manage` 均支持 `get` 和 `update`。配置写入后检查 `restart_required`，任务保留与 Watchdog 参数在 Hub 重启后生效。指定 `node_id` 可修改节点工作目录、并发限制、工作站保护阈值和 Agent 设置。`policy_manage` 还支持 `reset`。`policy` 表示 Hub 保存的策略，`active` 表示当前 MCP 进程使用的策略。其他已连接进程需要重新加载各自的配置。
+
+```json
+{"action":"update","settings":{"job_retention_days":30,"max_stored_jobs":1000,"watchdog":{"action":"alert"}},"confirm":true}
+```
+
+```json
+{"action":"update","node_id":"build-01","settings":{"max_concurrent_jobs":4},"confirm":true}
+```
+
+```json
+{"action":"update","settings":{"default_strategy":"least_loaded","categories":{"docker":"offload","light_shell":"local"}},"confirm":true}
+```
+
+**系统管理**。桌面 Hub 支持 `start_worker`、`stop_worker`、`restart`（重启本机服务）、`check_update` 和 `upgrade`。检查更新会下载并校验正式版，升级必须传入状态中已校验的 `version`。开发版沿用桌面端的更新限制。`accepted: true` 表示异步操作已受理，完成后再次查询 `status`。CLI Hub 支持 `service_render`、`service_install` 和 `service_uninstall`，只管理当前 Hub 的默认服务，沿用当前程序和配置路径。
 
 ### 长任务、会话与日志/图片产物
 

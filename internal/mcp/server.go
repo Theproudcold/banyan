@@ -32,11 +32,13 @@ import (
 )
 
 type Server struct {
-	hub    *url.URL
-	token  string
-	client *http.Client
-	diag   io.Writer
-	connID string
+	access   string
+	policyMu sync.Mutex
+	hub      *url.URL
+	token    string
+	client   *http.Client
+	diag     io.Writer
+	connID   string
 
 	mu         sync.Mutex
 	clientName string
@@ -77,8 +79,15 @@ func NewWithTLS(hubURL, token, tlsCA string, diagnostics io.Writer) (*Server, er
 	}
 	var nonce [8]byte
 	rand.Read(nonce[:])
+	access := os.Getenv("BANYAN_MCP_ACCESS")
+	switch access {
+	case "", "admin", "execute", "read":
+	default:
+		return nil, errors.New("BANYAN_MCP_ACCESS must be read, execute or admin")
+	}
 	return &Server{
-		hub: base, token: token, diag: diagnostics, client: client,
+		access: access,
+		hub:    base, token: token, diag: diagnostics, client: client,
 		connID: "mcp-" + hex.EncodeToString(nonce[:]),
 	}, nil
 }
@@ -164,6 +173,8 @@ Use run_agent_workflow for relay handoffs or fanout comparisons. Use job_inspect
 
 Use router_control to recall thread history, inspect or emit triggers, and pause or resume delivery.
 
+Use *_manage only with user authorization. Verify SSH fingerprints independently. Never send passwords or private keys.
+
 For background services, use async: true, then job_inspect with wait_for_log or wait_for_port (Worker loopback TCP).
 
 Read logs with job_id and tail, offset, limit or grep. Read a saved diff or image with artifact_id, job_id or node_id, and raw: true.
@@ -178,7 +189,11 @@ func (server *Server) buildInstructions(ctx context.Context) string {
 	server.mu.Unlock()
 
 	var guidance strings.Builder
-	guidance.WriteString(instructions)
+	if server.access == "read" {
+		guidance.WriteString("Read-only Banyan session. Use cluster_status without refresh and the advertised management queries.")
+	} else {
+		guidance.WriteString(instructions)
+	}
 	if summary := server.nodeSummary(ctx); summary != "" {
 		guidance.WriteString("\n\n")
 		guidance.WriteString(summary)
@@ -449,7 +464,7 @@ func (server *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) er
 					continue
 				}
 				if request.Method == "tools/list" {
-					respond(request.ID, map[string]any{"tools": tools})
+					respond(request.ID, map[string]any{"tools": server.catalog()})
 					continue
 				}
 				var args toolInvocation
@@ -578,6 +593,16 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 		}
 		return renderJob(job)
 	}
+	if isManagement(in.Name) {
+		result, err := server.manage(ctx, in)
+		if err != nil {
+			return fail(err)
+		}
+		return toolResult{Content: []protocol.MCPContent{{Type: "text", Text: string(result)}}}
+	}
+	if server.access == "read" && in.Name != "cluster_status" {
+		return fail(errors.New("read-only MCP connection"))
+	}
 	switch in.Name {
 	case "cluster_status":
 		var args struct {
@@ -588,6 +613,9 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 			return fail(err)
 		}
 		if args.Refresh {
+			if server.access == "read" {
+				return fail(errors.New("read-only MCP connection"))
+			}
 			if err := server.refreshNodes(ctx, args.NodeID); err != nil {
 				return fail(err)
 			}

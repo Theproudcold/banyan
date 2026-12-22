@@ -66,6 +66,7 @@ type Runtime struct {
 	workerConfigLock sync.Locker
 	saveWorkerConfig func(config.Config) error
 	onWorkerConfig   func(config.Config)
+	management       hub.Option
 }
 
 func NewRuntime(cfg config.Config, logger *log.Logger) *Runtime {
@@ -141,7 +142,11 @@ func (r *Runtime) StartAsHub(ctx context.Context, nodeName, listenAddr string, e
 		r.cfg.ListenAddr = net.JoinHostPort(listenHost, port)
 	}
 	r.cfg.HubURL = scheme + "://" + net.JoinHostPort(ip, port)
-	mesh, err := hub.New(r.cfg, hub.WithLogger(r.logger))
+	options := []hub.Option{hub.WithLogger(r.logger)}
+	if r.management != nil {
+		options = append(options, r.management)
+	}
+	mesh, err := hub.New(r.cfg, options...)
 	if err != nil {
 		_ = listener.Close()
 		return fmt.Errorf("无法启动主机，请检查数据目录和配置：%w", err)
@@ -619,6 +624,33 @@ func (r *Runtime) UpdateOffload(offload config.OffloadConfig, save func(config.C
 	}
 	r.cfg.Offload = next.Offload
 	return nil
+}
+
+// SetManagement is called before the runtime starts.
+func (r *Runtime) SetManagement(option hub.Option) { r.management = option }
+
+// ManageSettings runs with the AppStore configuration lock held.
+func (r *Runtime) ManageSettings(edit func(*hub.Settings) error) (hub.Settings, error) {
+	r.mu.Lock()
+	settings := hub.SettingsFrom(r.cfg)
+	if edit == nil {
+		r.mu.Unlock()
+		return settings, nil
+	}
+	if err := edit(&settings); err != nil {
+		r.mu.Unlock()
+		return settings, err
+	}
+	next := r.cfg
+	settings.Apply(&next)
+	if err := r.saveWorkerConfig(next); err != nil {
+		r.mu.Unlock()
+		return settings, err
+	}
+	r.cfg = next
+	r.mu.Unlock()
+	r.onWorkerConfig(next)
+	return settings, nil
 }
 
 func (r *Runtime) UpdateSettings(ctx context.Context, settings CoreSettings, save func(config.Config) error) error {

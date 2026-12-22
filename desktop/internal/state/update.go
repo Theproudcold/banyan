@@ -66,12 +66,16 @@ func (s *AppStore) SetAutoUpdate(enabled bool) {
 }
 
 func (s *AppStore) CheckUpdates(auto bool) {
+	s.checkUpdates(auto)
+}
+
+func (s *AppStore) checkUpdates(auto bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current := s.snap.Update
 	if s.closing || current.Checking || current.Installing || current.Restart ||
 		(auto && (s.snap.Prefs.DisableAutoUpdate || s.snap.LoadFailed || !s.snap.Ready)) {
-		return
+		return false
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
 	s.updates.cancel = cancel
@@ -101,6 +105,7 @@ func (s *AppStore) CheckUpdates(auto bool) {
 		}
 		s.changedLocked()
 	})
+	return true
 }
 
 func (u UpdateStatus) checkFailed(err error) UpdateStatus {
@@ -115,7 +120,11 @@ func (u UpdateStatus) checkFailed(err error) UpdateStatus {
 }
 
 func (s *AppStore) InstallUpdate(confirmed string) {
-	s.run(func() error {
+	s.installUpdate(confirmed)
+}
+
+func (s *AppStore) installUpdate(confirmed string) bool {
+	return s.tryRun(func() error {
 		s.mu.Lock()
 		pkg := s.updates.pkg
 		status := s.snap.Update

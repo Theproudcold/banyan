@@ -186,7 +186,7 @@ func run(ctx context.Context, args []string) error {
 		cfg.MobileURL = cmp.Or(*mobileURL, cfg.MobileURL)
 		cfg.MobileCert, cfg.MobileKey = cmp.Or(*mobileCert, cfg.MobileCert), cmp.Or(*mobileKey, cfg.MobileKey)
 		cfg.BridgeCA = cmp.Or(*relayCA, cfg.BridgeCA)
-		return runHub(ctx, cfg)
+		return runHub(ctx, cfg, *path)
 	case "worker", "status", "mcp":
 		path := flags.String("config", defaultConfig, "configuration path")
 		address := flags.String("hub-url", "", "hub URL")
@@ -268,12 +268,12 @@ func applyHubConnection(cfg *config.Config, address, token, tlsCA string) {
 	cfg.TLSCA = cmp.Or(tlsCA, os.Getenv("BANYAN_TLS_CA"), cfg.TLSCA)
 }
 
-func runHub(ctx context.Context, cfg config.Config) error {
+func runHub(ctx context.Context, cfg config.Config, configPath string) error {
 	if err := tlsutil.ValidateServerPair(cfg.TLSCert, cfg.TLSKey); err != nil {
 		return err
 	}
 	logger := log.New(os.Stderr, "hub: ", log.LstdFlags)
-	mesh, err := hub.New(cfg, hub.WithLogger(logger))
+	mesh, err := hub.New(cfg, hub.WithLogger(logger), cliManagement(configPath, cfg))
 	if err != nil {
 		return err
 	}

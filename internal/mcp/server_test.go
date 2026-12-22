@@ -471,14 +471,14 @@ func TestGatewayDefaultOffloadStrategy(t *testing.T) {
 
 func assertCatalog(t *testing.T, raw json.RawMessage) {
 	t.Helper()
-	want := []string{"cluster_status", "discover_plugins", "call_plugin_tool", "run_command", "run_pipeline", "run_remote_codex", "job_inspect", "transfer_files", "fetch_files", "run_remote_agent", "run_agent_workflow", "watchdog_inspect", "router_control"}
+	want := []string{"cluster_status", "discover_plugins", "call_plugin_tool", "run_command", "run_pipeline", "run_remote_codex", "job_inspect", "transfer_files", "fetch_files", "run_remote_agent", "run_agent_workflow", "watchdog_inspect", "router_control", "host_manage", "node_manage", "plugin_manage", "config_manage", "policy_manage", "system_manage"}
 	var catalog struct {
 		Tools []protocol.MCPTool `json:"tools"`
 	}
 	if err := json.Unmarshal(raw, &catalog); err != nil {
 		t.Fatal(err)
 	}
-	if len(raw) >= 10<<10 || len(catalog.Tools) != len(want) {
+	if len(raw) >= 17<<10 || len(catalog.Tools) != len(want) {
 		t.Fatalf("unexpected catalog: %d tools, %d bytes", len(catalog.Tools), len(raw))
 	}
 	for i, tool := range catalog.Tools {

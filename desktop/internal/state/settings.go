@@ -44,6 +44,7 @@ type FullSettings struct {
 
 func (s *AppStore) newRuntime(core config.Config) *host.Runtime {
 	runtime := host.NewRuntime(core, s.logger)
+	runtime.SetManagement(s.management(runtime))
 	var paused bool
 	// Both callbacks run under configMu, in the same order as local settings saves.
 	runtime.SetWorkerConfigHooks(&s.configMu, func(cfg config.Config) error {

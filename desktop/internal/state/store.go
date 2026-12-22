@@ -415,10 +415,14 @@ func (s *AppStore) preservePendingTheme(prefs host.DesktopConfig) host.DesktopCo
 }
 
 func (s *AppStore) run(operation func() error) {
+	s.tryRun(operation)
+}
+
+func (s *AppStore) tryRun(operation func() error) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing || s.snap.Busy {
-		return
+		return false
 	}
 	wasReady := s.snap.Ready
 	s.responseRevision++
@@ -447,6 +451,7 @@ func (s *AppStore) run(operation func() error) {
 		s.mu.Unlock()
 		s.refresh()
 	})
+	return true
 }
 
 func (s *AppStore) Close() {
@@ -1031,7 +1036,11 @@ func (s *AppStore) Reset() {
 }
 
 func (s *AppStore) RestartLocal() {
-	s.run(func() error {
+	s.restartLocal()
+}
+
+func (s *AppStore) restartLocal() bool {
+	return s.tryRun(func() error {
 		snap := s.Snapshot()
 		if snap.Runtime.ExternalHub && s.runtime != nil {
 			return s.runtime.AttachExternalHub(s.ctx, s.core.HubURL, s.core.Token, s.core.NodeName, s.core.ListenAddr, snap.Prefs.LocalWorker)
@@ -1044,7 +1053,11 @@ func (s *AppStore) RestartLocal() {
 }
 
 func (s *AppStore) SetLocalWorkerEnabled(enabled bool) {
-	s.run(func() error {
+	s.setLocalWorkerEnabled(enabled)
+}
+
+func (s *AppStore) setLocalWorkerEnabled(enabled bool) bool {
+	return s.tryRun(func() error {
 		snap := s.Snapshot()
 		prefs := snap.Prefs
 		prefs.LocalWorker = enabled

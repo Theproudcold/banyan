@@ -179,6 +179,7 @@ type RefreshNodeResponse struct {
 }
 
 type NodePluginSetting struct {
+	Installed    bool     `json:"installed"`
 	Name         string   `json:"name"`
 	Label        string   `json:"label"`
 	Description  string   `json:"description"`
@@ -219,6 +220,7 @@ type GetNodeConfigRequest struct {
 }
 
 type NodeConfigSnapshot struct {
+	PluginManagement        bool                        `json:"plugin_management,omitempty"`
 	NodeID                  string                      `json:"node_id"`
 	NodeName                string                      `json:"node_name"`
 	OS                      string                      `json:"os"`
@@ -240,18 +242,31 @@ type NodeConfigSnapshot struct {
 }
 
 type UpdateNodeConfigRequest struct {
-	NodeName                *string   `json:"node_name,omitempty"`
-	WorkspaceRoot           *string   `json:"workspace_root,omitempty"`
-	MaxConcurrentJobs       *int      `json:"max_concurrent_jobs,omitempty"`
-	WorkstationMaxCPU       *float64  `json:"workstation_max_cpu,omitempty"`
-	WorkstationMinFreeMemMB *uint64   `json:"workstation_min_free_mem_mb,omitempty"`
-	CodexBin                *string   `json:"codex_bin,omitempty"`
-	CodexArgs               *[]string `json:"codex_args,omitempty"`
+	PluginChange            *PluginChange `json:"plugin_change,omitempty"`
+	NodeName                *string       `json:"node_name,omitempty"`
+	WorkspaceRoot           *string       `json:"workspace_root,omitempty"`
+	MaxConcurrentJobs       *int          `json:"max_concurrent_jobs,omitempty"`
+	WorkstationMaxCPU       *float64      `json:"workstation_max_cpu,omitempty"`
+	WorkstationMinFreeMemMB *uint64       `json:"workstation_min_free_mem_mb,omitempty"`
+	CodexBin                *string       `json:"codex_bin,omitempty"`
+	CodexArgs               *[]string     `json:"codex_args,omitempty"`
 	// Agent patches inherit omitted fields. ReplaceAgents resets omitted editable
 	// fields and removes overrides for agents missing from Agents.
 	Agents        map[string]NodeAgentSetting `json:"agents,omitempty"`
 	ReplaceAgents bool                        `json:"replace_agents,omitempty"`
 	Plugins       map[string]bool             `json:"plugins,omitempty"`
+}
+
+// PluginChange edits one registration without transferring its private environment.
+type PluginChange struct {
+	Action       string    `json:"action"`
+	Name         string    `json:"name"`
+	Command      *string   `json:"command,omitempty"`
+	Args         *[]string `json:"args,omitempty"`
+	Capabilities *[]string `json:"capabilities,omitempty"`
+	GUIExclusive *bool     `json:"gui_exclusive,omitempty"`
+	TimeoutSec   *int      `json:"timeout_sec,omitempty"`
+	Description  *string   `json:"description,omitempty"`
 }
 
 type UpdateNodeConfigResponse struct {
