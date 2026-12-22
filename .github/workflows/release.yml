@@ -150,7 +150,7 @@ jobs:
             output="../dist/banyan-desktop-${os}-${arch}"
             ldflags="$version_ldflags"
             if [[ "$os" == windows ]]; then
-              output+=.exe
+              output="../dist/Banyan-Portable.exe"
               ldflags+=' -H=windowsgui'
             fi
             GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$ldflags" -o "$output" .
@@ -158,7 +158,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: desktop-binaries
-          path: dist/banyan-desktop-*
+          path: |
+            dist/banyan-desktop-*
+            dist/Banyan-Portable.exe
           retention-days: 7
           if-no-files-found: error
 
@@ -176,16 +178,17 @@ jobs:
       - name: Package and test Windows desktop
         shell: pwsh
         run: |
-          $binary = 'dist/banyan-desktop-windows-amd64.exe'
+          $binary = 'dist/Banyan-Portable.exe'
           ./scripts/package-windows.ps1 -Version $env:APP_VERSION -DesktopBinary $binary -SmokeTest
           ./scripts/test-windows-installer.ps1 -Version $env:APP_VERSION
           ./scripts/package-windows.ps1 -Version $env:APP_VERSION -DesktopBinary $binary
+          if ((Get-FileHash $binary).Hash -ne (Get-FileHash 'bin/Banyan-Portable.exe').Hash) {
+            throw 'Installer input differs from the portable desktop binary'
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: windows-distribution
-          path: |
-            bin/Banyan-Setup.exe
-            bin/Banyan-Portable.exe
+          path: bin/Banyan-Setup.exe
           retention-days: 7
           if-no-files-found: error
 
@@ -196,7 +199,6 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         with:
           fetch-depth: 0
       - uses: actions/download-artifact@v8
@@ -212,52 +214,18 @@ jobs:
           name: windows-distribution
           path: dist
       - name: Verify binaries and generate checksums
-        working-directory: dist
         shell: bash
         run: |
-          expected=(
-            Banyan-Setup.exe
-            Banyan-Portable.exe
-            banyan-windows-amd64.exe
-            banyan-linux-amd64
-            banyan-linux-arm64
-            banyan-darwin-amd64
-            banyan-darwin-arm64
-            banyan-desktop-windows-amd64.exe
-            banyan-desktop-linux-amd64
-            banyan-desktop-linux-arm64
-            banyan-desktop-darwin-amd64
-            banyan-desktop-darwin-arm64
-          )
-          for binary in "${expected[@]}"; do
-            if [[ ! -f "$binary" || ! -s "$binary" ]]; then
-              printf 'Missing or empty binary: %s\n' "$binary" >&2
-              exit 1
-            fi
-          done
-          export LC_ALL=C
-          cmp Banyan-Portable.exe banyan-desktop-windows-amd64.exe
-          sha256sum "${expected[@]}" | sort -k2 > SHA256SUMS.txt
+          python3 -m unittest scripts.test_release_assets
+          python3 scripts/release_assets.py prepare
+          cd dist
           sha256sum -c SHA256SUMS.txt
       - uses: actions/upload-artifact@v7
         with:
           name: banyan-release-bundle
-          path: |
-            dist/banyan-*
-            dist/Banyan-*.exe
-            dist/SHA256SUMS.txt
+          path: dist/
           retention-days: 14
           if-no-files-found: error
-      - name: Determine prerelease status
-        id: meta
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        run: |
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            echo 'prerelease=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'prerelease=false' >> "$GITHUB_OUTPUT"
-          fi
       - name: Generate release notes
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -267,6 +235,7 @@ jobs:
           import re
           import subprocess
           from pathlib import Path
+          from scripts.release_assets import downloads
 
           tag = os.environ["GITHUB_REF_NAME"]
 
@@ -320,26 +289,13 @@ jobs:
           else:
               lines.extend(["- 初始版本发布。", ""])
 
+          lines.extend(downloads(os.environ["GITHUB_REPOSITORY"], tag))
           lines.extend([
-              "## 下载产物与校验",
-              "",
-              "| 平台 | 命令行内核（CLI） | 桌面客户端（Desktop） |",
-              "| --- | --- | --- |",
-              "| Windows (amd64) | `banyan-windows-amd64.exe` | `Banyan-Setup.exe`（推荐）或 `Banyan-Portable.exe`（免安装） |",
-              "| Linux (amd64) | `banyan-linux-amd64` | `banyan-desktop-linux-amd64` |",
-              "| Linux (arm64) | `banyan-linux-arm64` | `banyan-desktop-linux-arm64` |",
-              "| macOS (amd64) | `banyan-darwin-amd64` | `banyan-desktop-darwin-amd64` |",
-              "| macOS (arm64) | `banyan-darwin-arm64` | `banyan-desktop-darwin-arm64` |",
-              "",
-              "> Windows 升级前请退出托盘中的 Banyan。安装版保留已有配置。原文件名 `banyan-desktop-windows-amd64.exe` 仍可用于下载免安装版。",
-              "",
-              "> Linux / macOS 下载后请先执行 `chmod +x <二进制文件名>` 赋予可执行权限。",
-              "",
-              "### 校验 SHA-256",
-              "",
               "```bash",
-              "# Linux / macOS",
+              "# Linux",
               "sha256sum -c --ignore-missing SHA256SUMS.txt",
+              "# macOS（以 Apple 芯片桌面版为例）",
+              "shasum -a 256 banyan-desktop-darwin-arm64",
               "```",
               "",
               "```powershell",
@@ -349,18 +305,10 @@ jobs:
               "",
           ])
 
-          Path("dist/RELEASE_NOTES.md").write_text("\n".join(lines), encoding="utf-8")
+          Path("RELEASE_NOTES.md").write_text("\n".join(lines), encoding="utf-8")
           EOF
-      - uses: softprops/action-gh-release@v3
+      - name: Publish labeled release assets
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        with:
-          name: Banyan ${{ github.ref_name }}
-          body_path: dist/RELEASE_NOTES.md
-          files: |
-            dist/banyan-*
-            dist/Banyan-*.exe
-            dist/SHA256SUMS.txt
-          generate_release_notes: false
-          overwrite_files: true
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
-          fail_on_unmatched_files: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_assets.py publish
