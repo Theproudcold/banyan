@@ -9,11 +9,11 @@ import (
 )
 
 func TestVerifiedUpdateSurvivesOfflineCheck(t *testing.T) {
-	ready := UpdateStatus{Available: "v1.4.0"}
-	if got := ready.checkFailed(update.ErrOffline); got.Available != ready.Available || !got.Error || got.Checking {
+	ready := UpdateStatus{Available: "v1.4.0", Notes: "新增任务统计"}
+	if got := ready.checkFailed(update.ErrOffline); got.Available != ready.Available || got.Notes != ready.Notes || !got.Error || got.Checking {
 		t.Fatalf("lost offline install option: %+v", got)
 	}
-	if got := ready.checkFailed(errors.New("checksum mismatch")); got.Available != "" || !got.Error {
+	if got := ready.checkFailed(errors.New("checksum mismatch")); got.Available != "" || got.Notes != "" || !got.Error {
 		t.Fatalf("invalid release offered: %+v", got)
 	}
 }

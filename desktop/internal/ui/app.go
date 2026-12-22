@@ -44,6 +44,8 @@ type App struct {
 	form                                      connectionForm
 	editingRole                               bool
 	settings                                  settingsForm
+	updateOpen                                bool
+	promptedVersion                           string
 	tasks                                     tasksView
 	devices                                   deviceView
 	cluster                                   clusterView
@@ -266,8 +268,8 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 	if width < 980 {
 		navWidth = 164
 	}
-	if !a.confirmOpen && !a.pairOpen && !a.nodeConfigOpen && !a.tasks.form.open && !a.sshLogOpen && !a.sshRemoveOpen &&
-		!a.devices.inspecting && !a.cluster.watchdogOpen && !a.cluster.routerOpen && !a.cluster.tokensOpen {
+	a.syncUpdatePrompt(snap)
+	if !a.otherDialogOpen() && !a.settings.updatesOpen && !a.updateOpen {
 		for _, item := range navigation {
 			if c.Shortcut(native.Cmd, item.key) {
 				a.navigate(item.page, snap)
@@ -453,6 +455,14 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 	if a.page == jobsPage {
 		a.newTaskDialog(c, snap)
 	}
+	if a.updateOpen && !a.otherDialogOpen() {
+		a.updateDialog(c, snap)
+	}
+}
+
+func (a *App) otherDialogOpen() bool {
+	return a.confirmOpen || a.pairOpen || a.nodeConfigOpen || a.tasks.form.open || a.sshLogOpen || a.sshRemoveOpen ||
+		a.devices.inspecting || a.cluster.watchdogOpen || a.cluster.routerOpen || a.cluster.tokensOpen
 }
 
 func (a *App) sidebarConnection(c *native.Context, snap state.AppSnapshot) {
