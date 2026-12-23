@@ -10,16 +10,33 @@ import (
 type Process struct {
 	cmd  *exec.Cmd
 	kill func()
+	cpu  func() uint64
 	once sync.Once
 }
 
 // Start attaches the command to a process group or job before it can spawn descendants.
 func Start(cmd *exec.Cmd) (*Process, error) {
-	kill, err := start(cmd)
+	kill, cpu, err := start(cmd)
 	if err != nil {
 		return nil, err
 	}
-	return &Process{cmd: cmd, kill: kill}, nil
+	return &Process{cmd: cmd, kill: kill, cpu: cpu}, nil
+}
+
+// PID returns the root process identifier, or 0 if unavailable.
+func (p *Process) PID() int {
+	if p == nil || p.cmd == nil || p.cmd.Process == nil {
+		return 0
+	}
+	return p.cmd.Process.Pid
+}
+
+// CPUTime returns cumulative CPU time across the managed process tree when supported.
+func (p *Process) CPUTime() uint64 {
+	if p == nil || p.cpu == nil {
+		return 0
+	}
+	return p.cpu()
 }
 
 func (p *Process) Kill() { p.once.Do(p.kill) }
@@ -36,7 +53,7 @@ func Run(ctx context.Context, cmd *exec.Cmd) error {
 }
 
 // RunObserved brackets process monitoring with the actual lifetime of the command.
-func RunObserved(ctx context.Context, cmd *exec.Cmd, observe func(int) func()) error {
+func RunObserved(ctx context.Context, cmd *exec.Cmd, observe func(*Process) func()) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -47,7 +64,7 @@ func RunObserved(ctx context.Context, cmd *exec.Cmd, observe func(int) func()) e
 	stop := context.AfterFunc(ctx, p.Kill)
 	defer stop()
 	if observe != nil {
-		defer observe(cmd.Process.Pid)()
+		defer observe(p)()
 	}
 	err = p.Wait()
 	if ctx.Err() != nil {

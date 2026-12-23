@@ -25,7 +25,7 @@ func TestDesktopNodeConfigE2E(t *testing.T) {
 		workerID     = "desktop-config-worker"
 		originalName = "E2E 副机"
 		updatedName  = "E2E 更新后的副机"
-		plugin       = "docker"
+		plugin       = "chrome-devtools"
 		updatedJobs  = 4
 		updatedCPU   = 72.0
 		claudeBin    = "e2e-claude"
@@ -130,7 +130,7 @@ func TestDesktopNodeConfigE2E(t *testing.T) {
 		t.Fatalf("initial dialog configuration: %+v", initial)
 	}
 	tester.Frame()
-	click(t, tester, "启用Docker 网关")
+	click(t, tester, "启用Chrome DevTools")
 	click(t, tester, "Agent")
 	clickControl(t, tester, native.RolePopUpButton, "配置 Agent")
 	click(t, tester, "claude")

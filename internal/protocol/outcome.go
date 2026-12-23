@@ -52,6 +52,11 @@ func (r *JobResult) NormalizeOutcome() {
 			}
 		case strings.Contains(msg, "timed out after ") || strings.Contains(msg, "context deadline exceeded"):
 			r.FailureReason = "timeout"
+		case strings.Contains(msg, "waitdelay expired before i/o complete"):
+			r.FailureReason = "dangling_stdio"
+			if r.RecoveryHint == "" {
+				r.RecoveryHint = "子进程仍占用标准输出/错误句柄导致退出清理；若需启动常驻后台服务，请使用 async:true + workload:\"service\"（配合 health_port），或彻底重定向并脱离父进程组"
+			}
 		case strings.Contains(msg, "executable file not found") || strings.Contains(msg, "commandnotfoundexception"):
 			r.FailureReason = "missing_tool"
 		}

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"banyan/internal/logclean"
 	"banyan/internal/protocol"
@@ -81,11 +82,45 @@ func sessionFingerprint(value string) string {
 }
 
 func (session *sessionInput) setHints(workspace, title string) {
-	session.Workspace = protocol.CleanSessionText(workspace, 128)
+	session.Workspace = cleanWorkspacePath(workspace, 128)
 	session.SessionTitleHint = protocol.CleanSessionText(title, 120)
 	if session.Workspace != "" {
 		session.SessionWorkspaceKey = sessionFingerprint(normalizeWorkspace(workspace))
 	}
+}
+
+func cleanWorkspacePath(workspace string, limit int) string {
+	workspace = strings.TrimSpace(workspace)
+	if workspace == "" {
+		return ""
+	}
+	cleaned := protocol.CleanSessionText(workspace, max(limit, utf8.RuneCountInString(workspace)))
+	if utf8.RuneCountInString(cleaned) <= limit {
+		return cleaned
+	}
+	normalized := strings.ReplaceAll(cleaned, "\\", "/")
+	if trimmed := strings.TrimRight(normalized, "/"); trimmed != "" {
+		normalized = trimmed
+	}
+	parts := strings.Split(normalized, "/")
+	if len(parts) <= 1 {
+		return protocol.CleanSessionText(cleaned, limit)
+	}
+	kept := parts[len(parts)-1]
+	for i := len(parts) - 2; i >= 0; i-- {
+		if parts[i] == "" {
+			continue
+		}
+		candidate := parts[i] + "/" + kept
+		if utf8.RuneCountInString(".../"+candidate) > limit {
+			break
+		}
+		kept = candidate
+	}
+	if utf8.RuneCountInString(".../"+kept) <= limit {
+		return ".../" + kept
+	}
+	return protocol.CleanSessionText(kept, limit)
 }
 
 func normalizeWorkspace(workspace string) string {
@@ -302,7 +337,7 @@ func summarizeSession(id string, jobs []storedJob) protocol.SessionSummary {
 		summary.Status = protocol.Running
 	case statuses[protocol.Cancelling] > 0:
 		summary.Status = protocol.Cancelling
-	case summary.FailedCount > 0:
+	case summary.FailedCount > 0 && (latest.Status == protocol.Failed || statuses[protocol.Succeeded] == 0):
 		summary.Status = protocol.Failed
 	case statuses[protocol.Cancelled] > 0 && (latest.Status == protocol.Cancelled || statuses[protocol.Succeeded] == 0):
 		summary.Status = protocol.Cancelled

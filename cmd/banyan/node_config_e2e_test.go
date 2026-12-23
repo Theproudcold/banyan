@@ -28,7 +28,7 @@ func TestCLINodeConfigE2E(t *testing.T) {
 		nodeID      = "cli-config-worker"
 		adminToken  = "cli-config-e2e-admin"
 		workerToken = "cli-config-e2e-worker"
-		preset      = "docker"
+		preset      = "chrome-devtools"
 		fixture     = "mobile-adb"
 		updatedName = "Updated CLI worker"
 		updatedJobs = 4

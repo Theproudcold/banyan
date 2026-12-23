@@ -321,6 +321,8 @@ func (watcher *capabilityWatcher) publishLocked(statuses []protocol.AgentStatus,
 	if devices := env.Devices; devices != nil {
 		if devices.DockerReady {
 			add("docker")
+		} else {
+			caps = slices.DeleteFunc(caps, func(c string) bool { return c == "docker" })
 		}
 		if devices.ADBAuthorized > 0 {
 			add("mobile")
@@ -363,7 +365,13 @@ func probeDevices(ctx context.Context) protocol.DeviceCapabilities {
 	var devices protocol.DeviceCapabilities
 	var tasks sync.WaitGroup
 	tasks.Go(func() {
-		_, err := run("docker", "info")
+		bin, found := agent.ResolveBin("docker")
+		var err error
+		if !found {
+			err = exec.ErrNotFound
+		} else {
+			_, err = agent.ProbeOutputTimeout(ctx, 10*time.Second, bin, []string{"info"}, nil, false)
+		}
 		devices.DockerReady = err == nil
 		switch {
 		case errors.Is(err, exec.ErrNotFound):

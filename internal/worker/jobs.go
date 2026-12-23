@@ -80,8 +80,12 @@ func (worker *Worker) execute(ctx context.Context, request protocol.JobRequest) 
 		result.Status = protocol.Succeeded
 	}
 	var timeout *jobTimeoutError
-	if errors.As(err, &timeout) || errors.Is(err, context.DeadlineExceeded) {
+	switch {
+	case errors.As(err, &timeout) || errors.Is(err, context.DeadlineExceeded):
 		result.FailureReason = "timeout"
+	case errors.Is(err, exec.ErrWaitDelay):
+		result.FailureReason = "dangling_stdio"
+		result.RecoveryHint = "子进程仍占用标准输出/错误句柄导致退出清理；若需启动常驻后台服务，请使用 async:true + workload:\"service\"（配合 health_port），或彻底重定向并脱离父进程组"
 	}
 	if err != nil && result.Summary == "" {
 		result.Summary = err.Error()
@@ -219,7 +223,11 @@ func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest
 	result.ArtifactID = request.JobID
 	commandName := request.Kind
 	if request.Kind == protocol.Command {
-		commandName = filepath.Base(request.Command) + " " + strings.Join(request.Args, " ")
+		if request.Shell != "" {
+			commandName = shellCommandLabel(request.Shell, request.Command)
+		} else {
+			commandName = filepath.Base(request.Command) + " " + strings.Join(request.Args, " ")
+		}
 	}
 	output := &jobOutput{
 		file: file, jobID: request.JobID, offerLog: worker.offerLog,
@@ -249,7 +257,7 @@ func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest
 	}
 	var timeoutErr *jobTimeoutError
 	timedOut := errors.As(err, &timeoutErr)
-	if err != nil && (request.Kind != protocol.Command || result.ExitCode < 0 || timedOut) {
+	if err != nil && (request.Kind != protocol.Command || result.ExitCode <= 0 || timedOut) {
 		_, _ = fmt.Fprintln(output, "error:", err)
 	}
 	stopStreaming()
@@ -281,14 +289,30 @@ func (worker *Worker) summarize(output *jobOutput, result *protocol.JobResult) {
 			remaining = min(maxOutputBytes/4, len(stderr))
 			result.Summary = logclean.Limit(result.Summary, maxOutputBytes-remaining)
 		}
+		var fallback []string
 		for line := range strings.SplitSeq(stderr, "\n") {
 			line = logclean.Limit(strings.TrimSpace(line), min(240, remaining))
-			if line != "" {
-				result.ErrorHighlights = append(result.ErrorHighlights, line)
-				remaining -= len(line)
+			if line == "" {
+				continue
 			}
+			if isContainerProgressLine(line) {
+				fallback = append(fallback, line)
+				continue
+			}
+			result.ErrorHighlights = append(result.ErrorHighlights, line)
+			remaining -= len(line)
 			if remaining == 0 || len(result.ErrorHighlights) == 5 {
 				break
+			}
+		}
+		if len(result.ErrorHighlights) == 0 && len(fallback) > 0 {
+			for _, line := range fallback {
+				if remaining <= 0 || len(result.ErrorHighlights) == 5 {
+					break
+				}
+				line = logclean.Limit(line, remaining)
+				result.ErrorHighlights = append(result.ErrorHighlights, line)
+				remaining -= len(line)
 			}
 		}
 	}
@@ -373,6 +397,8 @@ func (worker *Worker) runPipeline(ctx context.Context, request protocol.JobReque
 		stepResult := protocol.PipelineStepResult{Name: name, Status: status, ExitCode: code}
 		if _, ok := err.(*jobTimeoutError); ok {
 			stepResult.FailureReason = "timeout"
+		} else if errors.Is(err, exec.ErrWaitDelay) {
+			stepResult.FailureReason = "dangling_stdio"
 		}
 		stepResult.NormalizeOutcome()
 		result.Steps = append(result.Steps, stepResult)
@@ -682,11 +708,42 @@ func (worker *Worker) runCommand(ctx context.Context, step protocol.PipelineStep
 	cmd.Stdout = output
 	cmd.Stderr = stderrWriter{output: output}
 	cmd.WaitDelay = 2 * time.Second
-	err = procutil.RunObserved(ctx, cmd, func(pid int) func() { return worker.observeProcess(output.jobID, pid) })
+	err = procutil.RunObserved(ctx, cmd, func(p *procutil.Process) func() {
+		return worker.observeProcessWithCPU(output.jobID, p.PID(), p.CPUTime)
+	})
 	if cmd.ProcessState == nil {
 		return -1, err
 	}
 	return cmd.ProcessState.ExitCode(), err
+}
+
+func shellCommandLabel(shell, script string) string {
+	known := []string{"vitest", "jest", "pytest", "pnpm", "npm", "go", "cargo", "tsc", "docker", "gradlew", "gradle", "python3", "python", "node"}
+	found := []string{strings.ToLower(strings.TrimSpace(shell))}
+	lower := strings.ToLower(script)
+	for _, field := range strings.FieldsFunc(lower, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_' || r == '-')
+	}) {
+		if slices.Contains(known, field) && !slices.Contains(found, field) {
+			found = append(found, field)
+			if len(found) == 5 {
+				break
+			}
+		}
+	}
+	return strings.Join(found, " ")
+}
+
+func isContainerProgressLine(line string) bool {
+	if !strings.HasPrefix(line, "Container ") {
+		return false
+	}
+	for _, suffix := range []string{" Creating", " Created", " Starting", " Started", " Waiting", " Running", " Healthy", " Stopping", " Stopped", " Restarting", " Removing", " Removed"} {
+		if strings.HasSuffix(line, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // shellCommand returns any temporary script path for the caller to remove.

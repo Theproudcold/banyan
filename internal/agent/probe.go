@@ -175,7 +175,12 @@ func ProbeVersionWithEnv(ctx context.Context, bin string, args []string, env map
 
 // ProbeOutput runs a local discovery command with bounded output and runtime.
 func ProbeOutput(ctx context.Context, bin string, args []string, env map[string]string, includeStderr bool) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	return ProbeOutputTimeout(ctx, 5*time.Second, bin, args, env, includeStderr)
+}
+
+// ProbeOutputTimeout runs a local discovery command with an explicit timeout.
+func ProbeOutputTimeout(ctx context.Context, timeout time.Duration, bin string, args []string, env map[string]string, includeStderr bool) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return "", err

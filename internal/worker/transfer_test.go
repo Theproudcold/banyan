@@ -78,7 +78,11 @@ func TestTransferRoots(t *testing.T) {
 	node, workspace := newTransferWorker(t, nil)
 	outside := t.TempDir()
 	input := protocol.TransferRequest{TargetDir: outside, Files: []protocol.TransferFile{sendFile("test.txt", "safe")}}
-	requireTransferFailure(t, transferJob(t, node, input), "allowed_transfer_roots")
+	rejected := transferJob(t, node, input)
+	requireTransferFailure(t, rejected, "allowed_transfer_roots")
+	if !strings.Contains(rejected.Summary, workspace) {
+		t.Fatalf("allowed_transfer_roots error missing allowed root %q: %s", workspace, rejected.Summary)
+	}
 	input.TargetDir = filepath.Join(workspace, "..", filepath.Base(outside))
 	requireTransferFailure(t, transferJob(t, node, input), "allowed_transfer_roots")
 	input.TargetDir = "new/nested"
@@ -136,9 +140,23 @@ func TestTransferFilePreflightAndIdempotence(t *testing.T) {
 		assertTransferMissing(t, filepath.Join(workspace, "first.txt"))
 	}
 	input := protocol.TransferRequest{TargetDir: "missing", DryRun: true, Files: []protocol.TransferFile{sendFile("new.txt", "new")}}
-	requireTransferFailure(t, transferJob(t, node, input), "target_dir")
+	dryMissing := transferJob(t, node, input)
+	requireTransfer(t, dryMissing, "would_write")
+	if !dryMissing.Transfer.DryRun || dryMissing.Transfer.TotalBytes != 3 {
+		t.Fatalf("dry run missing dir = %+v", dryMissing.Transfer)
+	}
 	assertTransferMissing(t, filepath.Join(workspace, "missing"))
+	input.DryRun = false
+	requireTransfer(t, transferJob(t, node, input), "written")
+	assertTransferContent(t, workspace, "missing/new.txt", "new")
+	requireTransferFailure(t, transferJob(t, node, protocol.TransferRequest{
+		TargetDir: "missing-patch",
+		DryRun:    true,
+		Patch:     "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n",
+	}), "target_dir")
+	assertTransferMissing(t, filepath.Join(workspace, "missing-patch"))
 
+	input.DryRun = true
 	input.TargetDir = "."
 	input.Files = append(input.Files, protocol.TransferFile{Path: "regular", Delete: true}, sendFile("dir/child", "existing"))
 	job := transferJob(t, node, input)

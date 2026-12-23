@@ -17,28 +17,87 @@ type healthBucket struct {
 
 // Keep dashboard polling proportional to active work after the first aggregation.
 // Compute outside the lock and discard a stale cache write if a job finished meanwhile.
-func (s *JobStore) healthSnapshot() ([]protocol.JobRecord, []protocol.HealthRow) {
+func (s *JobStore) healthSnapshot(nodeAliases map[string]string) ([]protocol.JobRecord, []protocol.HealthRow) {
+	aliasKey := formatAliasKey(nodeAliases)
 	s.mu.RLock()
-	rev, rows := s.healthRevision, slices.Clone(s.healthCache)
+	rev, rows, cachedAlias := s.healthRevision, slices.Clone(s.healthCache), s.healthAliasKey
+	stale := rows == nil || cachedAlias != aliasKey
 	var active, terminal []protocol.JobRecord
 	for _, j := range s.jobs {
 		if !j.Terminal() {
 			active = append(active, j.JobRecord)
-		} else if rows == nil {
+		} else if stale {
 			terminal = append(terminal, j.JobRecord)
 		}
 	}
 	s.mu.RUnlock()
 	slices.SortFunc(active, compareJobs)
-	if len(terminal) > 0 {
-		rows = healthRows(terminal)
+	if stale {
+		rows = healthRowsWithAliases(terminal, nodeAliases)
 		s.mu.Lock()
 		if rev == s.healthRevision {
 			s.healthCache = slices.Clone(rows)
+			s.healthAliasKey = aliasKey
 		}
 		s.mu.Unlock()
 	}
 	return active, rows
+}
+
+func formatAliasKey(aliases map[string]string) string {
+	if len(aliases) == 0 {
+		return ""
+	}
+	pairs := make([]string, 0, len(aliases))
+	for k, v := range aliases {
+		pairs = append(pairs, k+"="+v)
+	}
+	slices.Sort(pairs)
+	return strings.Join(pairs, ";")
+}
+
+func nodeAliasesLocked(nodes map[string]protocol.NodeInfo) map[string]string {
+	groups := map[physicalKey][]protocol.NodeInfo{}
+	for _, n := range nodes {
+		if key, ok := registrationKey(n); ok {
+			groups[key] = append(groups[key], n)
+		}
+	}
+	var aliases map[string]string
+	for _, group := range groups {
+		if len(group) < 2 {
+			continue
+		}
+		slices.SortFunc(group, func(a, b protocol.NodeInfo) int {
+			if a.Online != b.Online {
+				if a.Online {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.NodeID, b.NodeID)
+		})
+		canonical := group[0].NodeID
+		for _, n := range group[1:] {
+			if aliases == nil {
+				aliases = map[string]string{}
+			}
+			aliases[n.NodeID] = canonical
+		}
+	}
+	return aliases
+}
+
+func projectName(job protocol.JobRecord) string {
+	if name := workspaceName(job.Request.Dir); name != "" && name != "." && name != "/" && !strings.EqualFold(name, "workspace") {
+		return name
+	}
+	if job.Session != nil && job.Session.Workspace != "" {
+		if name := workspaceName(job.Session.Workspace); name != "" && name != "." && name != "/" {
+			return name
+		}
+	}
+	return ""
 }
 
 func taskTool(j protocol.JobRecord) string {
@@ -57,8 +116,12 @@ func taskTool(j protocol.JobRecord) string {
 	return j.Request.Kind
 }
 
-// Only report retained terminal tasks. Never group by command text, arguments or absolute paths.
 func healthRows(jobs []protocol.JobRecord) []protocol.HealthRow {
+	return healthRowsWithAliases(jobs, nil)
+}
+
+// Only report retained terminal tasks. Never group by command text, arguments or absolute paths.
+func healthRowsWithAliases(jobs []protocol.JobRecord, nodeAliases map[string]string) []protocol.HealthRow {
 	buckets := map[[2]string]*healthBucket{}
 	for _, job := range jobs {
 		if !job.Terminal() {
@@ -68,11 +131,12 @@ func healthRows(jobs []protocol.JobRecord) []protocol.HealthRow {
 			job.Steps = slices.Clone(job.Steps)
 			job.NormalizeOutcome()
 		}
-		project := workspaceName(job.Request.Dir)
-		if job.Session != nil && job.Session.Workspace != "" {
-			project = workspaceName(job.Session.Workspace)
+		project := projectName(job)
+		nodeID := job.NodeID
+		if canonical, ok := nodeAliases[nodeID]; ok && canonical != "" {
+			nodeID = canonical
 		}
-		for _, key := range [][2]string{{"all", "全部"}, {"node", job.NodeID}, {"tool", taskTool(job)}, {"project", project}} {
+		for _, key := range [][2]string{{"all", "全部"}, {"node", nodeID}, {"tool", taskTool(job)}, {"project", project}} {
 			key[1] = cmp.Or(protocol.CleanSessionText(logclean.Redact(key[1]), 80), "未标注")
 			b := buckets[key]
 			if b == nil {
