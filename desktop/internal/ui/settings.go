@@ -57,7 +57,7 @@ func newSettingsForm(snap state.AppSnapshot) settingsForm {
 		name:  cfg.NodeName, workspace: cfg.WorkspaceRoot, codex: cfg.CodexBin, codexArgs: strings.Join(cfg.CodexArgs, "\n"),
 		concurrency: strconv.Itoa(cfg.MaxConcurrentJobs), cpu: strconv.FormatFloat(cfg.WorkstationMaxCPU, 'f', -1, 64),
 		memory: strconv.FormatUint(cfg.WorkstationMinFreeMemMB, 10),
-		agent:  "claude", agents: make(map[string]*agentSettingsForm),
+		agent:  "codex", agents: make(map[string]*agentSettingsForm),
 		offload:        cfg.Offload.Effective(),
 		remoteRevision: snap.RuntimeConfigRevision,
 		remoteBase:     cfg,
@@ -74,10 +74,10 @@ func newSettingsForm(snap state.AppSnapshot) settingsForm {
 func (form *settingsForm) agentSettings(c *native.Context, snap state.AppSnapshot) {
 	subheading(c, "多 Agent 配置")
 	choices := make([]choice, 0, len(builtinAgentNames)+len(snap.Settings.Agents))
+	choices = append(choices, choice{"codex", "codex"})
 	for _, name := range builtinAgentNames[1:] {
 		choices = append(choices, choice{name, name})
 	}
-	choices = append(choices, choice{"codex", "codex"})
 	for _, name := range slices.Sorted(maps.Keys(snap.Settings.Agents)) {
 		if !slices.Contains(builtinAgentNames, name) {
 			choices = append(choices, choice{name, name})
@@ -209,20 +209,31 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 			}
 		})
 		native.Collapsible(c, "高级连接设置", &form.tlsAdvanced, func() {
-			a.tlsCAField(c, &form.tlsCA, snap.Busy, func() bool {
-				return a.page == settingsPage && !a.editingRole
+			native.Column(c).FillWidth().Gap(theme.Space2).Padding(theme.Space2, 0).Children(func() {
+				if snap.HubPin != "" {
+					insetRow(c.Key("settings-hub-pin")).Padding(theme.Space2, theme.Space3).Children(func() {
+						muted(c, "主机指纹").FontSize(12).Shrink(0)
+						muted(c, snap.HubPin[:min(len(snap.HubPin), 16)]+"…").Font(theme.Mono).FontSize(12).Grow(1).MinWidth(0).Selectable()
+						if a.copyAction(c, "settings-hub-pin", "复制指纹", false) {
+							a.copyText(c, "settings-hub-pin", snap.HubPin, "已复制主机指纹")
+						}
+					})
+				}
+				a.tlsCAField(c, &form.tlsCA, snap.Busy, func() bool {
+					return a.page == settingsPage && !a.editingRole
+				})
+				if secondary(c, "保存 TLS CA 证书设置", snap.Busy || strings.TrimSpace(form.tlsCA) == snap.TLSCA) {
+					save := func() {
+						form.tlsSaving = true
+						a.store.SaveTLSCA(form.tlsCA)
+					}
+					if snap.Runtime.WorkerRunning || snap.Runtime.HubRunning && !snap.Runtime.ExternalHub {
+						a.confirm("更新 TLS CA 证书", "保存后会重启本机服务，正在执行的本机任务将被取消。", "保存并重启", save)
+					} else {
+						save()
+					}
+				}
 			})
-			if secondary(c, "保存 TLS CA 证书设置", snap.Busy || strings.TrimSpace(form.tlsCA) == snap.TLSCA) {
-				save := func() {
-					form.tlsSaving = true
-					a.store.SaveTLSCA(form.tlsCA)
-				}
-				if snap.Runtime.WorkerRunning || snap.Runtime.HubRunning && !snap.Runtime.ExternalHub {
-					a.confirm("更新 TLS CA 证书", "保存后会重启本机服务，正在执行的本机任务将被取消。", "保存并重启", save)
-				} else {
-					save()
-				}
-			}
 		})
 		colors := good
 		if snap.HubTest.Error {
@@ -269,26 +280,33 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 					})
 				})
 				muted(c, "工作站的 CPU 和内存填 0 时分别使用 55% 和 4096 MB。")
-				formText(c, "Codex 可执行文件", &form.codex, snap.Busy)
-				formArea(c, "Codex 默认参数（每行一项）", &form.codexArgs, 88, snap.Busy)
 				native.Box(c).FillWidth().Height(1).Background(paletteOf(c).Line)
 				form.agentSettings(c.Key("agent-settings"), snap)
 			})
 		})
 		banner(c, form.error, bad)
-	})
-	native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
-		if form.saving {
-			busyLine(c, "正在保存执行设置…")
-		}
-		if primary(c, "保存执行设置", snap.Busy) {
-			a.saveSettings(snap)
-		}
-		if secondary(c, "导出诊断信息", a.picking) {
-			a.saveFileWith("导出诊断信息", "banyan-diagnostics.json", "诊断信息已保存", a.store.ExportDiagnostics)
-		}
+		native.Box(c).FillWidth().Height(1).Background(paletteOf(c).Line)
+		native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
+			if form.saving {
+				busyLine(c, "正在保存执行设置…")
+			}
+			if primary(c, "保存执行设置", snap.Busy) {
+				a.saveSettings(snap)
+			}
+		})
 	})
 	a.offloadSettings(c, snap.Busy)
+	card(c.Key("diagnostics-settings")).FillWidth().Children(func() {
+		native.Row(c).FillWidth().Gap(theme.Space3).Wrap().AlignItems(native.Center).Children(func() {
+			native.Column(c).Grow(1).MinWidth(200).Gap(theme.Space1).Children(func() {
+				subheading(c, "诊断与支持")
+				muted(c, "导出脱敏后的环境状态、连接信息与近期日志，便于排查问题。")
+			})
+			if secondary(c, "导出诊断信息", a.picking) {
+				a.saveFileWith("导出诊断信息", "banyan-diagnostics.json", "诊断信息已保存", a.store.ExportDiagnostics)
+			}
+		})
+	})
 }
 
 func (a *App) updateSettings(c *native.Context, snap state.AppSnapshot) {
@@ -401,7 +419,14 @@ func (a *App) offloadSettings(c *native.Context, busy bool) {
 			offload.Mode = modes[selected]
 			c.Invalidate()
 		}
-		muted(c, "选择按任务类型分流、优先使用副机，或由你手动派发。")
+		offloadDesc := "按任务类型自动分流，重构建、容器与自动化优先交给副机。"
+		switch offload.Mode {
+		case config.OffloadAggressive:
+			offloadDesc = "只要有在线副机可用，优先将任务分发至副机执行。"
+		case config.OffloadManual:
+			offloadDesc = "不自动分流，全部任务由你或 AI 客户端显式指定设备。"
+		}
+		muted(c, offloadDesc)
 		preferenceSwitch(c.Key("offload-sync"), "同步分流规则到已接入的 AI 客户端",
 			"关闭同步或选择仅手动时，会清理客户端中的受管规则。", offload.SyncClientRules, busy)
 		native.Collapsible(c, "自定义分流规则", &form.offloadAdvanced, func() {
@@ -459,8 +484,7 @@ func (a *App) themePreference(c *native.Context, mode host.ThemeMode) {
 
 func preferenceSwitch(c *native.Context, label, description string, value *bool, disabled bool) bool {
 	changed := false
-	native.Row(c).FillWidth().Gap(theme.Space3).AlignItems(native.Center).Padding(theme.Space2, theme.Space3).
-		Background(paletteOf(c).SurfaceHover).Radius(theme.Control).Children(func() {
+	insetRow(c).Padding(theme.Space2, theme.Space3).Children(func() {
 		native.Column(c).Grow(1).MinWidth(0).Children(func() {
 			text(c, label).FontWeight(550)
 			muted(c, description)

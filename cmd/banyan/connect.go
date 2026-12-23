@@ -28,8 +28,6 @@ func runBridge(ctx context.Context, f *flag.FlagSet, args []string) error {
 	key := f.String("tls-key", "", "TLS private key")
 	cache := f.String("cert-cache", ".banyan/bridge-certs", "ACME certificate cache")
 	pins := f.String("allow-hub", "", "comma separated list of Hub fingerprints")
-	mobile := f.String("mobile-listen", "", "optional phone TLS passthrough listen address")
-	mobilePin := f.String("mobile-hub", "", "allowlisted Hub fingerprint for mobile passthrough")
 	maxConn := f.Int("max-connections", 512, "maximum inbound connections")
 	perIP := f.Int("per-ip", 64, "connections per address")
 	perHub := f.Int("per-hub", 32, "concurrent clients per Hub")
@@ -63,25 +61,6 @@ func runBridge(ctx context.Context, f *flag.FlagSet, args []string) error {
 		return err
 	}
 	fmt.Fprintln(os.Stderr, "bridge listening on", ln.Addr())
-	if *mobile != "" || *mobilePin != "" {
-		if *mobile == "" || !bridge.ValidPin(*mobilePin) {
-			ln.Close()
-			return errors.New("--mobile-listen and --mobile-hub must be used together")
-		}
-		second, err := net.Listen("tcp", *mobile)
-		if err != nil {
-			ln.Close()
-			return err
-		}
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		result := make(chan error, 2)
-		go func() { result <- relay.Serve(ctx, ln, tc) }()
-		go func() { result <- relay.ServeMobile(ctx, second, *mobilePin) }()
-		first := <-result
-		cancel()
-		return errors.Join(first, <-result)
-	}
 	return relay.Serve(ctx, ln, tc)
 }
 
@@ -149,7 +128,6 @@ func runAccess(ctx context.Context, name string, args []string) error {
 		return json.NewEncoder(os.Stdout).Encode(data)
 	}
 	scope := f.String("scope", "", "worker, viewer, operator or admin")
-	mobile := f.Bool("mobile", false, "create a phone link (default viewer)")
 	target := f.String("target", "", "operator target node ID or *")
 	address := f.String("direct", "", "direct Hub URL for the joining device")
 	ttl := f.Int("ttl", 180, "invitation lifetime in seconds")
@@ -157,7 +135,7 @@ func runAccess(ctx context.Context, name string, args []string) error {
 	if err := parseFlags(f, args); err != nil {
 		return err
 	}
-	data, err := cmd.call(ctx, adminRequest{method: http.MethodPost, path: "api/invites", input: map[string]any{"scope": *scope, "target": *target, "hub": *address, "ttl_sec": *ttl, "mobile": *mobile}})
+	data, err := cmd.call(ctx, adminRequest{method: http.MethodPost, path: "api/invites", input: map[string]any{"scope": *scope, "target": *target, "hub": *address, "ttl_sec": *ttl}})
 	if err != nil {
 		return err
 	}

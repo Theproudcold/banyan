@@ -54,7 +54,7 @@ type tasksView struct {
 }
 
 var quickTaskStatuses = []choice{
-	{"", "全部"}, {protocol.Running, "运行中"}, {protocol.Succeeded, "已完成"}, {protocol.Failed, "失败"},
+	{"", "全部"}, {protocol.Running, "运行中"}, {protocol.Succeeded, "已完成"}, {protocol.Failed, "异常"},
 }
 
 var sessionExtraStatuses = []choice{{protocol.Cancelling, "取消中"}, {protocol.Cancelled, "已取消"}}
@@ -254,19 +254,27 @@ func (a *App) jobList(c *native.Context, snap state.AppSnapshot, scroll bool) {
 	}
 	taskListRows(c, snap.JobFilter, scroll, func() {
 		if len(jobs) == 0 {
-			if snap.Connection == state.Connecting {
+			switch {
+			case snap.Connection == state.Connecting:
 				busyLine(c, "正在连接主机…")
-			} else if len(snap.Jobs) == 0 && snap.JobsTotal > snap.JobsOffset && snap.JobsError == "" && snap.Connection == state.Connected {
+			case len(snap.Jobs) == 0 && snap.JobsTotal > snap.JobsOffset && snap.JobsError == "" && snap.Connection == state.Connected:
 				busyLine(c, "正在读取任务列表…")
-			} else {
-				muted(c, "没有符合条件的任务").Padding(theme.Space2)
+			case strings.TrimSpace(a.tasks.query) != "" || snap.JobFilter.NodeID != "" || snap.JobFilter.Status != "":
+				emptyState(c, iconSearch, "没有符合条件的任务", "试试其他关键词或调整筛选条件", "清除筛选", func() {
+					a.tasks.query = ""
+					a.tasks.narrowDetail = false
+					a.store.FilterJobs("", "")
+					c.Invalidate()
+				})
+			default:
+				emptyState(c, iconTask, "还没有任务记录", "点击「新建任务」派发第一项任务", "", nil)
 			}
 			return
 		}
 		var entries []native.Element
 		focus := -1
 		for i, job := range jobs {
-			label, colors := jobStatus(job.Status)
+			label, colors := jobOutcome(job.Status, job.FailureKind, job.ExitCode)
 			title := jobListTitle(job)
 			selected := job.ID == snap.SelectedJobID
 			entry := taskListEntry(c.Key(job.ID), title+"，"+label, selected)
@@ -342,13 +350,13 @@ func (a *App) jobDetail(c *native.Context, snap state.AppSnapshot) {
 		banner(c, snap.SelectedJobError, caution)
 		if job == nil {
 			if snap.SelectedJobID == "" {
-				muted(c, "选择一项任务查看详情")
+				emptyState(c, iconTask, "选择一项任务", "查看执行摘要、变更 Diff、日志与截图", "", nil)
 			} else if snap.SelectedJobError == "" {
 				busyLine(c, "正在读取任务…")
 			}
 			return
 		}
-		label, colors := jobStatus(job.Status)
+		label, colors := jobOutcome(job.Status, job.FailureKind, job.ExitCode)
 		native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
 			title := jobTitle(job.Request.Kind, job.Request.Command)
 			if job.Request.Kind == protocol.RemoteAgent {
@@ -401,19 +409,46 @@ func (a *App) jobDetail(c *native.Context, snap state.AppSnapshot) {
 }
 
 func (a *App) jobSummary(c *native.Context, job protocol.JobRecord) {
-	label, _ := jobStatus(job.Status)
-	start, duration, exit := "—", "—", "—"
+	resultLabel, _ := jobOutcome(job.Status, job.FailureKind, job.ExitCode)
+	kind := job.NormalizedFailureKind()
+	if job.Status == protocol.Failed {
+		switch kind {
+		case protocol.FailureTransport:
+			resultLabel = "未收到结果"
+		case protocol.FailureExitCode:
+			resultLabel = fmt.Sprintf("非 0 退出（退出码 %d）", job.ExitCode)
+		}
+	}
+	start, duration := "—", "—"
 	if !job.StartedAt.IsZero() {
 		start = job.StartedAt.Local().Format("2006-01-02 15:04:05")
 	}
 	if job.Terminal() {
 		duration = (time.Duration(job.DurationMS) * time.Millisecond).String()
-		exit = strconv.Itoa(job.ExitCode)
 	} else if !job.StartedAt.IsZero() {
 		duration = time.Since(job.StartedAt).Round(time.Second).String()
 	}
 	muted(c, "任务编号  "+job.JobID).Font(theme.Mono).Selectable()
-	metaStrip(c, metaField{"状态", label}, metaField{"开始时间", start}, metaField{"耗时", duration}, metaField{"退出码", exit})
+	fields := []metaField{
+		{"传输回执", jobDeliverySummary(job)},
+		{"执行结果", resultLabel},
+		{"开始时间", start},
+		{"耗时", duration},
+	}
+	if job.Terminal() && job.ExitCode >= 0 {
+		fields = append(fields, metaField{"退出码", strconv.Itoa(job.ExitCode)})
+	}
+	metaStrip(c, fields...)
+	switch kind {
+	case protocol.FailureTransport:
+		muted(c, "Banyan 通道或节点连接中断，未收到任务回执，请先检查桥接中继与设备在线状态。")
+	case protocol.FailureTimeout:
+		muted(c, "任务已送达并正常回传，但远端执行超出时限被终止。")
+	case protocol.FailureExecError:
+		muted(c, "任务已送达并收到回执，但远端环境或启动前检查未通过。")
+	case protocol.FailureExitCode:
+		muted(c, "任务已送达并回传结果，目标进程返回非 0 退出码。")
+	}
 	if job.Terminal() {
 		muted(c, fmt.Sprintf("输出 %s · 返回 %s · 节省 %s", bytesLabel(job.RawBytes), bytesLabel(job.ReturnedBytes), bytesLabel(job.SavedBytes)))
 	}
@@ -429,8 +464,12 @@ func (a *App) jobSummary(c *native.Context, job protocol.JobRecord) {
 	}
 	if len(job.ErrorHighlights) > 0 {
 		subheading(c, "错误")
+		highlightTone := bad
+		if kind != protocol.FailureTransport {
+			highlightTone = caution
+		}
 		for _, line := range job.ErrorHighlights {
-			banner(c, line, bad)
+			banner(c, line, highlightTone)
 		}
 	}
 	a.jobOutput(c, job)
@@ -439,14 +478,22 @@ func (a *App) jobSummary(c *native.Context, job protocol.JobRecord) {
 func jobSteps(c *native.Context, job protocol.JobRecord) {
 	if len(job.Steps) > 0 {
 		subheading(c, "步骤")
-		for i, step := range job.Steps {
-			native.Row(c.Key(i)).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
-				text(c, step.Name).Grow(1)
-				label, colors := jobStatus(step.Status)
-				statusDot(c, label, colors)
-				muted(c, fmt.Sprintf("退出码 %d", step.ExitCode))
-			})
-		}
+		native.Column(c).FillWidth().Gap(theme.Space1).Children(func() {
+			for i, step := range job.Steps {
+				insetRow(c.Key(i)).Wrap().Padding(theme.Space2, theme.Space3).Children(func() {
+					text(c, step.Name).Grow(1).MinWidth(0)
+					stepKind := ""
+					if step.Status == protocol.Failed && step.ExitCode <= 0 {
+						stepKind = protocol.FailureExecError
+					}
+					label, colors := jobOutcome(step.Status, stepKind, step.ExitCode)
+					statusDot(c, label, colors)
+					if step.ExitCode >= 0 {
+						muted(c, fmt.Sprintf("退出码 %d", step.ExitCode)).Font(theme.Mono).FontSize(12)
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -564,13 +611,30 @@ func (a *App) jobLog(c *native.Context, snap state.AppSnapshot, job protocol.Job
 		query = primary(c, "查询", page.Busy) || query
 		reset = secondary(c, "重置", page.Busy)
 	})
-	native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
+	native.Row(c).FillWidth().Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
 		muted(c, "起始行")
 		native.TextInput(c.Key("log-offset"), &view.logOffset).Width(64).MinHeight(32).Label("起始行").Disabled(page.Busy)
 		muted(c, "行数")
 		native.TextInput(c.Key("log-limit"), &view.logLimit).Width(58).MinHeight(32).Label("行数").Disabled(page.Busy)
 		if !page.Busy && page.Error == "" {
 			muted(c, fmt.Sprintf("共 %d 行", page.Total))
+		}
+		native.Box(c).Grow(1).MinWidth(0)
+		pageTo := func(offset int) {
+			view.logOffset = strconv.Itoa(offset)
+			view.logError = ""
+			a.store.LoadLogArtifact(job.NodeID, job.ArtifactID, offset, page.Limit, page.Grep)
+		}
+		if secondary(c, "上一页", page.Busy || page.Offset <= 1 || page.Grep != "" && len(view.logHistory) == 0) {
+			offset := max(1, page.Offset-page.Limit)
+			if n := len(view.logHistory); n > 0 {
+				offset, view.logHistory = view.logHistory[n-1], view.logHistory[:n-1]
+			}
+			pageTo(offset)
+		}
+		if secondary(c, "下一页", page.Busy || page.NextOffset == 0) {
+			view.logHistory = append(view.logHistory, page.Offset)
+			pageTo(page.NextOffset)
 		}
 	})
 	if reset {
@@ -600,24 +664,6 @@ func (a *App) jobLog(c *native.Context, snap state.AppSnapshot, job protocol.Job
 	}
 	banner(c, view.logError, caution)
 	banner(c, page.Error, caution)
-	native.Row(c).Gap(theme.Space2).Wrap().Children(func() {
-		pageTo := func(offset int) {
-			view.logOffset = strconv.Itoa(offset)
-			view.logError = ""
-			a.store.LoadLogArtifact(job.NodeID, job.ArtifactID, offset, page.Limit, page.Grep)
-		}
-		if secondary(c, "上一页", page.Busy || page.Offset <= 1 || page.Grep != "" && len(view.logHistory) == 0) {
-			offset := max(1, page.Offset-page.Limit)
-			if n := len(view.logHistory); n > 0 {
-				offset, view.logHistory = view.logHistory[n-1], view.logHistory[:n-1]
-			}
-			pageTo(offset)
-		}
-		if secondary(c, "下一页", page.Busy || page.NextOffset == 0) {
-			view.logHistory = append(view.logHistory, page.Offset)
-			pageTo(page.NextOffset)
-		}
-	})
 	switch {
 	case page.Busy:
 		busyLine(c, "正在读取日志…")

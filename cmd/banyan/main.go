@@ -111,7 +111,8 @@ func run(ctx context.Context, args []string) error {
 		out := flags.String("out", defaultConfig, "path for the new configuration")
 		address := flags.String("hub-url", "", "hub URL")
 		token := flags.String("token", "", "shared bearer token (generated if omitted)")
-		nodeID := flags.String("node-id", "", "unique worker ID (defaults to hostname)")
+		pairCode := flags.String("pair-code", "", "one-time worker pairing code (requires --hub-url)")
+		nodeID := flags.String("node-id", "", "unique worker ID (random by default, specify the ID for a bound token)")
 		nodeName := flags.String("node-name", "", "worker display name (defaults to hostname)")
 		tlsCA := flags.String("tls-ca", "", "custom TLS CA PEM path")
 		var plugins []string
@@ -143,16 +144,27 @@ func run(ctx context.Context, args []string) error {
 			cfg.NodeName = *nodeName
 		}
 		cfg.TLSCA = *tlsCA
+		if *pairCode != "" {
+			if *address == "" || *token != "" || *nodeID != "" {
+				return errors.New("--pair-code requires --hub-url and cannot be combined with --token or --node-id")
+			}
+			if _, err := os.Lstat(*out); !errors.Is(err, os.ErrNotExist) {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("%s: %w", *out, os.ErrExist)
+			}
+			if _, err := bridge.PairWorker(ctx, &cfg, *pairCode, "", ""); err != nil {
+				return err
+			}
+		}
 		if err := cfg.SaveNew(*out); err != nil {
 			return err
 		}
 		fmt.Fprintln(os.Stdout, "Wrote", *out)
 		return nil
 	case "hub":
-		mobileCert := flags.String("mobile-cert", "", "mobile TLS certificate chain")
-		mobileKey := flags.String("mobile-key", "", "mobile TLS private key")
 		regions := flags.String("regions", "", "comma-separated name[@priority]=host:port relay regions")
-		mobileURL := flags.String("mobile-url", "", "HTTPS origin for mobile control")
 		relay := flags.String("bridge", "", "outbound Bridge address (host:port)")
 		relayCA := flags.String("bridge-ca", "", "private relay CA PEM path")
 		path := flags.String("config", defaultConfig, "configuration path")
@@ -183,8 +195,6 @@ func run(ctx context.Context, args []string) error {
 			}
 			cfg.BridgeAddr = *relay
 		}
-		cfg.MobileURL = cmp.Or(*mobileURL, cfg.MobileURL)
-		cfg.MobileCert, cfg.MobileKey = cmp.Or(*mobileCert, cfg.MobileCert), cmp.Or(*mobileKey, cfg.MobileKey)
 		cfg.BridgeCA = cmp.Or(*relayCA, cfg.BridgeCA)
 		return runHub(ctx, cfg, *path)
 	case "worker", "status", "mcp":

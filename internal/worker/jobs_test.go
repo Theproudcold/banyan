@@ -139,6 +139,66 @@ func TestRemoteAgentJob(t *testing.T) {
 	}
 }
 
+func TestCommandTimeoutAndNonZeroExitClassification(t *testing.T) {
+	cfg := integrationConfig(t)
+	node, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(node.plugins.Close)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("timeout", func(t *testing.T) {
+		id := fmt.Sprintf("%032x", 101)
+		node.start(t.Context(), protocol.JobRequest{
+			JobID: id, Kind: protocol.Command, Command: exe,
+			Args:       []string{"-test.run=^TestWorkerExitCodeHelper$"},
+			Env:        map[string]string{"BANYAN_TEST_EXIT_MODE": "sleep"},
+			TimeoutSec: 1,
+		})
+		node.jobs.Wait()
+		result := node.pending[id]
+		if result.Status != protocol.Failed || result.ExitCode != -1 || result.FailureKind != protocol.FailureTimeout || result.TransportFailed() || result.ExitedNonZero() {
+			t.Fatalf("timeout result = %+v, want Failed/FailureTimeout with ExitCode -1", result)
+		}
+	})
+	t.Run("non-zero", func(t *testing.T) {
+		id := fmt.Sprintf("%032x", 102)
+		node.start(t.Context(), protocol.JobRequest{
+			JobID: id, Kind: protocol.Command, Command: exe,
+			Args: []string{"-test.run=^TestWorkerExitCodeHelper$"},
+			Env:  map[string]string{"BANYAN_TEST_EXIT_MODE": "exit3"},
+		})
+		node.jobs.Wait()
+		result := node.pending[id]
+		if result.Status != protocol.Failed || result.ExitCode != 3 || result.FailureKind != protocol.FailureExitCode || !result.ExitedNonZero() || result.TransportFailed() {
+			t.Fatalf("non-zero result = %+v, want Failed/FailureExitCode with ExitCode 3", result)
+		}
+	})
+	t.Run("exec-error", func(t *testing.T) {
+		id := fmt.Sprintf("%032x", 103)
+		node.start(t.Context(), protocol.JobRequest{
+			JobID: id, Kind: protocol.Command, Command: "banyan-nonexistent-binary-xyz-12345",
+		})
+		node.jobs.Wait()
+		result := node.pending[id]
+		if result.Status != protocol.Failed || result.ExitCode != -1 || result.FailureKind != protocol.FailureExecError || result.TransportFailed() || result.ExitedNonZero() {
+			t.Fatalf("exec-error result = %+v, want Failed/FailureExecError with ExitCode -1", result)
+		}
+	})
+}
+
+func TestWorkerExitCodeHelper(t *testing.T) {
+	switch os.Getenv("BANYAN_TEST_EXIT_MODE") {
+	case "sleep":
+		time.Sleep(10 * time.Second)
+	case "exit3":
+		os.Exit(3)
+	}
+}
+
 func TestRemoteAgentProcess(t *testing.T) {
 	if os.Getenv("BANYAN_REMOTE_AGENT_FIXTURE") != "configured" {
 		return

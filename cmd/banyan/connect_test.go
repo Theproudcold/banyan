@@ -90,21 +90,8 @@ func TestBridgeCLIProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	pin := strings.TrimSpace(string(run("identity", "--config", file("hub.json"))))
-	phone := addr()
-	start(cfg.BridgeAddr, "bridge", "--listen", cfg.BridgeAddr, "--allow-hub", pin, "--tls-cert", file("ca.pem"), "--tls-key", file("key.pem"), "--mobile-listen", phone, "--mobile-hub", pin)
-	start(cfg.ListenAddr, "hub", "--config", file("hub.json"), "--regions", "near="+cfg.BridgeAddr, "--mobile-url", "https://"+phone, "--mobile-cert", file("ca.pem"), "--mobile-key", file("key.pem"))
-	link := strings.TrimSpace(string(run("invite", "--mobile", "--config", file("hub.json"))))
-	if !strings.HasPrefix(link, "https://"+phone+"/mobile/#join=") {
-		t.Fatal("wrong mobile invite")
-	}
-	response, err := client.Get("https://" + phone + "/mobile/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if response.StatusCode != 200 {
-		t.Fatalf("mobile endpoint: %d", response.StatusCode)
-	}
+	start(cfg.BridgeAddr, "bridge", "--listen", cfg.BridgeAddr, "--allow-hub", pin, "--tls-cert", file("ca.pem"), "--tls-key", file("key.pem"))
+	start(cfg.ListenAddr, "hub", "--config", file("hub.json"), "--regions", "near="+cfg.BridgeAddr)
 	run("invite", "--config", file("hub.json"), "--direct", "http://127.0.0.1:1", "--qr", file("invite.png"))
 	run("join", "--out", file("worker.json"), "--qr", file("invite.png"), "--bridge-ca", file("ca.pem"))
 	start("", "worker", "--config", file("worker.json"))

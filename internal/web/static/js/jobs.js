@@ -12,18 +12,44 @@
   };
   const pendingCancels = new Set();
   const knownStreams = new Set();
-  let workflowDetail;
-  let workflowOpener;
   let jobs = [];
   let totalJobs = 0;
   let statusFilter = 'all';
   let detail;
   let lastJobID;
-  const workflowPath = '/api/workflows';
-  const workflowModes = new Map([['relay', '顺序接力 (relay)'], ['fanout', '并行对比 (fanout)']]);
   const jobActive = job => ['dispatched', 'running', 'cancelling'].includes(job.status);
   const jobFailed = job => ['failed', 'timed_out', 'rejected'].includes(job.status);
+  function jobFailureKind(job) {
+    if (['timed_out', 'rejected'].includes(job.status)) return 'transport';
+    if (job.status !== 'failed') return '';
+    if (job.failure_kind) return job.failure_kind;
+    return Number(job.exit_code) > 0 ? 'exit_code' : 'transport';
+  }
+  const jobExitedNonZero = job => jobFailureKind(job) === 'exit_code';
+  const jobDeliveryFailed = job => jobFailureKind(job) === 'transport';
   const stateName = name => Object.hasOwn(stateNames, name) ? stateNames[name] : '未知状态';
+  function jobStatusLabel(job) {
+    switch (jobFailureKind(job)) {
+      case 'transport': return '链路中断';
+      case 'timeout': return '执行超时';
+      case 'exec_error': return '远端无法启动';
+      case 'exit_code': return '退出码 ' + job.exit_code;
+      default: return stateName(job.status);
+    }
+  }
+  function deliveryLinkText(job) {
+    const names = {lan: '局域网直连', direct: '直连', bridge: '加密中继', ssh: 'SSH 穿透'};
+    const label = names[job.delivery_path] || job.delivery_path || '';
+    if (!label) return '';
+    return job.delivery_path === 'bridge' && job.delivery_region ? label + ' · ' + job.delivery_region : label;
+  }
+  function deliverySummaryText(job) {
+    const base = job.status === 'dispatched' ? '已派发 · 等待设备确认' :
+      jobActive(job) ? '已送达 · 执行中' :
+      jobDeliveryFailed(job) ? '链路中断 · 未收到回执' : '已送达并回传';
+    const link = deliveryLinkText(job);
+    return link ? base + '（' + link + '）' : base;
+  }
   const kindName = kind => Object.hasOwn(kindNames, kind) ? kindNames[kind] : '任务';
   function jobTitle(job) {
     if (job.title || job.session?.title) return job.title || job.session.title;
@@ -37,13 +63,18 @@
   const artifactPath = (node, id) => '/api/artifacts/' + encodeURIComponent(node) + '/' + encodeURIComponent(id);
   function jobBadge(job) {
     const active = jobActive(job);
-    const tone = jobFailed(job) ? 'bad' : job.status === 'cancelling' ? 'warn' : active || job.status === 'succeeded' ? 'ok' : '';
-    return badge(stateName(job.status), tone, active, job.status === 'running');
+    const kind = jobFailureKind(job);
+    const tone = kind === 'transport' ? 'bad' : kind || job.status === 'cancelling' ? 'warn' : active || job.status === 'succeeded' ? 'ok' : '';
+    return badge(jobStatusLabel(job), tone, active, job.status === 'running');
   }
   function updateFilters() {
     const select = by('job-node-filter');
     const selected = select.value;
-    const options = new Map((status?.nodes || []).map(node => [node.node_id, node.name || node.node_id]));
+    const records = registrations();
+    const names = new Map();
+    for (const node of records) names.set(node.name, (names.get(node.name) || 0) + 1);
+    const options = new Map(records.map(node => [node.node_id,
+      node.name && names.get(node.name) > 1 ? node.name + ' · ' + node.node_id : node.name || node.node_id]));
     for (const job of jobs) if (job.node_id && !options.has(job.node_id)) options.set(job.node_id, job.node_id);
     if (selected && !options.has(selected)) options.set(selected, selected);
     const entries = [['', '全部设备'], ...options];
@@ -64,7 +95,6 @@
     by('node-detail').close();
     by('node-message').textContent = '';
     showSection(true);
-    selectJobView(false);
     statusFilter = running ? 'active' : 'all';
     by('job-search').value = '';
     by('job-node-filter').value = id;
@@ -321,15 +351,28 @@
     const summary = by('job-details');
     const fields = make('dl');
     const active = jobActive(job);
+    const kind = jobFailureKind(job);
+    const resultText = kind === 'transport' ? '未收到结果' :
+      kind === 'exit_code' ? '非 0 退出（退出码 ' + job.exit_code + '）' : jobStatusLabel(job);
+    const exitText = active ? undefined : (job.exit_code >= 0 ? job.exit_code : undefined);
     for (const [label, value] of [
-      ['设备', nodeName(job.node_id)], ['类型', kindName(job.request?.kind)], ['状态', stateName(job.status)],
-      ['退出码', active ? undefined : job.exit_code], ['耗时', active ? '—' : duration(job.duration_ms)],
+      ['设备', nodeName(job.node_id)], ['类型', kindName(job.request?.kind)],
+      ['传输回执', deliverySummaryText(job)], ['执行结果', resultText],
+      ['退出码', exitText], ['耗时', active ? '—' : duration(job.duration_ms)],
       ['日志节省', size(job.saved_bytes)], ['同步分支', job.sync?.branch || job.sync?.source_branch],
       ['提交版本', job.sync?.head]
     ]) {
       if (value !== undefined && value !== '') fields.append(make('dt', label), make('dd', value));
     }
     summary.replaceChildren(fields);
+    const notes = {
+      transport: 'Banyan 通道或节点连接中断，未收到任务回执，请先检查桥接中继与设备在线状态。',
+      timeout: '任务已送达并正常回传，但远端执行超出时限被终止。',
+      exec_error: '任务已送达并收到回执，但远端环境或启动前检查未通过。',
+      exit_code: '任务已送达并回传结果，目标进程返回非 0 退出码。'
+    };
+    if (notes[kind]) summary.append(make('p', notes[kind], 'panel-note muted'));
+    if (job.recovery_hint) summary.append(make('p', '建议：' + job.recovery_hint, 'panel-note'));
     function list(title, values, tag = 'ul', className) {
       if (!values?.length) return;
       const entries = make(tag, undefined, className);
@@ -337,9 +380,13 @@
       summary.append(make('h3', title), entries);
     }
     if (job.summary) summary.append(make('h3', '执行结果'), make('pre', job.summary));
-    list('执行步骤', job.steps?.map(step => step.name + ' · ' + stateName(step.status) +
-      (step.exit_code == null ? '' : ' · 退出码 ' + step.exit_code)), 'ol');
-    list('错误摘要', job.error_highlights, 'ul', 'error-list');
+    list('执行步骤', job.steps?.map(step => {
+      const stepLabel = jobStatusLabel(step.status === 'failed' && !(Number(step.exit_code) > 0)
+        ? {...step, failure_kind: 'exec_error'} : step);
+      return step.name + ' · ' + stepLabel +
+        (step.exit_code != null && step.exit_code >= 0 ? ' · 退出码 ' + step.exit_code : '');
+    }), 'ol');
+    list('错误摘要', job.error_highlights, 'ul', kind === 'transport' ? 'error-list' : 'warn-list');
     list('变更文件', job.changed_files);
   }
   function renderDiff(record) {
@@ -464,7 +511,7 @@
         } else if (event === 'status' || event === 'done') {
           finished = event === 'done';
           if (!finished && jobActive(payload)) knownStreams.add(id);
-          note.textContent = (finished ? '实时输出已结束 · ' : '任务状态 · ') + stateName(payload.status);
+          note.textContent = (finished ? '实时输出已结束 · ' : '任务状态 · ') + jobStatusLabel(payload);
           if (payload.job_id === id) {
             jobs = jobs.map(job => job.job_id === id ? payload : job);
             if (status) renderStatus();
@@ -649,102 +696,6 @@
     return recordLink('任务 ' + id, key, 'drawer', event => {
       const job = dashboardJobs().find(entry => entry.job_id === id) || {job_id: id, node_id: nodeID};
       void openJob(job, jobActive(job) ? 'live' : jobFailed(job) ? 'log' : 'summary', event.currentTarget);
-    });
-  }
-
-  function selectJobView(showWorkflows) {
-    if (detail?.docked && showWorkflows) closeDrawer();
-    by('job-box').hidden = showWorkflows;
-    by('job-count').hidden = showWorkflows;
-    by('workflow-box').hidden = !showWorkflows;
-    by('show-jobs').setAttribute('aria-pressed', !showWorkflows);
-    by('show-workflows').setAttribute('aria-pressed', showWorkflows);
-    if (showWorkflows) void loadWorkflows();
-    else stopPanelRead('workflow-list');
-  }
-  function loadWorkflows() {
-    return readPanel('workflow-list', signal => api(workflowPath, {signal}), records => {
-      renderPanelList(by('workflows'), records, workflowRow, '暂无工作流。');
-    }, by('workflow-list-error'));
-  }
-  function workflowRow(workflow, detail = false) {
-    const id = workflow.workflow_id;
-    const row = make('article', undefined, 'panel-record');
-    const labels = make('div', undefined, 'labels');
-    const overlaps = workflow.file_overlaps?.length || 0;
-    labels.append(badge(workflowModes.get(workflow.mode) || workflow.mode), jobBadge(workflow),
-      badge((workflow.stages?.length || 0) + ' 个阶段'), badge(overlaps + ' 个冲突文件', overlaps ? 'warn' : ''));
-    const title = detail ? make('p', id, 'job-id') :
-      recordLink(id, 'workflow:' + id, 'workflow-drawer', event => openWorkflow(id, event.currentTarget));
-    row.append(title, labels,
-      metaLine(workflow.repo_path || '仓库路径未记录', '更新于 ' + localTime(workflow.updated_at)));
-    return row;
-  }
-  function openWorkflow(id, opener) {
-    workflowDetail = id;
-    workflowOpener = {root: opener.closest('.record-list'), key: opener.dataset.focusKey};
-    by('workflow-error').textContent = '';
-    by('workflow-meta').replaceChildren(make('p', '正在加载工作流…', 'muted'));
-    by('workflow-stages').replaceChildren();
-    by('file-overlaps').replaceChildren();
-    by('workflow-overlaps').hidden = true;
-    workflowDrawer.showModal();
-    void loadWorkflow();
-  }
-  function loadWorkflow() {
-    const id = workflowDetail;
-    return readPanel('workflow-detail', signal => api(workflowPath + '/' + encodeURIComponent(id), {signal}),
-      renderWorkflow, by('workflow-error'));
-  }
-  function refreshWorkflows() {
-    if (!by('workflow-box').hidden) void loadWorkflows();
-    if (workflowDrawer.open) void loadWorkflow();
-  }
-  function renderWorkflow(workflow) {
-    const id = workflow.workflow_id;
-    const meta = workflowRow(workflow, true);
-    if (workflow.error) meta.append(make('p', workflow.error, 'notice'));
-    if (['pending', 'dispatched', 'queued', 'running'].includes(workflow.status)) {
-      const actions = make('div', undefined, 'actions');
-      actions.append(panelAction(workflowDrawer, '取消工作流', 'cancel-workflow:' + id,
-        () => void cancelWorkflow(id), 'danger'));
-      meta.append(actions);
-    }
-    const root = by('workflow-meta');
-    const focusKey = root.contains(document.activeElement) && document.activeElement.dataset.focusKey;
-    root.replaceChildren(meta);
-    findFocus(root, focusKey)?.focus({preventScroll: true});
-    const overlaps = workflow.file_overlaps || [];
-    by('workflow-overlaps').hidden = workflow.mode !== 'fanout' || !overlaps.length;
-    renderPanelList(by('file-overlaps'), overlaps, overlap => {
-      const row = make('article', undefined, 'panel-record attention');
-      row.append(make('p', overlap.path, 'mono'), metaLine(overlap.stages?.join(' / ')));
-      return row;
-    }, '暂无文件冲突。');
-    renderPanelList(by('workflow-stages'), workflow.stages, stage => {
-      const row = make('article', undefined, 'panel-record');
-      const heading = make('div', undefined, 'labels');
-      heading.append(make('h3', stage.name), jobBadge(stage));
-      row.append(heading, metaLine([stage.agent, stage.model].filter(Boolean).join(' / '), '设备 ' + nodeLabel(stage.node_id),
-        '耗时 ' + duration(stage.duration_ms), (stage.changed_files?.length || 0) + ' 个变更文件'));
-      if (stage.job_id) row.append(jobLink(stage.job_id, 'stage-job:' + stage.index, stage.node_id));
-      if (stage.summary) row.append(make('pre', stage.summary));
-      const errors = [stage.error, ...(stage.error_highlights || [])].filter(Boolean);
-      if (errors.length) row.append(make('pre', errors.join('\n'), 'bad'));
-      return row;
-    }, '暂无执行阶段。');
-  }
-  function cancelWorkflow(id) {
-    return runPanelAction(workflowDrawer, by('workflow-error'), async signal => {
-      const result = await api(workflowPath + '/' + encodeURIComponent(id) + '/cancel',
-        {method: 'POST', hubError: true, signal, timeout: 120_000});
-      if (signal.aborted) return;
-      if (workflowDrawer.open && workflowDetail === id) {
-        stopPanelRead('workflow-detail');
-        renderWorkflow(result);
-      }
-      if (!by('workflow-box').hidden) void loadWorkflows();
-      void refresh(true);
     });
   }
 

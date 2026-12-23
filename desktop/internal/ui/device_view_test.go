@@ -89,6 +89,52 @@ func TestDuplicateDeviceJobsKeepOwner(t *testing.T) {
 	}
 }
 
+func TestDeviceGroupingUsesVerifiedIdentity(t *testing.T) {
+	snap := duplicateDeviceFixture()
+	a, b := &snap.Nodes[0], &snap.Nodes[2]
+	a.DeviceFingerprint = strings.Repeat("a", 64)
+	if len(deviceGroups(snap)) != 3 {
+		t.Fatal("legacy registration merged with verified device")
+	}
+	b.DeviceFingerprint = strings.Repeat("b", 64)
+	if len(deviceGroups(snap)) != 3 {
+		t.Fatal("different keys merged by LAN address")
+	}
+	b.DeviceFingerprint, b.Name, b.RemoteAddr = a.DeviceFingerprint, "changed", "10.0.0.2"
+	if len(deviceGroups(snap)) != 2 {
+		t.Fatal("same device split after IP/name change")
+	}
+	b.HardwareChanged = true
+	if len(deviceGroups(snap)) != 3 {
+		t.Fatal("hardware warning hidden by device grouping")
+	}
+}
+
+func TestDeviceGroupFollowsHubPrimaryAndRetainsAlias(t *testing.T) {
+	snap := duplicateDeviceFixture()
+	a, b := &snap.Nodes[0], &snap.Nodes[2]
+	a.Group = state.RegistrationGroup{PrimaryID: a.ID, Revision: "v1", Confirmed: true}
+	b.Group.PrimaryID = a.ID
+	a.DeviceFingerprint, b.DeviceFingerprint = strings.Repeat("a", 64), strings.Repeat("b", 64)
+	a.Metrics.ActiveJobs = 1
+	b.Metrics.ActiveJobs = 2
+	entries := deviceEntries(snap)
+	if len(entries) != 2 || entries[1].node.ID != a.ID || entries[1].running != 3 {
+		t.Fatal("lost Hub grouping or active jobs")
+	}
+	if got := deviceChoices(snap, "自动", b.ID, true); len(got) != 3 || got[1].value != b.ID {
+		t.Fatal("explicit alias selection lost")
+	}
+	if got := deviceChoices(snap, "全部", "", false); len(got) != 4 {
+		t.Fatal("history missing registration")
+	}
+	store, _ := newUIStore(t)
+	app := New(store, nil, nil)
+	app.devices.inspected(b.ID)
+	tester := shellTester(app, snap, 1200, 850)
+	requireText(t, tester, "撤销手动合并")
+}
+
 func TestDeviceGroupingNeedsMatchingLANIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

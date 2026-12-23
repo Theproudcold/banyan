@@ -61,6 +61,28 @@ func (r *JobResult) NormalizeOutcome() {
 			r.FailureReason = "missing_tool"
 		}
 	}
+	if r.Status == Failed {
+		if r.FailureKind == "" {
+			switch r.FailureReason {
+			case "timeout", "navigation_timeout":
+				r.FailureKind = FailureTimeout
+			case "transport":
+				r.FailureKind = FailureTransport
+			case "dangling_stdio", "missing_tool", "plugin_error", "browser_cors",
+				"connection_refused", "stale_reference", "element_obscured",
+				"invalid_locator", "element_not_found":
+				r.FailureKind = FailureExecError
+			}
+		}
+		if r.FailureReason == "" {
+			switch r.FailureKind {
+			case FailureTimeout:
+				r.FailureReason = "timeout"
+			case FailureTransport:
+				r.FailureReason = "transport"
+			}
+		}
+	}
 	normalizeExit(r.Status, &r.ExitCode, &r.RawExitCode, &r.FailureReason)
 	for i := range r.Steps {
 		r.Steps[i].NormalizeOutcome()

@@ -39,7 +39,7 @@ func assembleDashboard() []byte {
 	var script strings.Builder
 	script.WriteString("(() => {\n")
 	// Core defines the shared scope. Boot binds events after all modules are initialized.
-	for _, module := range []string{"core", "nodes", "jobs", "ssh", "cluster", "workspace", "boot"} {
+	for _, module := range []string{"core", "nodes", "jobs", "cluster", "workspace", "boot"} {
 		source := read("static/js/" + module + ".js")
 		script.WriteString(source)
 		if !strings.HasSuffix(source, "\n") {

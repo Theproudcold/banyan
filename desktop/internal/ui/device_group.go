@@ -9,14 +9,25 @@ import (
 	"banyan/internal/protocol"
 )
 
-// Node IDs identify registrations, not machines. Only group registrations
-// when the Hub sees the same LAN address and a complete matching host profile.
+// Verified keys take precedence. Use the LAN heuristic only between legacy
+// registrations, never to merge a legacy or differently bound identity.
 type deviceKey struct {
+	primary        string
+	pin            string
 	addr           netip.Addr
 	name, os, arch string
 }
 
 func lanDeviceKey(n *state.Node) (deviceKey, bool) {
+	if n.Group.PrimaryID != "" {
+		return deviceKey{primary: n.Group.PrimaryID}, true
+	}
+	if n.HardwareChanged {
+		return deviceKey{}, false
+	}
+	if n.DeviceFingerprint != "" {
+		return deviceKey{pin: n.DeviceFingerprint}, true
+	}
 	if n.Network.Path != "" && n.Network.Path != "lan" {
 		return deviceKey{}, false
 	}
@@ -25,7 +36,7 @@ func lanDeviceKey(n *state.Node) (deviceKey, bool) {
 		return deviceKey{}, false
 	}
 	normalize := func(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
-	key := deviceKey{addr.Unmap(), normalize(n.Name), normalize(n.OS), normalize(n.Arch)}
+	key := deviceKey{addr: addr.Unmap(), name: normalize(n.Name), os: normalize(n.OS), arch: normalize(n.Arch)}
 	return key, key.name != "" && key.os != "" && key.arch != ""
 }
 
@@ -37,6 +48,9 @@ func localRegistration(snap state.AppSnapshot, n *state.Node) bool {
 // Keep the preferred registration first without changing Hub order between
 // devices. Never combine capabilities or permissions across registrations.
 func preferRegistration(snap state.AppSnapshot, a, b *state.Node) bool {
+	if a.Group.PrimaryID != "" {
+		return a.ID == a.Group.PrimaryID
+	}
 	if a.Online != b.Online {
 		return a.Online
 	}

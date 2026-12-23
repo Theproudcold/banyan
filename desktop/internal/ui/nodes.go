@@ -58,8 +58,22 @@ func (a *App) nodes(c *native.Context, snap state.AppSnapshot, entries []deviceE
 			if m.Item("节点令牌").Disabled(disabled).Chosen() {
 				a.openNodeTokens()
 			}
-			if !snap.Paused && m.Item("全部暂停").Disabled(disabled).Chosen() {
+			pauseLabel := "全部暂停"
+			if snap.Paused {
+				pauseLabel = "恢复全部"
+			}
+			if m.Item(pauseLabel).Disabled(disabled).Chosen() {
 				a.toggleGlobal(snap)
+			}
+			drainLabel, drainOp := "进入全局维护", "drain"
+			if snap.GlobalDrain {
+				drainLabel, drainOp = "退出全局维护", "resume"
+			}
+			if m.Item(drainLabel).Disabled(disabled).Chosen() {
+				a.store.Maintenance("", drainOp)
+			}
+			if m.Item("全局紧急停止").Disabled(disabled).Chosen() {
+				a.confirm("紧急停止", "将暂停整个集群的派发，并取消所有未完成任务。", "停止并取消", func() { a.store.Maintenance("", "stop") })
 			}
 		}).MinHeight(34).FontSize(theme.Small)
 	})
@@ -71,10 +85,24 @@ func (a *App) nodes(c *native.Context, snap state.AppSnapshot, entries []deviceE
 			}
 		})
 	}
+	if snap.GlobalDrain {
+		msg := "集群处于维护模式，已停止派发新任务"
+		if snap.Drained {
+			msg = "集群已排空，可安全维护"
+		}
+		native.Row(c.Key("drain-banner")).FillWidth().Padding(theme.Space2, theme.Space3).Gap(theme.Space2).
+			AlignItems(native.Center).Background(paletteOf(c).AmberSurface).Radius(theme.Control).Children(func() {
+			native.Icon(c, iconWarning).Size(16, 16).Shrink(0).TextColor(paletteOf(c).Amber)
+			text(c, msg).Grow(1).TextColor(paletteOf(c).Amber)
+			if !snap.WorkerOnly && !restricted && secondary(c, "退出全局维护", disabled) {
+				a.store.Maintenance("", "resume")
+			}
+		})
+	}
 	if snap.WorkerOnly {
 		a.devices = deviceView{}
 		for _, d := range entries {
-			a.nodeCard(c.Key(d.node.ID), snap, d.node, d.local, nil)
+			a.nodeCard(c.Key(d.node.ID), snap, d.node, d.local, nil, false, nil)
 		}
 		if len(entries) == 0 {
 			a.localServiceCard(c, snap)
@@ -107,51 +135,43 @@ func (a *App) nodes(c *native.Context, snap state.AppSnapshot, entries []deviceE
 		native.SearchField(c.Key("device-query"), &view.query).Label("搜索设备").Placeholder("搜索设备或能力").Width(180).MinHeight(34)
 		smoothSegmented(c, "device-layout", &view.layout, "设备视图", false, "卡片", "列表")
 	})
-	if !restricted {
-		native.Row(c).FillWidth().Wrap().AlignItems(native.Center).Gap(theme.Space2).Children(func() {
-			if snap.BridgeAddr != "" || len(snap.Regions) > 0 {
-				if snap.BridgeReady {
-					badge(c, "中继就绪", good)
-				} else {
-					badge(c, "等待中继", caution)
-				}
+	if !restricted && (snap.BridgeAddr != "" || len(snap.Regions) > 0) {
+		insetRow(c.Key("relay-bar")).Wrap().Gap(theme.Space2).Padding(theme.Space2, theme.Space3).Children(func() {
+			if snap.BridgeReady {
+				statusDot(c, "中继就绪", good)
+			} else {
+				statusDot(c, "等待中继", caution)
 			}
-			if snap.HubPin != "" {
-				muted(c, "主机指纹 "+snap.HubPin[:min(len(snap.HubPin), 12)]+"…").Grow(1)
-				if secondary(c, "复制指纹", false) {
-					a.copyText(c, "hub-pin", snap.HubPin, "已复制主机指纹")
+			for _, region := range snap.Regions {
+				if !region.Ready {
+					badge(c, region.Name+" · 等待连接", caution)
+					continue
 				}
+				label := fmt.Sprintf("%s · %d ms", region.Name, region.HandshakeMS)
+				badge(c, label, good)
 			}
-			a.maintenanceButtons(c, snap, "", snap.GlobalDrain, snap.Drained)
 		})
-		if len(snap.Regions) > 0 {
-			native.Row(c).FillWidth().Wrap().Gap(theme.Space2).Children(func() {
-				for _, region := range snap.Regions {
-					label := fmt.Sprintf("%s · %d ms", region.Name, region.HandshakeMS)
-					if !region.Ready {
-						badge(c, region.Name+" · 等待连接", caution)
-						continue
-					}
-					if region.MobileReady {
-						label += " · 手机就绪"
-					}
-					badge(c, label, good)
-				}
-			})
-		}
 	}
 	showLocal := (snap.Prefs.Mode == host.Host || snap.Prefs.Mode == host.Worker) && (len(entries) == 0 || !entries[0].local) && view.filter == 0 && strings.TrimSpace(view.query) == ""
 	if len(visible) == 0 && !showLocal {
-		card(c).FillWidth().AlignItems(native.Center).Children(func() {
+		card(c).FillWidth().Children(func() {
 			if len(entries) == 0 {
-				muted(c, "暂无设备，请添加设备或等待副机连接")
+				var cta string
+				var onAdd func()
+				if !restricted && !disabled {
+					cta = "添加设备"
+					onAdd = func() {
+						a.openPair(snap)
+						c.Invalidate()
+					}
+				}
+				emptyState(c, iconDevice, "还没有接入设备", "添加局域网副机或 SSH 云主机，分担构建与 Agent 任务", cta, onAdd)
 				return
 			}
-			muted(c, "没有匹配的设备")
-			if secondary(c, "清除筛选", false) {
+			emptyState(c, iconSearch, "没有匹配的设备", "试试其他关键词或切换设备状态筛选", "清除筛选", func() {
 				view.query, view.filter = "", 0
 				c.Invalidate()
-			}
+			})
 		})
 		return
 	}
@@ -276,9 +296,16 @@ func hubHostLabel(rawURL string) string {
 	return rawURL
 }
 
-func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Node, local bool, sshHost *sshhost.HostView) {
+func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Node, local bool, sshHost *sshhost.HostView, embedded bool, active []protocol.WatchdogJobHealth) {
 	current := node.Online && snap.Connection == state.Connected
-	devicePanel(c, local).Children(func() {
+	container := func(build func()) {
+		if embedded {
+			native.Column(c).FillWidth().MinWidth(0).Gap(theme.Space3).Children(build)
+			return
+		}
+		devicePanel(c, local).Children(build)
+	}
+	container(func() {
 		native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Children(func() {
 			native.Icon(c, iconDesktop).Size(16, 16).Shrink(0).TextColor(paletteOf(c).Forest)
 			name := cmp.Or(node.Name, node.ID)
@@ -312,6 +339,9 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 			}
 			muted(c, identity).Font(theme.Mono).FontSize(12).MaxLines(1)
 		}
+		if node.HardwareChanged {
+			statusPill(c, "硬件指纹变化，请核对设备", caution)
+		}
 		native.Row(c).Wrap().Gap(theme.Space2).AlignItems(native.Center).Children(func() {
 			if sshHost != nil {
 				badge(c, sshModeLabel(sshHost.Config.Mode), good)
@@ -325,7 +355,7 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 				statusPill(c, "离线", neutral)
 			}
 			if node.OS != "" || node.Arch != "" {
-				muted(c, strings.Trim(strings.Join([]string{node.OS, node.Arch}, " / "), " /"))
+				muted(c, strings.Trim(strings.Join([]string{platformName(node.OS), node.Arch}, " · "), " ·"))
 			}
 			if node.Role != "" {
 				badge(c, schedulerRole(node.Role), neutral)
@@ -345,14 +375,20 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 			localConnectionNote(c, snap)
 		}
 		if n := node.Network; n.Path != "" {
-			hint := fmt.Sprintf("%s · RTT %.1f ms · 10 分钟重连 %d 次", n.Path, n.RTTMillis, n.Reconnects)
+			parts := []string{networkPathLabel(n.Path)}
 			if n.Region != "" {
-				hint = n.Region + " · " + hint
+				parts = append([]string{n.Region}, parts...)
+			}
+			if n.RTTMillis > 0 {
+				parts = append(parts, fmt.Sprintf("延迟 %.1f ms", n.RTTMillis))
 			}
 			if n.ToWorker > 0 || n.ToHub > 0 {
-				hint += fmt.Sprintf(" · 下行 %s/s · 上行 %s/s", bytesLabel(n.ToWorker), bytesLabel(n.ToHub))
+				parts = append(parts, fmt.Sprintf("下行 %s/s · 上行 %s/s", bytesLabel(n.ToWorker), bytesLabel(n.ToHub)))
 			}
-			muted(c, hint)
+			if n.Reconnects > 0 {
+				parts = append(parts, fmt.Sprintf("10 分钟重连 %d 次", n.Reconnects))
+			}
+			muted(c, strings.Join(parts, " · "))
 		}
 		sample := node.Metrics
 		progress(c, "CPU", fmt.Sprintf("%.0f%%", sample.CPUPercent), sample.CPUPercent, current)
@@ -390,24 +426,46 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 				}
 			}
 		})
+		if pin := node.DeviceFingerprint; pin != "" {
+			line := "公钥 " + pin[:min(12, len(pin))]
+			if hw := node.HardwareFingerprint; hw != "" {
+				line += " · 硬件 " + hw[:min(12, len(hw))]
+			}
+			muted(c, line).Font(theme.Mono).FontSize(12).Selectable()
+		}
 		if snap.WorkerOnly {
 			return
 		}
-		native.Box(c).Grow(1)
+		if len(active) > 0 {
+			native.Column(c.Key("node-active-jobs")).FillWidth().Gap(theme.Space1).Children(func() {
+				for _, j := range active {
+					insetRow(c.Key(j.JobID)).Padding(theme.Space2, theme.Space3).Children(func() {
+						statusDot(c, "运行中", good)
+						text(c, activityTitle(j)).FontWeight(550).Grow(1).MinWidth(0).MaxLines(1)
+						if secondary(c, "查看日志", false) {
+							a.deviceJobs(snap, j.NodeID, "", j.JobID)
+						}
+					})
+				}
+			})
+		}
+		if !embedded {
+			native.Box(c).Grow(1)
+		}
 		native.Box(c).FillWidth().Height(1).Background(paletteOf(c).Line)
-		native.Row(c).Gap(6).Wrap().Children(func() {
+		native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
+			canDispatch := current && !snap.Busy && !snap.Submitting && acceptingTasks(node) && !snap.Paused && canDispatchTo(snap, node.ID)
+			if snap.Access.Scope != "viewer" {
+				if action(c, "派发任务", iconArrow, canDispatch, !canDispatch) {
+					a.openTask(snap, node.ID)
+					c.Invalidate()
+				}
+			}
 			if action(c, "查看任务", iconTask, false, false) {
 				a.deviceJobs(snap, node.ID, "", "")
 				c.Invalidate()
 			}
-			if snap.Access.Scope == "viewer" {
-				return
-			}
-			if action(c, "派发任务", iconArrow, false, !current || snap.Busy || snap.Submitting || !acceptingTasks(node) || snap.Paused || !canDispatchTo(snap, node.ID)) {
-				a.openTask(snap, node.ID)
-				c.Invalidate()
-			}
-			if snap.Access.Scope == "operator" {
+			if snap.Access.Scope == "viewer" || snap.Access.Scope == "operator" {
 				return
 			}
 			refreshing := snap.RefreshingNodes[node.ID]
@@ -418,40 +476,42 @@ func (a *App) nodeCard(c *native.Context, snap state.AppSnapshot, node state.Nod
 			if action(c, refreshLabel, iconRefresh, false, !current || snap.Busy || refreshing) {
 				a.store.RefreshNodeCapabilities(node.ID)
 			}
-			label, icon := "暂停接单", iconPause
-			if node.Paused {
-				label, icon = "恢复接单", iconPlay
-			}
-			if !local && action(c, label, icon, false, !current || snap.Busy || snap.Paused) {
+			if node.Paused && !snap.Paused && secondary(c, "恢复接单", !current || snap.Busy) {
 				a.toggleNode(snap, node)
 			}
-			a.maintenanceButtons(c, snap, node.ID, node.NodeDrain, node.Drained)
+			if node.NodeDrain && secondary(c, "退出维护", snap.Busy || snap.Connection != state.Connected) {
+				a.store.Maintenance(node.ID, "resume")
+			}
+			native.Box(c).Grow(1).MinWidth(0)
+			a.nodeMaintenanceMenu(c, snap, node, local, current)
 		})
 	})
 }
 
-func (a *App) maintenanceButtons(c *native.Context, s state.AppSnapshot, id string, drain, ready bool) {
-	prefix := ""
-	if id == "" {
-		prefix = "全局"
-	}
-	disabled := s.Busy || s.Connection != state.Connected
-	label, op := "进入维护", "drain"
-	if drain {
-		label, op = "退出维护", "resume"
-		if ready {
-			badge(c, "已排空", good)
-		} else {
-			badge(c, "等待任务完成", caution)
+func (a *App) nodeMaintenanceMenu(c *native.Context, snap state.AppSnapshot, node state.Node, local, current bool) {
+	maintDisabled := snap.Busy || snap.Connection != state.Connected
+	native.PopoverMenuButton(c.Key("node-maintenance"), "维护操作", func(menu *native.Menu) {
+		if !local {
+			label := "暂停接单"
+			if node.Paused {
+				label = "恢复接单"
+			}
+			if menu.Item(label).Disabled(!current || snap.Busy || snap.Paused).Chosen() {
+				a.toggleNode(snap, node)
+			}
 		}
-	}
-	if secondary(c, prefix+label, disabled) {
-		a.store.Maintenance(id, op)
-	}
-	if danger(c, prefix+"紧急停止", disabled) {
-		target := cmp.Or(id, "整个集群")
-		a.confirm("紧急停止", "将暂停 "+target+" 的派发，并取消所有未完成任务。", "停止并取消", func() { a.store.Maintenance(id, "stop") })
-	}
+		drainLabel, drainOp := "进入维护", "drain"
+		if node.NodeDrain {
+			drainLabel, drainOp = "退出维护", "resume"
+		}
+		if menu.Item(drainLabel).Disabled(maintDisabled).Chosen() {
+			a.store.Maintenance(node.ID, drainOp)
+		}
+		if menu.Item("紧急停止").Disabled(maintDisabled).Chosen() {
+			target := cmp.Or(node.Name, node.ID)
+			a.confirm("紧急停止", "将暂停 "+target+" 的派发，并取消所有未完成任务。", "停止并取消", func() { a.store.Maintenance(node.ID, "stop") })
+		}
+	}).MinHeight(34).FontSize(theme.Small)
 }
 
 func (a *App) toggleGlobal(snap state.AppSnapshot) {
@@ -592,7 +652,7 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 					return
 				}
 				subheading(c, "添加设备")
-				if a.deviceTab == 1 {
+				if a.deviceTab == 1 || a.pairTab == 2 {
 					return
 				}
 				switch {
@@ -633,7 +693,7 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 							c.Invalidate()
 						}
 						if a.selectedPairScope() == hub.PairScopeAdmin {
-							muted(c, "控制端可管理设备、派发任务和生成配对码。")
+							banner(c, "控制端可管理设备、派发任务和生成配对码，仅分享给可信管理员。", caution)
 						} else {
 							muted(c, "副机只接收任务并查看本机状态。")
 						}
@@ -668,36 +728,42 @@ func (a *App) pairDialog(c *native.Context, snap state.AppSnapshot) {
 
 func (a *App) invitePanel(c *native.Context, s state.AppSnapshot, disabled bool) {
 	choices := []choice{{"worker", "副机 · 仅执行"}, {"viewer", "查看 · 设备和任务"}, {"operator", "操作 · 指定节点命令"}, {"admin", "管理 · 完整权限"}}
-	if s.MobileURL != "" {
-		choices = append(choices, choice{"phone:viewer", "手机 · 只读查看"}, choice{"phone:operator", "手机 · 操作指定节点"}, choice{"phone:admin", "手机 · 管理设备和告警"})
-	}
 	if role, changed := selectValue(c, "邀请权限", a.inviteScope, choices, disabled); changed {
 		a.inviteScope = role
 		a.inviteTarget = ""
 	}
-	scope, phone := strings.CutPrefix(a.inviteScope, "phone:")
+	scope := a.inviteScope
 	if scope == "operator" {
 		field(c, "允许执行命令的节点 ID", "输入节点 ID，* 代表所有节点", &a.inviteTarget, false)
 	}
-	if phone {
-		muted(c, "手机浏览器扫码连接 · "+s.MobileURL)
-	} else if len(s.Runtime.Addresses) > 1 {
+	if len(s.Runtime.Addresses) > 1 {
 		a.pairAddressCard(c, s.Runtime.Addresses)
 	}
-	if secondary(c, "生成一次性邀请", disabled || scope == "operator" && a.inviteTarget == "") {
-		a.store.CreateInvite(a.pairAddress, scope, a.inviteTarget, phone)
+	if s.HubPin != "" {
+		insetRow(c.Key("invite-hub-pin")).Padding(theme.Space2, theme.Space3).Children(func() {
+			muted(c, "主机指纹").FontSize(12).Shrink(0)
+			muted(c, s.HubPin[:min(len(s.HubPin), 16)]+"…").Font(theme.Mono).FontSize(12).Grow(1).MinWidth(0).Selectable()
+			if a.copyAction(c, "hub-pin", "复制指纹", false) {
+				a.copyText(c, "hub-pin", s.HubPin, "已复制主机指纹")
+			}
+		})
+	}
+	if primary(c, "生成一次性邀请", disabled || scope == "operator" && a.inviteTarget == "") {
+		a.store.CreateInvite(a.pairAddress, scope, a.inviteTarget)
 	}
 	if i := s.Invite; i.Link != "" && i.Expires.After(c.Now()) {
 		inv, err := bridge.ParseInvite(i.Link)
-		match := err == nil && !phone && inv.Scope == scope && inv.Target == a.inviteTarget && inv.Hub == strings.TrimRight(a.pairAddress, "/")
-		if match || (phone && i.Mobile && i.Scope == scope && i.Target == a.inviteTarget) {
+		if err == nil && inv.Scope == scope && inv.Target == a.inviteTarget && inv.Hub == strings.TrimRight(a.pairAddress, "/") {
 			if a.inviteImageKey != i.Link {
 				raw, _ := base64.StdEncoding.DecodeString(i.QR)
 				a.inviteImage, _ = native.DecodeBitmap(raw)
 				a.inviteImageKey = i.Link
 			}
 			if a.inviteImage != nil {
-				native.Image(c, a.inviteImage).Size(224, 224).AlignSelf(native.Center).Label("一次性邀请二维码")
+				native.Box(c).AlignSelf(native.Center).Padding(12).
+					Background(theme.Surface).Border(1, paletteOf(c).Line).Radius(theme.Card).Children(func() {
+					native.Image(c, a.inviteImage).Size(224, 224).Label("一次性邀请二维码")
+				})
 			}
 			muted(c, "已生成的邀请 · 剩余 "+remainingText(i.Expires.Sub(c.Now()))+" · 请通过可信渠道分享")
 			c.After(time.Second)
@@ -815,7 +881,7 @@ func (a *App) pairCommandCard(c *native.Context, snap state.AppSnapshot, active,
 		Key: "pair-preview", Title: "Linux 终端", Badge: "bash", Label: "加入命令预览", Language: editor.LanguageFor("join.sh"),
 		CopyID: "pair-command", CopyLabel: "复制加入命令", CopyToast: "已复制加入命令", CopyDisabled: snap.Busy || a.pairAddress == "",
 	})
-	muted(c, "需在目标 Linux 主机安装 banyan、curl 和 jq").FontSize(12)
+	muted(c, "需在目标 Linux 主机安装支持 --pair-code 的 banyan").FontSize(12)
 	if strings.HasPrefix(a.pairAddress, "https://") {
 		muted(c, "使用自定义 CA 时，在 Linux 上设置 BANYAN_TLS_CA 为 CA 证书路径。").FontSize(12)
 	}
@@ -828,24 +894,10 @@ func linuxJoin(address, code string) string {
   code=%s
   ca=${BANYAN_TLS_CA:-}
   [ ! -e banyan.json ] || exit 1
-  node_id=$(hostname) || exit
-  body=$(jq -nc --arg code "$code" \
-    --arg node_id "$node_id" \
-    '{$code, scope:"worker", $node_id}') || exit
-  claim=$(curl -fsS ${ca:+--cacert "$ca"} \
-    -H 'Content-Type: application/json' \
-    -d "$body" "$hub/api/pair/claim") || exit
-  token=$(jq -er \
-    'select(.scope == "worker") | .token' \
-    <<<"$claim") || exit
-  node_id=$(jq -er .node_id <<<"$claim") || exit
-  [ -n "$token" ] && [ -n "$node_id" ] || exit 1
-  unset claim
   banyan init --preset linux-server \
-    --hub-url "$hub" --token "$token" \
-    --node-id "$node_id" \
+    --hub-url "$hub" --pair-code "$code" \
     ${ca:+--tls-ca "$ca"} || exit
-  unset token
+  unset code
   banyan worker --config banyan.json
 )`, quote(strings.TrimRight(address, "/")), quote(code))
 }

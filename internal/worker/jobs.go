@@ -36,6 +36,15 @@ func (worker *Worker) execute(ctx context.Context, request protocol.JobRequest) 
 	result = protocol.JobResult{JobID: request.JobID, Status: protocol.Failed, ExitCode: -1}
 	defer func() {
 		result.NormalizeOutcome()
+		if result.Status != protocol.Failed {
+			result.FailureKind = ""
+		} else if result.FailureKind == "" {
+			if result.ExitCode > 0 {
+				result.FailureKind = protocol.FailureExitCode
+			} else {
+				result.FailureKind = protocol.FailureExecError
+			}
+		}
 		result.DurationMS = time.Since(start).Milliseconds()
 		result.Summary = logclean.Limit(strings.ToValidUTF8(result.Summary, ""), maxOutputBytes)
 		if result.Plugin != nil {
@@ -83,6 +92,7 @@ func (worker *Worker) execute(ctx context.Context, request protocol.JobRequest) 
 	switch {
 	case errors.As(err, &timeout) || errors.Is(err, context.DeadlineExceeded):
 		result.FailureReason = "timeout"
+		result.FailureKind = protocol.FailureTimeout
 	case errors.Is(err, exec.ErrWaitDelay):
 		result.FailureReason = "dangling_stdio"
 		result.RecoveryHint = "子进程仍占用标准输出/错误句柄导致退出清理；若需启动常驻后台服务，请使用 async:true + workload:\"service\"（配合 health_port），或彻底重定向并脱离父进程组"
@@ -257,11 +267,18 @@ func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest
 	}
 	var timeoutErr *jobTimeoutError
 	timedOut := errors.As(err, &timeoutErr)
+	if timedOut || errors.Is(err, context.DeadlineExceeded) {
+		result.ExitCode = -1
+		result.FailureKind = protocol.FailureTimeout
+	}
 	if err != nil && (request.Kind != protocol.Command || result.ExitCode <= 0 || timedOut) {
 		_, _ = fmt.Fprintln(output, "error:", err)
 	}
 	stopStreaming()
 	ioErr := errors.Join(output.err, file.Close())
+	if ioErr != nil && err == nil {
+		result.ExitCode = -1
+	}
 	worker.summarize(output, result)
 	if result.Agent != "" && result.ExitCode > 0 && err != nil && ctx.Err() == nil &&
 		agentAuthError(output.stderr.String()+"\n"+result.Summary+"\n"+strings.Join(result.ErrorHighlights, "\n")) {
@@ -386,6 +403,10 @@ func (worker *Worker) runPipeline(ctx context.Context, request protocol.JobReque
 		if stepCtx.Err() != nil {
 			err = context.Cause(stepCtx)
 		}
+		var stepTimeout *jobTimeoutError
+		if errors.As(err, &stepTimeout) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			code = -1
+		}
 		cancelStep()
 		status := protocol.Succeeded
 		if err != nil {
@@ -452,6 +473,8 @@ func (worker *Worker) runCodex(ctx context.Context, request protocol.JobRequest,
 	result.ExitCode, err = worker.runCommand(runCtx, protocol.PipelineStep{Command: bin, Args: args}, workspace.Dir, true, output)
 	worker.probeMissingAgent(request.JobID, err)
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		result.ExitCode = -1
+		result.FailureKind = protocol.FailureTimeout
 		err = errors.Join(err, fmt.Errorf("Codex timed out after %s", timeout))
 	}
 	cancel()
@@ -524,6 +547,8 @@ func (worker *Worker) runAgent(ctx context.Context, request protocol.JobRequest,
 	}, workspace.Dir, true, output)
 	worker.probeMissingAgent(request.JobID, err)
 	if runCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		result.ExitCode = -1
+		result.FailureKind = protocol.FailureTimeout
 		err = context.Cause(runCtx)
 	}
 	cancel()

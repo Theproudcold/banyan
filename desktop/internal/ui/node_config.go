@@ -248,8 +248,7 @@ func (form *nodeConfigForm) pluginSettings(c *native.Context, config *protocol.N
 	}
 	for _, plugin := range config.Plugins {
 		label := cmp.Or(plugin.Label, plugin.Name)
-		native.Row(c.Key(plugin.Name)).FillWidth().Gap(theme.Space3).AlignItems(native.Center).
-			Padding(theme.Space2, theme.Space3).Background(paletteOf(c).SurfaceHover).Radius(theme.Control).Children(func() {
+		insetRow(c.Key(plugin.Name)).Children(func() {
 			native.Column(c).Grow(1).MinWidth(0).Gap(theme.Space1).Children(func() {
 				text(c, label).FontWeight(600)
 				if plugin.Description != "" {

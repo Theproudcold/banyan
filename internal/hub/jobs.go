@@ -258,7 +258,7 @@ func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
 
 	write := newEventStream(w)
 	event := write.event
-	if event("status", jobView(r, job)) != nil {
+	if event("status", publicJob(job)) != nil {
 		return
 	}
 	for _, chunk := range buffered {
@@ -267,7 +267,7 @@ func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if subscriber == nil {
-		_ = event("done", jobView(r, job))
+		_ = event("done", publicJob(job))
 		return
 	}
 
@@ -284,7 +284,7 @@ func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
 				} else if current, exists := hub.jobWithTelemetry(id); exists {
 					job = current
 				}
-				_ = event("done", jobView(r, job))
+				_ = event("done", publicJob(job))
 				return
 			}
 			if event("log", chunk) != nil {
@@ -293,7 +293,7 @@ func (hub *Hub) serveJobStream(w http.ResponseWriter, r *http.Request) {
 		case <-subscriber.status:
 			if current, ok := hub.jobWithTelemetry(id); ok && !current.Terminal() && current.Status != job.Status {
 				job = current
-				if event("status", jobView(r, job)) != nil {
+				if event("status", publicJob(job)) != nil {
 					return
 				}
 			}

@@ -84,10 +84,10 @@ var Light = Palette{
 
 var Dark = Palette{
 	Page: native.Hex(DarkPageHex), Surface: native.Hex("#202326"), Inset: native.Hex("#272B2F"), Raised: native.Hex("#32373C"),
-	Line: native.Hex("#2E3338"), BorderHover: native.Hex("#454C54"), SurfaceHover: native.Hex("#262A2E"),
-	SidebarBg: native.Hex("#141517"), ControlLine: native.Hex("#6E767E"), Ink: native.Hex("#ECEFF2"), Muted: native.Hex("#98A1A8"),
+	Line: native.Hex("#343A40"), BorderHover: native.Hex("#4C555E"), SurfaceHover: native.Hex("#282D32"),
+	SidebarBg: native.Hex("#141517"), ControlLine: native.Hex("#6E767E"), Ink: native.Hex("#ECEFF2"), Muted: native.Hex("#A3ADB5"),
 	Forest: native.Hex("#278559"), ForestHover: native.Hex("#2F9B68"), ActionInk: native.Hex("#FFFFFF"),
-	Leaf: native.Hex("#3FB67B"), Sage: native.Hex("#6CC698"), SageTint: native.Hex("#1A2D25"), Trunk: native.Hex("#8CD7B0"),
+	Leaf: native.Hex("#3FB67B"), Sage: native.Hex("#6CC698"), SageTint: native.Hex("#1A3128"), Trunk: native.Hex("#8CD7B0"),
 	Amber: native.Hex("#F0B962"), AmberSurface: native.Hex("#2D2417"), Red: native.Hex("#F28075"), RedSurface: native.Hex("#311E1E"),
 	RedLine: native.Hex("#633535"), Shadow: native.Color{A: 90},
 	ModalBg: native.Hex("#1C1F22"), LocalBorder: native.Hex("#2D5E46"), GoodInk: native.Hex("#7AD4A6"),

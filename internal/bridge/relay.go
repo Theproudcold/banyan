@@ -9,22 +9,18 @@ import (
 	"io"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
 const (
-	hostMode   byte = 'H'
-	mobileMode byte = 'M'
-	joinMode   byte = 'J'
-	waiting    byte = 'W'
-	ready      byte = 'R'
+	hostMode byte = 'H'
+	joinMode byte = 'J'
+	waiting  byte = 'W'
+	ready    byte = 'R'
 )
 
 type route struct {
-	enabled atomic.Bool
 	clients chan net.Conn
-	mobile  chan net.Conn
 	slots   chan struct{}
 }
 type Relay struct {
@@ -43,7 +39,7 @@ func NewRelay(pins []string, maximum, perIP, perHub int) (*Relay, error) {
 		if !ValidPin(pin) {
 			return nil, errors.New("expected Hub fingerprint in --allow-hub")
 		}
-		r.routes[pin] = &route{clients: make(chan net.Conn), mobile: make(chan net.Conn), slots: make(chan struct{}, perHub)}
+		r.routes[pin] = &route{clients: make(chan net.Conn), slots: make(chan struct{}, perHub)}
 	}
 	return r, nil
 }
@@ -78,21 +74,6 @@ func (r *Relay) Serve(ctx context.Context, ln net.Listener, cfg *tls.Config) err
 	})
 }
 
-// ServeMobile passes TLS bytes to one allowlisted Hub. The relay never
-// terminates browser TLS or parses cookies, HTTP paths or commands.
-func (r *Relay) ServeMobile(ctx context.Context, ln net.Listener, pin string) error {
-	rt := r.routes[pin]
-	if rt == nil {
-		ln.Close()
-		return errors.New("mobile Hub not on allowlist")
-	}
-	rt.enabled.Store(true)
-	defer rt.enabled.Store(false)
-	return r.accept(ctx, ln, func(ctx context.Context, conn net.Conn) {
-		r.join(ctx, conn, rt, rt.mobile)
-	})
-}
-
 func (r *Relay) accept(ctx context.Context, ln net.Listener, serve func(context.Context, net.Conn)) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
@@ -122,12 +103,6 @@ func (r *Relay) accept(ctx context.Context, ln net.Listener, serve func(context.
 }
 
 func proof(state tls.ConnectionState) ([]byte, error) {
-	return hostProof(state, hostMode)
-}
-func hostProof(state tls.ConnectionState, mode byte) ([]byte, error) {
-	if mode == mobileMode {
-		return state.ExportKeyingMaterial("EXPORTER-Banyan-Mobile-Host-v1", nil, 32)
-	}
 	return state.ExportKeyingMaterial("EXPORTER-Banyan-Bridge-Host-v1", nil, 32)
 }
 
@@ -137,20 +112,13 @@ func (r *Relay) handle(ctx context.Context, c *tls.Conn) {
 		return
 	}
 	switch hello[0] {
-	case hostMode, mobileMode:
+	case hostMode:
 		pub := ed25519.PublicKey(hello[1:])
 		rt := r.routes[fingerprint(pub)]
 		if rt == nil {
 			return
 		}
-		clients := rt.clients
-		if hello[0] == mobileMode {
-			if !rt.enabled.Load() {
-				return
-			}
-			clients = rt.mobile
-		}
-		challenge, err := hostProof(c.ConnectionState(), hello[0])
+		challenge, err := proof(c.ConnectionState())
 		var sig [64]byte
 		if err != nil {
 			return
@@ -172,15 +140,13 @@ func (r *Relay) handle(ctx context.Context, c *tls.Conn) {
 				return
 			case <-ticker.C:
 				continue
-			case client := <-clients:
+			case client := <-rt.clients:
 				defer client.Close()
 				if _, err := c.Write([]byte{ready}); err != nil {
 					return
 				}
-				if hello[0] == hostMode {
-					if _, err := client.Write([]byte{ready}); err != nil {
-						return
-					}
+				if _, err := client.Write([]byte{ready}); err != nil {
+					return
 				}
 				_ = c.SetDeadline(time.Time{})
 				_ = client.SetDeadline(time.Time{})

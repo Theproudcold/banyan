@@ -18,6 +18,7 @@ import (
 type clusterView struct {
 	healthTab, healthLimit               int
 	watchdogOpen, routerOpen, tokensOpen bool
+	triggerOpen                          bool
 	trigger                              triggerForm
 	tokenNode, tokenError                string
 	tokenPane                            codePane
@@ -116,28 +117,37 @@ func (a *App) watchdogPanel(c *native.Context, snap state.AppSnapshot) {
 		muted(c, "上次扫描 "+status.LastScanAt.Local().Format("01-02 15:04:05"))
 	}
 	a.healthPanel(c, status.Health)
-	subheading(c, fmt.Sprintf("活跃任务（%d）", len(status.ActiveJobs)))
 	active := make(map[string]bool, len(status.ActiveJobs))
-	for _, job := range status.ActiveJobs {
-		active[job.JobID] = true
-		native.Column(c.Key(job.JobID)).FillWidth().Gap(theme.Space1).Children(func() {
-			label, colors := jobStatus(job.Status)
-			statusDot(c, label, colors)
-			text(c, fmt.Sprintf("%s · %s", nodeName(snap, job.NodeID), job.JobID)).Selectable()
-			muted(c, fmt.Sprintf("空闲 %d 秒 · 已输出 %d 字节", job.IdleSec, job.OutputBytes))
-			if job.PortReady {
-				muted(c, "服务端口可连接")
-			} else if job.ProcessRunning {
-				muted(c, fmt.Sprintf("进程运行中 · 静默阈值 %d 秒", job.StallTimeoutSec))
-			}
-			for _, anomaly := range job.Anomalies {
-				muted(c, watchdogKind(anomaly))
-			}
-		})
+	if len(status.ActiveJobs) > 0 {
+		subheading(c, fmt.Sprintf("活跃任务（%d）", len(status.ActiveJobs)))
+		for _, job := range status.ActiveJobs {
+			active[job.JobID] = true
+			insetRow(c.Key(job.JobID)).Wrap().Children(func() {
+				native.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+					native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
+						label, colors := jobStatus(job.Status)
+						statusDot(c, label, colors)
+						text(c, fmt.Sprintf("%s · %s", nodeName(snap, job.NodeID), activityTitle(job))).FontWeight(550).MaxLines(1)
+					})
+					muted(c, fmt.Sprintf("空闲 %d 秒 · 已输出 %s", job.IdleSec, bytesLabel(uint64(max(0, job.OutputBytes)))))
+					if job.PortReady {
+						muted(c, "服务端口可连接")
+					} else if job.ProcessRunning {
+						muted(c, fmt.Sprintf("进程运行中 · 静默阈值 %d 秒", job.StallTimeoutSec))
+					}
+					for _, anomaly := range job.Anomalies {
+						muted(c, watchdogKind(anomaly)).TextColor(paletteOf(c).Amber)
+					}
+				})
+				if secondary(c, "查看日志", disabled || !protocol.ValidJobID(job.JobID)) {
+					a.deviceJobs(snap, job.NodeID, "", job.JobID)
+				}
+			})
+		}
 	}
 	subheading(c, fmt.Sprintf("告警（%d 条未确认）", snap.UnackedAlerts))
 	if len(status.Alerts) == 0 {
-		muted(c, "暂无告警")
+		emptyState(c, iconCheck, "一切正常", "当前没有待处理的运行告警", "", nil)
 	}
 	for _, alert := range status.Alerts {
 		card(c.Key(alert.AlertID)).FillWidth().MinWidth(0).Gap(theme.Space2).Children(func() {
@@ -240,67 +250,74 @@ func (a *App) routerPanel(c *native.Context, snap state.AppSnapshot) {
 			label, colors = "路由器已启用", good
 		}
 		statusPill(c, label, colors)
-		muted(c, fmt.Sprintf("%d 条规则 · %d 项定时 · %d/%d 个活跃线程", status.RuleCount, status.ScheduleCount, status.ActiveThreads, status.TotalThreads))
 		stats := status.Stats
-		muted(c, fmt.Sprintf("%d 次触发 · %d 次派发 · %d 次直达 · %d 次启动工作流 · %d 次过滤 · %d 次去重",
-			stats.TotalTriggers, stats.Dispatched, stats.DirectRouted, stats.WorkflowStarted, stats.DroppedFast+stats.DroppedSlow, stats.Deduped))
+		metaStrip(c,
+			metaField{"规则与定时", fmt.Sprintf("%d 条规则 · %d 项定时", status.RuleCount, status.ScheduleCount)},
+			metaField{"活跃线程", fmt.Sprintf("%d / %d", status.ActiveThreads, status.TotalThreads)},
+			metaField{"触发与派发", fmt.Sprintf("%d 次触发 · %d 次派发", stats.TotalTriggers, stats.Dispatched)},
+			metaField{"直达 / 过滤 / 去重", fmt.Sprintf("%d · %d · %d", stats.DirectRouted, stats.DroppedFast+stats.DroppedSlow, stats.Deduped)},
+		)
 	} else if snap.RouterError == "" {
 		muted(c, "正在读取路由状态…")
 	}
 
-	subheading(c, "测试触发")
 	form := &a.cluster.trigger
-	banner(c, form.error, caution)
-	native.Row(c).FillWidth().Gap(theme.Space2).Wrap().Children(func() {
-		native.Column(c).Grow(1).MinWidth(132).Children(func() { formText(c, "来源", &form.source, disabled) })
-		native.Column(c).Grow(1).MinWidth(132).Children(func() { formText(c, "事件", &form.eventType, disabled) })
-	})
-	formText(c, "线程标识（可选）", &form.thread, disabled)
-	formArea(c, "事件内容（可选）", &form.notes, 72, disabled)
-	muted(c, "匹配规则后会派发真实任务。")
-	if primary(c, "发送测试触发", disabled) {
-		event, err := form.request()
-		form.error = ""
-		if err != nil {
-			form.error = err.Error()
-			c.Invalidate()
-		} else {
-			a.store.EmitTrigger(event)
-		}
-	}
-	if reply := snap.TriggerReply; reply != nil {
-		muted(c, "发送结果 · "+triggerDecisionLabel(reply.Decision)+" "+reply.Reason)
-	}
+	native.Collapsible(c.Key("router-test-trigger"), "发送测试触发", &a.cluster.triggerOpen, func() {
+		native.Column(c).FillWidth().Gap(theme.Space2).Padding(theme.Space2, 0).Children(func() {
+			banner(c, form.error, caution)
+			native.Row(c).FillWidth().Gap(theme.Space2).Wrap().Children(func() {
+				native.Column(c).Grow(1).MinWidth(132).Children(func() { formText(c, "来源", &form.source, disabled) })
+				native.Column(c).Grow(1).MinWidth(132).Children(func() { formText(c, "事件", &form.eventType, disabled) })
+			})
+			formText(c, "线程标识（可选）", &form.thread, disabled)
+			formArea(c, "事件内容（可选）", &form.notes, 72, disabled)
+			muted(c, "匹配规则后会派发真实任务。")
+			if primary(c, "发送测试触发", disabled) {
+				event, err := form.request()
+				form.error = ""
+				if err != nil {
+					form.error = err.Error()
+					c.Invalidate()
+				} else {
+					a.store.EmitTrigger(event)
+				}
+			}
+			if reply := snap.TriggerReply; reply != nil {
+				muted(c, "发送结果 · "+triggerDecisionLabel(reply.Decision)+" "+reply.Reason)
+			}
+		})
+	}).FillWidth()
 	subheading(c, "线程")
 	if snap.Router != nil && len(snap.Threads) == 0 {
 		muted(c, "暂无线程")
 	}
 	for _, thread := range snap.Threads {
-		native.Column(c.Key(thread.ThreadRef)).FillWidth().Gap(theme.Space1).Children(func() {
-			native.Row(c).FillWidth().Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
-				text(c, thread.ThreadRef).Grow(1).MinWidth(0).Selectable()
-				switch thread.Status {
-				case protocol.ThreadActive:
-					badge(c, "运行中", good)
-					if secondary(c, "暂停", disabled) {
-						a.store.SetRouterThreadState(thread.ThreadRef, protocol.ThreadPaused)
+		insetRow(c.Key(thread.ThreadRef)).Children(func() {
+			native.Column(c).FillWidth().Gap(theme.Space1).Children(func() {
+				native.Row(c).FillWidth().Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
+					text(c, thread.ThreadRef).Grow(1).MinWidth(0).Selectable()
+					switch thread.Status {
+					case protocol.ThreadActive:
+						badge(c, "运行中", good)
+						if secondary(c, "暂停", disabled) {
+							a.store.SetRouterThreadState(thread.ThreadRef, protocol.ThreadPaused)
+						}
+					case protocol.ThreadPaused:
+						badge(c, "已暂停", caution)
+						if secondary(c, "恢复", disabled) {
+							a.store.SetRouterThreadState(thread.ThreadRef, protocol.ThreadActive)
+						}
+					case protocol.ThreadClosed:
+						badge(c, "已关闭", neutral)
 					}
-				case protocol.ThreadPaused:
-					badge(c, "已暂停", caution)
-					if secondary(c, "恢复", disabled) {
-						a.store.SetRouterThreadState(thread.ThreadRef, protocol.ThreadActive)
+					if thread.Status != protocol.ThreadClosed && secondary(c, "关闭线程", disabled) {
+						a.store.SetRouterThreadState(thread.ThreadRef, protocol.ThreadClosed)
 					}
-				case protocol.ThreadClosed:
-					badge(c, "已关闭", neutral)
-				}
-				if thread.Status != protocol.ThreadClosed && secondary(c, "关闭线程", disabled) {
-					a.store.SetRouterThreadState(thread.ThreadRef, protocol.ThreadClosed)
+				})
+				if thread.Rule != "" || thread.Repo != "" {
+					muted(c, strings.TrimSpace(thread.Rule+" "+thread.Repo))
 				}
 			})
-			if thread.Rule != "" || thread.Repo != "" {
-				muted(c, strings.TrimSpace(thread.Rule+" "+thread.Repo))
-			}
-			native.Divider(c).Background(paletteOf(c).Line)
 		})
 	}
 	subheading(c, "最近触发")
@@ -308,15 +325,16 @@ func (a *App) routerPanel(c *native.Context, snap state.AppSnapshot) {
 		muted(c, "暂无触发记录")
 	}
 	for _, record := range snap.Triggers {
-		native.Column(c.Key(record.TriggerID)).FillWidth().Gap(theme.Space1).Children(func() {
-			native.Row(c).FillWidth().Gap(theme.Space2).Wrap().Children(func() {
-				text(c, record.Event.Source+" · "+record.Event.EventType).Grow(1)
-				badge(c, triggerDecisionLabel(record.Decision), neutral)
+		insetRow(c.Key(record.TriggerID)).Children(func() {
+			native.Column(c).FillWidth().Gap(theme.Space1).Children(func() {
+				native.Row(c).FillWidth().Gap(theme.Space2).Wrap().Children(func() {
+					text(c, record.Event.Source+" · "+record.Event.EventType).Grow(1)
+					badge(c, triggerDecisionLabel(record.Decision), neutral)
+				})
+				if record.Reason != "" {
+					muted(c, record.Reason).Selectable()
+				}
 			})
-			if record.Reason != "" {
-				muted(c, record.Reason).Selectable()
-			}
-			native.Divider(c).Background(paletteOf(c).Line)
 		})
 	}
 }
@@ -352,60 +370,67 @@ func (a *App) tokensPanel(c *native.Context, snap state.AppSnapshot) {
 	clusterNotice(c, snap, state.AdminTokens)
 	banner(c, snap.TokensError, caution)
 	banner(c, view.tokenError, caution)
-	formText(c, "节点 ID", &view.tokenNode, disabled)
-	if primary(c, "签发或轮换令牌", disabled) {
-		id, err := validateTokenNode(view.tokenNode)
-		view.tokenError = ""
-		switch {
-		case err != nil:
-			view.tokenError = err.Error()
-		default:
-			source := ""
-			for _, info := range snap.Tokens {
-				if info.NodeID == id {
-					source = info.Source
-					break
+	native.Row(c).FillWidth().Gap(theme.Space2).AlignItems(native.End).Children(func() {
+		native.Box(c).Grow(1).MinWidth(0).Children(func() {
+			formTextPlaceholder(c, "节点 ID", "例如 linux-build-01", &view.tokenNode, disabled)
+		})
+		if primary(c, "签发或轮换令牌", disabled) {
+			id, err := validateTokenNode(view.tokenNode)
+			view.tokenError = ""
+			switch {
+			case err != nil:
+				view.tokenError = err.Error()
+			default:
+				source := ""
+				for _, info := range snap.Tokens {
+					if info.NodeID == id {
+						source = info.Source
+						break
+					}
+				}
+				switch source {
+				case "config":
+					view.tokenError = "该节点的令牌由主机配置管理"
+				case "store":
+					a.confirm("轮换节点令牌", "旧令牌会立即失效，对应设备将断开连接。", "轮换令牌", func() { a.store.IssueToken(id) })
+				default:
+					a.store.IssueToken(id)
 				}
 			}
-			switch source {
-			case "config":
-				view.tokenError = "该节点的令牌由主机配置管理"
-			case "store":
-				a.confirm("轮换节点令牌", "旧令牌会立即失效，对应设备将断开连接。", "轮换令牌", func() { a.store.IssueToken(id) })
-			default:
-				a.store.IssueToken(id)
-			}
 		}
-	}
+	})
 	if token := snap.IssuedToken; token != nil {
-		muted(c, "请保存新令牌。关闭此对话框后无法再次查看明文。")
-		a.codeBlock(c, &view.tokenPane, token.Token, codeBlockOptions{
-			Key: "issued-token", Title: token.NodeID, Label: "节点令牌明文",
-			CopyID: "node-token", CopyLabel: "复制 Token", CopyToast: "令牌已复制",
+		p := paletteOf(c)
+		native.Column(c.Key("issued-token-box")).FillWidth().Gap(theme.Space2).Padding(theme.Space3).
+			Background(p.SageTint).Border(1, p.Sage).Radius(theme.Card).Children(func() {
+			text(c, "请立即保存新令牌，关闭此弹窗后无法再次查看明文。").FontSize(13).FontWeight(550).TextColor(p.Trunk)
+			a.codeBlock(c, &view.tokenPane, token.Token, codeBlockOptions{
+				Key: "issued-token", Title: token.NodeID, Label: "节点令牌明文",
+				CopyID: "node-token", CopyLabel: "复制 Token", CopyToast: "令牌已复制",
+			})
+			address := snap.HubURL
+			if len(snap.Runtime.Addresses) > 0 {
+				address = cmp.Or(snap.Runtime.Addresses[0], address)
+			}
+			native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
+				if secondary(c, "复制初始化命令", address == "") {
+					a.copyText(c, "node-token-init", tokenInitCommand(address, *token), "Linux 初始化命令已复制")
+				}
+				if strings.HasPrefix(address, "https://") {
+					muted(c, "自定义 CA 请设置 BANYAN_TLS_CA").FontSize(12)
+				}
+			})
 		})
-		address := snap.HubURL
-		if len(snap.Runtime.Addresses) > 0 {
-			address = cmp.Or(snap.Runtime.Addresses[0], address)
-		}
-		if secondary(c, "复制初始化命令", address == "") {
-			a.copyText(c, "node-token-init", tokenInitCommand(address, *token), "Linux 初始化命令已复制")
-		}
-		if strings.HasPrefix(address, "https://") {
-			muted(c, "使用自定义 CA 时，请在目标设备设置 BANYAN_TLS_CA。")
-		}
 	}
 	subheading(c, "已配置令牌")
 	if len(snap.Tokens) == 0 && snap.TokensError == "" {
 		muted(c, "暂无节点令牌")
 	}
 	for _, token := range snap.Tokens {
-		native.Row(c.Key(token.NodeID + "/" + token.Source)).FillWidth().Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
-			text(c, token.NodeID).Grow(1).Selectable()
+		insetRow(c.Key(token.NodeID + "/" + token.Source)).Wrap().Children(func() {
+			text(c, token.NodeID).Font(theme.Mono).FontSize(13).Grow(1).MinWidth(0).Selectable()
 			if token.Source == "store" {
 				role := token.Scope
-				if token.MobileUntil != 0 {
-					role = "手机 · " + role
-				}
 				if role == "" {
 					role = "动态签发"
 				}
@@ -414,7 +439,7 @@ func (a *App) tokensPanel(c *native.Context, snap state.AppSnapshot) {
 					muted(c, "限 "+token.Target)
 				}
 				if len(token.DevicePin) >= 12 {
-					muted(c, token.DevicePin[:12]+"…").Selectable()
+					muted(c, token.DevicePin[:12]+"…").Font(theme.Mono).Selectable()
 				}
 				if !token.CreatedAt.IsZero() {
 					muted(c, token.CreatedAt.Local().Format("01-02 15:04"))

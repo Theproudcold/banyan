@@ -756,9 +756,9 @@ func TestOnboardingRoleCard(t *testing.T) {
 			t.Errorf("role description %q Y = %v, want horizontal row near %v", description, bounds.Y, rowY)
 		}
 	}
-	click(t, tester, "手动输入 Token")
-	requireText(t, tester, "Token")
-	click(t, tester, "使用配对码")
+	clickControl(t, tester, native.RoleRadio, "访问密钥")
+	requireText(t, tester, "访问密钥")
+	clickControl(t, tester, native.RoleRadio, "配对码")
 	requireText(t, tester, "6 位配对码")
 	// Click the description, away from the role title and badge.
 	click(t, tester, "在这台电脑调度并执行任务")
@@ -769,7 +769,7 @@ func TestOnboardingRoleCard(t *testing.T) {
 	if tester.HasText("0.0.0.0:7788") {
 		t.Fatal("listen address should start collapsed")
 	}
-	click(t, tester, "高级：修改监听地址")
+	click(t, tester, "高级网络与中继设置")
 	requireText(t, tester, "监听地址")
 }
 
@@ -778,7 +778,7 @@ func TestDeviceIdentity(t *testing.T) {
 	snap.Nodes[0].RemoteAddr = "192.0.2.10"
 	app := New(&state.AppStore{}, nil, nil)
 	tester := shellTester(app, snap, 1200, 820)
-	for _, label := range []string{"主机模式", "Hub 已连接", "调度主机 开发主机 · 127.0.0.1:7788", "本机"} {
+	for _, label := range []string{"主机模式", "主机已连接", "开发主机", "127.0.0.1:7788", "本机"} {
 		requireText(t, tester, label)
 	}
 	click(t, tester, "构建设备")
@@ -794,7 +794,7 @@ func TestControlRoleSwitch(t *testing.T) {
 			app := New(&state.AppStore{}, nil, nil)
 			tester := shellTester(app, snap, 1200, 820)
 			requireText(t, tester, "远程控制")
-			requireText(t, tester, "Hub 已连接")
+			requireText(t, tester, "主机已连接")
 			clickControl(t, tester, native.RoleButton, "远程控制")
 			if !app.editingRole || app.form.mode != host.Control || app.form.address != address {
 				t.Fatal("sidebar role button did not open the current connection for editing")
@@ -814,10 +814,10 @@ func TestHostOnlySidebarAndServices(t *testing.T) {
 		requireText(t, tester, "切换")
 		requireText(t, tester, "仅调度 · 未启用本机接单")
 		if external {
-			requireText(t, tester, "已连本机 Hub")
+			requireText(t, tester, "已连本机主机")
 			requireText(t, tester, "本机 Hub 运行中（外部服务）")
 		} else {
-			requireText(t, tester, "Hub 已连接")
+			requireText(t, tester, "主机已连接")
 			requireText(t, tester, "主机运行中")
 		}
 		clickControl(t, tester, native.RoleButton, "主机模式")
@@ -879,7 +879,7 @@ func TestNodeCapabilityBadgesAndRefresh(t *testing.T) {
 	node.Devices = &protocol.DeviceCapabilities{GPUAvailable: true, DockerReady: true, ADBAuthorized: 2}
 	tester := native.NewTester(func(c *native.Context) {
 		c.SetTheme(app.nativeTheme(false))
-		app.nodeCard(c, snap, *node, false, nil)
+		app.nodeCard(c, snap, *node, false, nil, false, nil)
 	}, 600, 580)
 	for _, label := range []string{"claude", "gemini · 未就绪", "GPU", "Docker", "ADB · 2 台", "刷新能力"} {
 		requireText(t, tester, label)
@@ -1266,12 +1266,8 @@ func TestLinuxJoinContinuations(t *testing.T) {
 	}
 	logical := strings.ReplaceAll(command, "\\\n    ", "")
 	for _, want := range []string{
-		`hub='http://192.168.150.18:7788'`, `code='217483'`, `node_id=$(hostname) || exit`,
-		`jq -nc --arg code "$code" --arg node_id "$node_id" '{$code, scope:"worker", $node_id}'`,
-		`curl -fsS ${ca:+--cacert "$ca"} -H 'Content-Type: application/json' -d "$body" "$hub/api/pair/claim"`,
-		`jq -er 'select(.scope == "worker") | .token' <<<"$claim") || exit`,
-		`node_id=$(jq -er .node_id <<<"$claim") || exit`,
-		`banyan init --preset linux-server --hub-url "$hub" --token "$token" --node-id "$node_id" ${ca:+--tls-ca "$ca"} || exit`,
+		`hub='http://192.168.150.18:7788'`, `code='217483'`,
+		`banyan init --preset linux-server --hub-url "$hub" --pair-code "$code" ${ca:+--tls-ca "$ca"} || exit`,
 	} {
 		if !strings.Contains(logical, want) {
 			t.Errorf("joining command missing %q", want)
@@ -1917,12 +1913,132 @@ func TestSessionTaskView(t *testing.T) {
 	requireText(t, tester, "构建工作区，运行中")
 	tester.Key(native.Cmd, native.KeyA)
 	tester.Type("没有匹配的设备")
-	requireText(t, tester, "没有符合搜索条件的会话")
+	requireText(t, tester, "没有符合条件的会话")
 
 	click(t, tester, "停止会话")
 	if !app.confirmOpen || app.confirmBody != "将取消会话中仍在进行的调用。" || app.confirmAction == nil {
 		t.Fatal("stop session did not open confirmation")
 	}
+}
+
+func TestThreeTierJobAndSessionOutcomes(t *testing.T) {
+	now := time.Now()
+	t.Run("non-zero job", func(t *testing.T) {
+		store, _ := newUIStore(t)
+		app := New(store, nil, nil)
+		app.page = jobsPage
+		snap := desktopFixture()
+		snap.TaskViewMode = state.TaskViewJobs
+		job := protocol.JobRecord{
+			JobResult: protocol.JobResult{JobID: firstFixtureJob, Status: protocol.Failed, FailureKind: protocol.FailureExitCode, ExitCode: 1},
+			NodeID:    "runner", DeliveryPath: "bridge", DeliveryRegion: "east",
+			Request:   protocol.JobRequest{Kind: protocol.Command, Command: "go test"},
+			CreatedAt: now, UpdatedAt: now,
+		}
+		snap.Jobs = []state.Job{{ID: job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Status: job.Status, FailureKind: job.FailureKind, ExitCode: job.ExitCode, Command: job.Request.Command, CreatedAt: now, Terminal: true}}
+		snap.SelectedJobID = job.JobID
+		snap.SelectedJob = &job
+		tester := shellTester(app, snap, 1400, 950)
+		requireText(t, tester, "退出码 1")
+		requireText(t, tester, "已送达并回传（加密中继 · east）")
+		requireText(t, tester, "非 0 退出（退出码 1）")
+		if tester.HasText("链路中断") {
+			t.Fatal("non-zero exit was rendered as 链路中断")
+		}
+	})
+	t.Run("timeout job", func(t *testing.T) {
+		store, _ := newUIStore(t)
+		app := New(store, nil, nil)
+		app.page = jobsPage
+		snap := desktopFixture()
+		snap.TaskViewMode = state.TaskViewJobs
+		job := protocol.JobRecord{
+			JobResult: protocol.JobResult{JobID: firstFixtureJob, Status: protocol.Failed, FailureKind: protocol.FailureTimeout, ExitCode: -1},
+			NodeID:    "runner", DeliveryPath: "bridge", DeliveryRegion: "east",
+			Request:   protocol.JobRequest{Kind: protocol.Command, Command: "go test"},
+			CreatedAt: now, UpdatedAt: now,
+		}
+		snap.Jobs = []state.Job{{ID: job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Status: job.Status, FailureKind: job.FailureKind, ExitCode: job.ExitCode, Command: job.Request.Command, CreatedAt: now, Terminal: true}}
+		snap.SelectedJobID = job.JobID
+		snap.SelectedJob = &job
+		tester := shellTester(app, snap, 1400, 950)
+		requireText(t, tester, "执行超时")
+		requireText(t, tester, "已送达并回传（加密中继 · east）")
+		if tester.HasText("链路中断") || tester.HasText("-1") {
+			t.Fatal("timeout rendered as 链路中断 or exposed -1")
+		}
+	})
+	t.Run("exec error job", func(t *testing.T) {
+		store, _ := newUIStore(t)
+		app := New(store, nil, nil)
+		app.page = jobsPage
+		snap := desktopFixture()
+		snap.TaskViewMode = state.TaskViewJobs
+		job := protocol.JobRecord{
+			JobResult: protocol.JobResult{JobID: firstFixtureJob, Status: protocol.Failed, FailureKind: protocol.FailureExecError, ExitCode: -1},
+			NodeID:    "runner", DeliveryPath: "lan",
+			Request:   protocol.JobRequest{Kind: protocol.Command, Command: "missing-bin"},
+			CreatedAt: now, UpdatedAt: now,
+		}
+		snap.Jobs = []state.Job{{ID: job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Status: job.Status, FailureKind: job.FailureKind, ExitCode: job.ExitCode, Command: job.Request.Command, CreatedAt: now, Terminal: true}}
+		snap.SelectedJobID = job.JobID
+		snap.SelectedJob = &job
+		tester := shellTester(app, snap, 1400, 950)
+		requireText(t, tester, "远端无法启动")
+		requireText(t, tester, "已送达并回传（局域网直连）")
+		if tester.HasText("链路中断") {
+			t.Fatal("exec error rendered as 链路中断")
+		}
+	})
+	t.Run("transport failed job", func(t *testing.T) {
+		store, _ := newUIStore(t)
+		app := New(store, nil, nil)
+		app.page = jobsPage
+		snap := desktopFixture()
+		snap.TaskViewMode = state.TaskViewJobs
+		job := protocol.JobRecord{
+			JobResult: protocol.JobResult{JobID: firstFixtureJob, Status: protocol.Failed, FailureKind: protocol.FailureTransport, ExitCode: -1},
+			NodeID:    "runner", DeliveryPath: "bridge", DeliveryRegion: "east",
+			Request:   protocol.JobRequest{Kind: protocol.Command, Command: "go test"},
+			CreatedAt: now, UpdatedAt: now,
+		}
+		snap.Jobs = []state.Job{{ID: job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Status: job.Status, FailureKind: job.FailureKind, ExitCode: job.ExitCode, Command: job.Request.Command, CreatedAt: now, Terminal: true}}
+		snap.SelectedJobID = job.JobID
+		snap.SelectedJob = &job
+		tester := shellTester(app, snap, 1400, 950)
+		requireText(t, tester, "链路中断")
+		requireText(t, tester, "链路中断 · 未收到回执（加密中继 · east）")
+		if tester.HasText("-1") {
+			t.Fatal("negative exit code -1 should be hidden")
+		}
+	})
+	t.Run("recovered session", func(t *testing.T) {
+		store, _ := newUIStore(t)
+		app := New(store, nil, nil)
+		app.page = jobsPage
+		snap := desktopFixture()
+		snap.TaskViewMode = state.TaskViewSessions
+		summary := protocol.SessionSummary{
+			SessionID: "recovered", Title: "修复测试", Origin: protocol.OriginDesktop,
+			Status: protocol.Succeeded, JobCount: 2, FailedCount: 1, NonZeroCount: 1,
+			NodeIDs: []string{"runner"}, CreatedAt: now, UpdatedAt: now,
+		}
+		passed := protocol.JobRecord{
+			JobResult: protocol.JobResult{JobID: secondFixtureJob, Status: protocol.Succeeded, ExitCode: 0},
+			NodeID:    "runner", Request: protocol.JobRequest{Kind: protocol.Command, Command: "go test"},
+		}
+		failed := protocol.JobRecord{
+			JobResult: protocol.JobResult{JobID: firstFixtureJob, Status: protocol.Failed, FailureKind: protocol.FailureExitCode, ExitCode: 1, ErrorHighlights: []string{"FAIL pkg"}},
+			NodeID:    "runner", Request: protocol.JobRequest{Kind: protocol.Command, Command: "go test"},
+		}
+		snap.Sessions = []protocol.SessionSummary{summary}
+		snap.SelectedSessionID = summary.SessionID
+		snap.SelectedSession = &protocol.SessionDetail{SessionSummary: summary, Jobs: []protocol.JobRecord{passed, failed}}
+		tester := shellTester(app, snap, 1400, 950)
+		requireText(t, tester, "已完成")
+		requireText(t, tester, "含 1 次非 0 退出")
+		requireText(t, tester, "远端执行异常")
+	})
 }
 
 func TestPluginPendingChanges(t *testing.T) {
@@ -2282,10 +2398,10 @@ func TestSettingsSaveDesktopPreferences(t *testing.T) {
 	tester := native.NewTester(func(c *native.Context) {
 		c.SetTheme(app.nativeTheme(false))
 		app.shell(c, store.Snapshot())
-	}, 1040, 900)
+	}, 1040, 1000)
 	requireText(t, tester, "保存执行设置")
 	click(t, tester, "高级执行设置")
-	requireText(t, tester, "Codex 默认参数（每行一项）")
+	requireText(t, tester, "多 Agent 配置")
 	click(t, tester, "切换登录后启动")
 	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return s.Prefs.StartOnLogin && !s.Busy })
 	select {
@@ -2323,12 +2439,14 @@ func TestSettingsSaveMultipleAgents(t *testing.T) {
 	click(t, tester, "高级执行设置")
 	tester.Advance(time.Second)
 	requireText(t, tester, "多 Agent 配置")
+	clickControl(t, tester, native.RolePopUpButton, "配置 Agent")
+	requireText(t, tester, "custom-cli")
+	click(t, tester, "claude")
 	clickControl(t, tester, native.RoleTextField, "可执行文件（留空使用默认）")
 	tester.Type("claude-tool")
 	clickControl(t, tester, native.RolePopUpButton, "启用方式")
 	click(t, tester, "禁用")
 	clickControl(t, tester, native.RolePopUpButton, "配置 Agent")
-	requireText(t, tester, "custom-cli")
 	click(t, tester, "gemini")
 	clickControl(t, tester, native.RoleTextField, "默认参数（每行一项）")
 	tester.Type("--gemini-flag")
@@ -2342,7 +2460,7 @@ func TestSettingsSaveMultipleAgents(t *testing.T) {
 	clickControl(t, tester, native.RoleTextField, "可执行文件（留空使用默认）")
 	tester.Key(native.Cmd, native.KeyA)
 	tester.Type("codex-tool")
-	clickControl(t, tester, native.RoleTextField, "Codex 默认参数（每行一项）")
+	clickControl(t, tester, native.RoleTextField, "默认参数（每行一项）")
 	tester.Type("--codex-flag")
 	click(t, tester, "保存执行设置")
 	awaitSnapshot(t, store, func(s state.AppSnapshot) bool { return !s.Busy && s.Settings.CodexBin == "codex-tool" })

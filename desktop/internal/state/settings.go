@@ -116,6 +116,7 @@ func (s *AppStore) RefreshNodeCapabilities(nodeID string) {
 				next = append(next, nodeFromInfo(node))
 			} else {
 				next[index] = nodeFromInfo(node)
+				next[index].preserveIdentity(s.snap.Nodes[index])
 			}
 			s.snap.Nodes = next
 			s.snap.Notice = Notice{Message: "设备能力已刷新"}

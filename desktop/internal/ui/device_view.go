@@ -9,6 +9,7 @@ import (
 	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
 	"banyan/internal/deviceart"
+	"banyan/internal/hub"
 	"banyan/internal/protocol"
 	"banyan/internal/sshhost"
 	native "github.com/egoist/mygo/ui"
@@ -204,12 +205,35 @@ func (a *App) deviceTile(c *native.Context, snap state.AppSnapshot, d deviceEntr
 					}
 				})
 				os := strings.Trim(strings.Join([]string{platformName(n.OS), n.Arch}, " · "), " ·")
+				if len(n.Group.Candidates) > 0 {
+					os = "疑似重复 · " + os
+				} else if n.Group.Revision != "" && len(d.registrations) > 1 {
+					os = fmt.Sprintf("已合并 %d 个注册 · %s", len(d.registrations), os)
+				} else if len(d.registrations) > 1 && n.DeviceFingerprint == "" {
+					os = "身份未验证 · " + os
+				}
 				muted(c, cmp.Or(os, "系统未知")).FontSize(13).MaxLines(1)
 			})
 		})
 		if b.Clicked() {
 			open()
 		}
+	}
+	panel := func() native.Element {
+		el := card(c).MinWidth(0)
+		border := p.Line
+		if d.local {
+			border = p.LocalBorder
+		}
+		bg := p.Surface
+		if !n.Online {
+			bg = p.Page
+			if c.Theme().Dark {
+				bg = p.Inset
+			}
+		}
+		hoverSurface(c, el, bg, border, false, false)
+		return el
 	}
 	meters := func() {
 		native.Row(c).FillWidth().Gap(theme.Space4).Children(func() {
@@ -224,12 +248,9 @@ func (a *App) deviceTile(c *native.Context, snap state.AppSnapshot, d deviceEntr
 					}
 					native.Row(c).FillWidth().Justify(native.SpaceBetween).Children(func() {
 						muted(c, label).FontSize(13)
-						text(c, caption).FontSize(13).FontWeight(600)
+						native.Text(c, caption).Font(theme.Mono).FontSize(13).FontWeight(600).TextColor(p.Ink)
 					})
-					ink := p.Leaf
-					if value >= 85 {
-						ink = p.Amber
-					}
+					ink := metricColor(p, value)
 					native.Progress(c, value/100).FillWidth().Height(5).TextColor(ink).Background(p.Raised).Radius(theme.Meter).Label(label + " " + caption)
 				})
 			}
@@ -246,7 +267,10 @@ func (a *App) deviceTile(c *native.Context, snap state.AppSnapshot, d deviceEntr
 		} else if d.running > 0 && n.Paused {
 			info = "暂停接单 · " + info
 		}
-		muted(c, info).FontSize(13).MaxLines(1).Tooltip(info).MinWidth(0)
+		native.Row(c).FillWidth().Gap(6).AlignItems(native.Center).MinWidth(0).Children(func() {
+			native.Icon(c, iconPlugin).Size(14, 14).Shrink(0).TextColor(p.Muted)
+			muted(c, info).FontSize(13).MaxLines(1).Tooltip(info).MinWidth(0)
+		})
 	}
 	more := func() {
 		btn := native.ButtonBase(c.Key("more")).Role(native.RoleButton).Label("更多操作 · "+name).Size(30, 30).Radius(theme.Control).Tooltip("设备详情与操作").AlignItems(native.Center).Justify(native.Center)
@@ -257,7 +281,7 @@ func (a *App) deviceTile(c *native.Context, snap state.AppSnapshot, d deviceEntr
 		}
 	}
 	if compact {
-		devicePanel(c, d.local).Padding(12, 16).Children(func() {
+		panel().Padding(10, 14).Children(func() {
 			native.Row(c).Gap(theme.Space4).AlignItems(native.Center).FillWidth().Children(func() {
 				title()
 				if w >= 825 {
@@ -272,7 +296,7 @@ func (a *App) deviceTile(c *native.Context, snap state.AppSnapshot, d deviceEntr
 		})
 		return
 	}
-	devicePanel(c, d.local).Gap(theme.Space4).Children(func() {
+	panel().Gap(theme.Space3).Children(func() {
 		native.Row(c).FillWidth().Gap(5).Children(func() { title(); more() })
 		meters()
 		facts()
@@ -330,7 +354,11 @@ func (a *App) deviceAction(c *native.Context, snap state.AppSnapshot, d deviceEn
 	case !canDispatchTo(snap, n.ID) || !acceptingTasks(n):
 		action, run = "设备详情", open
 	}
-	native.Row(c).FillWidth().Gap(6).AlignItems(native.Center).Children(func() {
+	row := native.Row(c).FillWidth().Gap(6).AlignItems(native.Center)
+	if d.running > 0 {
+		row.Padding(4, 8).Background(paletteOf(c).SageTint).Radius(theme.Control)
+	}
+	row.Children(func() {
 		statusDot(c, stateText, tone).Shrink(0)
 		b := rowButton(c.Key("device-primary"), action, snap.Busy || snap.Submitting).MinWidth(0).Grow(1).Justify(native.End).MinHeight(30).Gap(5).PaddingX(4).Tooltip(action)
 		ghostHover(c, b)
@@ -362,13 +390,16 @@ func (a *App) deviceInspector(c *native.Context, snap state.AppSnapshot) {
 			if !d.node.Online && d.ssh != nil {
 				a.sshHostCard(c, snap, *d.ssh)
 			} else {
+				a.deviceGroupControls(c, snap, d)
+				embedded := len(d.registrations) == 1
 				for _, n := range d.registrations {
-					a.nodeCard(c.Key(n.ID), snap, *n, localRegistration(snap, n), d.ssh)
-				}
-				for _, j := range d.active {
-					if ghostAction(c.Key(j.JobID), activityTitle(j)+" · 查看日志") {
-						a.deviceJobs(snap, j.NodeID, "", j.JobID)
+					var jobs []protocol.WatchdogJobHealth
+					for _, j := range d.active {
+						if j.NodeID == n.ID {
+							jobs = append(jobs, j)
+						}
 					}
+					a.nodeCard(c.Key(n.ID), snap, *n, localRegistration(snap, n), d.ssh, embedded, jobs)
 				}
 			}
 			if a.sshForm != nil || a.sshLogOpen || a.sshRemoveOpen || a.nodeConfigOpen || a.page != nodesPage {
@@ -378,6 +409,41 @@ func (a *App) deviceInspector(c *native.Context, snap state.AppSnapshot) {
 		}
 		muted(c, "设备已移除")
 	})
+}
+
+func (a *App) deviceGroupControls(c *native.Context, snap state.AppSnapshot, d deviceEntry) {
+	n := d.node
+	if n.Group.Revision == "" {
+		if len(d.registrations) > 1 && n.DeviceFingerprint == "" {
+			muted(c, "旧版注册的局域网地址、名称和系统信息相同，已临时折叠，设备身份尚未验证。")
+		}
+		return
+	}
+	canEdit := snap.Connection == state.Connected && !snap.WorkerOnly && !snap.Busy && (snap.Access.Scope == "" || snap.Access.Scope == hub.PairScopeAdmin)
+	if len(d.registrations) > 1 {
+		muted(c, fmt.Sprintf("已合并 %d 个注册，各自的任务和权限独立保留。", len(d.registrations)))
+		if canEdit && n.Group.Confirmed && ghostAction(c.Key("split-device"), "撤销手动合并") {
+			a.devices.inspecting = false
+			a.confirm("撤销手动合并", "将按公钥重新分组，所有任务继续在原设备运行。", "撤销合并", func() {
+				a.store.UpdateDeviceGroup(hub.DeviceGroupRequest{Action: "split", NodeID: n.ID, Revision: n.Group.Revision})
+			})
+		}
+	}
+	for _, id := range n.Group.Candidates {
+		idx := slices.IndexFunc(snap.Nodes, func(other state.Node) bool { return other.ID == id })
+		if idx < 0 {
+			continue
+		}
+		other := snap.Nodes[idx]
+		muted(c, fmt.Sprintf("疑似重复 · %s（%s） · 公钥 %s", other.Name, id, other.DeviceFingerprint[:min(12, len(other.DeviceFingerprint))])).Selectable()
+		if canEdit && ghostAction(c.Key("merge-"+id), "核对并合并") {
+			a.devices.inspecting = false
+			body := fmt.Sprintf("%s 与 %s 的硬件指纹相同，公钥不同。请确认这两组注册属于同一台设备。合并只改变设备列表，原连接、权限和任务保持不变。", n.ID, id)
+			a.confirm("确认合并设备", body, "合并设备", func() {
+				a.store.UpdateDeviceGroup(hub.DeviceGroupRequest{Action: "merge", NodeID: n.ID, Revision: n.Group.Revision, OtherID: id, OtherRevision: other.Group.Revision})
+			})
+		}
+	}
 }
 
 func (a *App) deviceJobs(snap state.AppSnapshot, nodeID, status, id string) {

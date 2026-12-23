@@ -56,11 +56,13 @@ type Notice struct {
 }
 
 type Job struct {
-	ID, NodeID, Kind, Status, Command string
-	Agent, Model                      string
-	CommandSummary                    string
-	CreatedAt                         time.Time
-	Terminal                          bool
+	ID, NodeID, Kind, Status, Command        string
+	ExitCode                                 int
+	FailureKind, DeliveryPath, DeliveryRegion string
+	Agent, Model                             string
+	CommandSummary                           string
+	CreatedAt                                time.Time
+	Terminal                                 bool
 }
 
 // JobCommandSummary formats a compact, single-line title for a job.
@@ -89,22 +91,37 @@ func JobCommandSummary(job protocol.JobRecord) string {
 }
 
 type Node struct {
-	MaxConcurrentJobs            int
-	Draining, Drained, NodeDrain bool
-	Network                      protocol.NetworkMetrics
-	ID, Name, OS, Arch, Role     string
-	RemoteAddr                   string
-	Online, Paused               bool
-	Metrics                      protocol.NodeMetrics
-	Plugins                      []string
-	Capabilities                 []string
-	Agents                       []protocol.AgentStatus
-	Devices                      *protocol.DeviceCapabilities
-	CapabilityRev                uint64
+	Group                                  RegistrationGroup
+	MaxConcurrentJobs                      int
+	Draining, Drained, NodeDrain           bool
+	Network                                protocol.NetworkMetrics
+	ID, Name, OS, Arch, Role               string
+	RemoteAddr                             string
+	DeviceFingerprint, HardwareFingerprint string
+	HardwareChanged                        bool
+	Online, Paused                         bool
+	Metrics                                protocol.NodeMetrics
+	Plugins                                []string
+	Capabilities                           []string
+	Agents                                 []protocol.AgentStatus
+	Devices                                *protocol.DeviceCapabilities
+	CapabilityRev                          uint64
+}
+
+type RegistrationGroup struct {
+	PrimaryID, Revision string
+	Candidates          []string
+	Confirmed           bool
+}
+
+func (n *Node) preserveIdentity(previous Node) {
+	n.Group = previous.Group
+	n.DeviceFingerprint, n.HardwareFingerprint, n.HardwareChanged = previous.DeviceFingerprint, previous.HardwareFingerprint, previous.HardwareChanged
 }
 
 func nodeFromInfo(node protocol.NodeInfo) Node {
 	entry := Node{ID: node.NodeID, Name: node.Name, OS: node.OS, Arch: node.Arch, Role: node.Role,
+		DeviceFingerprint: node.DeviceFingerprint, HardwareFingerprint: node.HardwareFingerprint, HardwareChanged: node.HardwareChanged,
 		RemoteAddr: node.RemoteAddr, Online: node.Online, Paused: node.Paused, Metrics: node.Metrics, MaxConcurrentJobs: node.MaxConcurrentJobs,
 		Network: node.Network, Draining: node.Draining, Drained: node.Drained, NodeDrain: node.NodeDrain,
 		Capabilities: node.Capabilities, Agents: node.Agents, CapabilityRev: node.CapabilityRev}
@@ -118,10 +135,10 @@ func nodeFromInfo(node protocol.NodeInfo) Node {
 }
 
 type AppSnapshot struct {
-	Update                                         UpdateStatus
-	Regions                                        []bridge.RegionStatus
-	RegionConfig, MobileURL, MobileCert, MobileKey string
-	BridgeReady                                    bool
+	Update       UpdateStatus
+	Regions      []bridge.RegionStatus
+	RegionConfig string
+	BridgeReady  bool
 	Access                                         hub.Access
 	GlobalDrain, Drained                           bool
 	HubPin, BridgeAddr, BridgeCA                   string
@@ -183,7 +200,7 @@ type AppSnapshot struct {
 }
 
 type ConnectionInput struct {
-	RegionConfig, MobileURL, MobileCert, MobileKey    string
+	RegionConfig                                      string
 	BridgeAddr, BridgeCA, InviteFile                  string
 	Mode                                              host.Mode
 	NodeName, ListenAddr, Address, Code, Token, TLSCA string
@@ -191,6 +208,7 @@ type ConnectionInput struct {
 }
 
 type claimedPair struct {
+	hubPin                              string
 	address, code, tlsCA, scope, nodeID string
 	result                              hub.ClaimResult
 }
@@ -268,6 +286,7 @@ func (s *AppStore) Snapshot() AppSnapshot {
 	snap.Runtime.Addresses = copySlice(snap.Runtime.Addresses)
 	snap.Nodes = copySlice(snap.Nodes)
 	for i, node := range snap.Nodes {
+		node.Group.Candidates = copySlice(node.Group.Candidates)
 		node.Plugins = copySlice(node.Plugins)
 		node.Capabilities = copySlice(node.Capabilities)
 		node.Agents = cloneAgentStatuses(node.Agents)
@@ -749,7 +768,6 @@ func (s *AppStore) publish(core config.Config, prefs host.DesktopConfig, runtime
 	snap.BridgeAddr, snap.BridgeCA, snap.HubPin = core.BridgeAddr, core.BridgeCA, core.HubPin
 	if prefs.Mode == host.Host {
 		snap.RegionConfig = config.FormatRegions(core.BridgeRegions)
-		snap.MobileURL, snap.MobileCert, snap.MobileKey = core.MobileURL, core.MobileCert, core.MobileKey
 	}
 	s.snap = snap
 	s.changedLocked()
@@ -766,7 +784,6 @@ func (s *AppStore) Connect(input ConnectionInput) {
 				return err
 			}
 			core.BridgeRegions = regions
-			core.MobileURL, core.MobileCert, core.MobileKey = strings.TrimSpace(input.MobileURL), strings.TrimSpace(input.MobileCert), strings.TrimSpace(input.MobileKey)
 			core.HubPin, core.BridgeAddr, core.BridgeCA = "", strings.TrimSpace(input.BridgeAddr), strings.TrimSpace(input.BridgeCA)
 			core.ListenAddr = cmp.Or(strings.TrimSpace(input.ListenAddr), core.ListenAddr)
 			if prefs.Mode != "" && prefs.Mode != host.Host {
@@ -865,12 +882,26 @@ func (s *AppStore) verify(input ConnectionInput, core *config.Config) (string, e
 		}
 		claim := s.claimed
 		if claim.address != address || claim.code != code || claim.tlsCA != core.TLSCA || claim.scope != scope || claim.nodeID != nodeID {
-			result, err := api.ClaimPairCodeWithOptions(s.ctx, code, scope, nodeID)
+			var result hub.ClaimResult
+			if input.Mode == host.Worker {
+				candidate := *core
+				candidate.HubURL = address
+				var previousID, previousToken string
+				if s.Snapshot().Prefs.Mode == host.Worker && s.core.HubURL == address {
+					candidate.HubPin = s.core.HubPin
+					previousID, previousToken = s.core.NodeID, s.core.Token
+				}
+				result.HubName, err = bridge.PairWorker(s.ctx, &candidate, code, previousID, previousToken)
+				result.Token, result.NodeID, result.Scope = candidate.Token, candidate.NodeID, scope
+				core.HubPin = candidate.HubPin
+			} else {
+				result, err = api.ClaimPairCodeWithOptions(s.ctx, code, scope, nodeID)
+			}
 			if err != nil {
 				return "", err
 			}
 			s.logs.remember(result.Token)
-			claim = claimedPair{address: address, code: code, tlsCA: core.TLSCA, scope: scope, nodeID: nodeID, result: result}
+			claim = claimedPair{address: address, code: code, tlsCA: core.TLSCA, scope: scope, nodeID: nodeID, result: result, hubPin: core.HubPin}
 			s.claimed = claim
 		}
 		if input.Mode == host.Control && claim.result.Scope == hub.PairScopeWorker {
@@ -880,6 +911,7 @@ func (s *AppStore) verify(input ConnectionInput, core *config.Config) (string, e
 			return "", errors.New("主机未签发副机凭据，请升级主机并重新生成配对码")
 		}
 		token, name = claim.result.Token, claim.result.HubName
+		core.HubPin = claim.hubPin
 		if claim.result.NodeID != "" {
 			core.NodeID = claim.result.NodeID
 		}
@@ -1006,7 +1038,7 @@ func (s *AppStore) verifyRuntime(core config.Config, prefs host.DesktopConfig, a
 		if prefs.Mode == host.Control || !prefs.LocalWorker {
 			return err
 		}
-		for _, node := range status.Nodes {
+		for _, node := range status.Registrations() {
 			if node.NodeID == core.NodeID && node.Online && node.Name == core.NodeName {
 				return nil
 			}
@@ -1114,7 +1146,16 @@ func (s *AppStore) Maintenance(id, action string) {
 		return s.api.Maintenance(s.ctx, id, action)
 	})
 }
-func (s *AppStore) CreateInvite(address, scope, target string, mobile bool) {
+
+func (s *AppStore) UpdateDeviceGroup(change hub.DeviceGroupRequest) {
+	s.run(func() error {
+		if s.api == nil {
+			return errors.New("请先连接主机")
+		}
+		return s.api.UpdateDeviceGroup(s.ctx, change)
+	})
+}
+func (s *AppStore) CreateInvite(address, scope, target string) {
 	s.run(func() error {
 		if s.api == nil {
 			return errors.New("请先连接主机")
@@ -1123,7 +1164,7 @@ func (s *AppStore) CreateInvite(address, scope, target string, mobile bool) {
 		s.snap.Invite = hub.InviteResult{}
 		s.changedLocked()
 		s.mu.Unlock()
-		result, err := s.api.Invite(s.ctx, address, scope, target, mobile)
+		result, err := s.api.Invite(s.ctx, address, scope, target)
 		if err != nil {
 			return err
 		}
@@ -1420,7 +1461,8 @@ func (s *AppStore) applyJobPageLocked(page client.JobPage, jobsErr error) {
 		s.snap.Jobs = make([]Job, 0, len(page.Items))
 		for _, job := range page.Items {
 			s.snap.Jobs = append(s.snap.Jobs, Job{
-				ID: job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Status: job.Status,
+				ID: job.JobID, NodeID: job.NodeID, Kind: job.Request.Kind, Status: job.Status, ExitCode: job.ExitCode,
+				FailureKind: job.FailureKind, DeliveryPath: job.DeliveryPath, DeliveryRegion: job.DeliveryRegion,
 				Agent: job.Agent, Model: job.Model,
 				Command: job.Request.Command, CommandSummary: JobCommandSummary(job),
 				CreatedAt: job.CreatedAt, Terminal: job.Terminal(),
@@ -1459,16 +1501,23 @@ func (s *AppStore) applyStatusLocked(status hub.Status, err error, health host.L
 	s.snap.Access, s.snap.GlobalDrain, s.snap.Drained = status.Access, status.GlobalDrain, status.Drained
 	s.snap.BridgeReady = status.BridgeReady
 	s.snap.Regions = status.BridgeRegions
-	if status.MobileURL != "" {
-		s.snap.MobileURL = status.MobileURL
-	}
 	if status.HubPin != "" {
 		s.snap.HubPin = status.HubPin
 	}
 	s.snap.ReturnedBytes = status.Stats.TotalReturnedBytes
 	s.snap.Nodes = make([]Node, 0, len(status.Nodes))
 	for _, node := range status.Nodes {
-		s.snap.Nodes = append(s.snap.Nodes, nodeFromInfo(node))
+		primary := nodeFromInfo(node)
+		group := status.DeviceGroups[node.NodeID]
+		if status.DeviceGroups != nil || node.DeviceFingerprint != "" {
+			primary.Group = RegistrationGroup{PrimaryID: node.NodeID, Revision: group.Revision, Candidates: group.Candidates, Confirmed: group.Confirmed}
+		}
+		s.snap.Nodes = append(s.snap.Nodes, primary)
+		for _, member := range group.Aliases {
+			alias := nodeFromInfo(member)
+			alias.Group.PrimaryID = node.NodeID
+			s.snap.Nodes = append(s.snap.Nodes, alias)
+		}
 	}
 	return true
 }
@@ -1490,7 +1539,9 @@ func (s AppSnapshot) LocalNode() (Node, bool) {
 func (s AppSnapshot) OnlineAndRunning() (online, running int) {
 	for _, node := range s.Nodes {
 		if node.Online {
-			online++
+			if node.Group.PrimaryID == "" || node.Group.PrimaryID == node.ID {
+				online++
+			}
 			running += node.Metrics.ActiveJobs
 		}
 	}

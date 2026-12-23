@@ -21,9 +21,6 @@ import (
 const UpgradePath = "/api/link"
 
 func dialRelay(ctx context.Context, addr, ca string, id *Identity, pin string, onReady func() func()) (net.Conn, error) {
-	return dialRoute(ctx, addr, ca, id, pin, onReady, hostMode)
-}
-func dialRoute(ctx context.Context, addr, ca string, id *Identity, pin string, onReady func() func(), mode byte) (net.Conn, error) {
 	outer, err := tlsutil.ClientConfig(ca)
 	if err != nil {
 		return nil, err
@@ -47,12 +44,12 @@ func dialRoute(ctx context.Context, addr, ca string, id *Identity, pin string, o
 	var hello []byte
 	if id != nil {
 		key := id.cert.PrivateKey.(ed25519.PrivateKey)
-		challenge, err := hostProof(conn.ConnectionState(), mode)
+		challenge, err := proof(conn.ConnectionState())
 		if err != nil {
 			conn.Close()
 			return nil, err
 		}
-		hello = append([]byte{mode}, key.Public().(ed25519.PublicKey)...)
+		hello = append([]byte{hostMode}, key.Public().(ed25519.PublicKey)...)
 		hello = append(hello, ed25519.Sign(key, challenge)...)
 	} else {
 		if !ValidPin(pin) {

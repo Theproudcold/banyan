@@ -179,6 +179,9 @@ func newWorker(cfg config.Config, stdio bool, options ...Option) (*Worker, error
 	}
 	cfg = cloneWorkerConfig(cfg)
 	info := protocol.NodeInfo{NodeID: cfg.NodeID, OS: runtime.GOOS, Arch: runtime.GOARCH, Role: cfg.Role, Labels: cfg.Labels}
+	if !stdio && bridge.ValidPin(cfg.HubPin) {
+		info.HardwareFingerprint = hardwareFingerprint(cfg.HubPin, hardwareUUID())
+	}
 	applyNodeSettings(&info, cfg)
 	collector := new(metrics.Collector)
 	worker := &Worker{

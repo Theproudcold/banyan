@@ -282,7 +282,8 @@ func summarizeSession(id string, jobs []storedJob) protocol.SessionSummary {
 	latest := jobs[0]
 	summary := protocol.SessionSummary{
 		SessionID: id, JobCount: len(jobs), LatestJobID: latest.JobID, LatestKind: latest.Request.Kind,
-		LatestCommand: logclean.Redact(latest.Request.Command), LatestStatus: latest.Status, CreatedAt: jobs[len(jobs)-1].CreatedAt,
+		LatestCommand: logclean.Redact(latest.Request.Command), LatestStatus: latest.Status, LatestExitCode: latest.ExitCode,
+		LatestFailureKind: latest.NormalizedFailureKind(), CreatedAt: jobs[len(jobs)-1].CreatedAt,
 	}
 	statuses := make(map[string]int)
 	nodes := make(map[string]struct{})
@@ -312,6 +313,14 @@ func summarizeSession(id string, jobs []storedJob) protocol.SessionSummary {
 				summary.ErrorSummary = cmp.Or(job.ErrorHighlights[0], job.Summary)
 			}
 		}
+		switch job.NormalizedFailureKind() {
+		case protocol.FailureTransport:
+			summary.DeliveryFailedCount++
+		case protocol.FailureExitCode:
+			summary.NonZeroCount++
+		case protocol.FailureTimeout, protocol.FailureExecError:
+			summary.RemoteErrorCount++
+		}
 		statuses[job.Status]++
 		if job.DiffPatch != "" || job.DiffArtifactID != "" || len(job.ChangedFiles) > 0 {
 			summary.DiffCount++
@@ -337,7 +346,7 @@ func summarizeSession(id string, jobs []storedJob) protocol.SessionSummary {
 		summary.Status = protocol.Running
 	case statuses[protocol.Cancelling] > 0:
 		summary.Status = protocol.Cancelling
-	case summary.FailedCount > 0 && (latest.Status == protocol.Failed || statuses[protocol.Succeeded] == 0):
+	case summary.DeliveryFailedCount > 0 || (summary.FailedCount > 0 && (latest.Status == protocol.Failed || statuses[protocol.Succeeded] == 0)):
 		summary.Status = protocol.Failed
 	case statuses[protocol.Cancelled] > 0 && (latest.Status == protocol.Cancelled || statuses[protocol.Succeeded] == 0):
 		summary.Status = protocol.Cancelled

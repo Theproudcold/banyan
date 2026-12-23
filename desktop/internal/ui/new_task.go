@@ -165,8 +165,10 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 			if form.kind == taskKindWorkflow && snap.Paused {
 				banner(c, "集群已暂停接单，请先恢复调度", caution)
 			}
-			native.Scroll(c).FillWidth().Height(620).MinHeight(0).Children(func() {
-				native.Column(c).FillWidth().Gap(theme.Space3).Padding(0, 8).Children(func() {
+			_, height := c.Size()
+			scrollHeight := min(560, max(220, height-250))
+			native.Scroll(c).FillWidth().Height(scrollHeight).MinHeight(0).Children(func() {
+				native.Column(c).FillWidth().Gap(theme.Space3).Padding(0, 8, theme.Space2, 8).Children(func() {
 					if form.kind != taskKindWorkflow {
 						text(c, "目标设备")
 						if target, changed := selectValue(c, "目标设备", form.target, deviceChoices(snap, "自动选择设备", form.target, true), snap.Submitting); changed {
@@ -194,16 +196,16 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 							if agent, changed := selectValue(c, "Agent", form.agent, agents, snap.Submitting); changed {
 								form.agent, form.agentChosen = agent, true
 							}
-							formArea(c, "任务说明", &form.prompt, 112, snap.Submitting)
+							formAreaPlaceholder(c, "任务说明", "描述希望 Agent 完成的目标或改动范围…", &form.prompt, 112, snap.Submitting)
 							a.taskRepository(c, snap, &form.agentRepo)
 							native.Checkbox(c, &form.agentOverlay, "带上未提交改动").Disabled(snap.Submitting)
 							native.Collapsible(c, "更多选项", &form.advanced, func() {
-								formText(c, "模型（可选）", &form.model, snap.Submitting)
+								formTextPlaceholder(c, "模型（可选）", "留空使用默认模型", &form.model, snap.Submitting)
 								text(c, "沙箱模式")
 								if sandbox, changed := selectValue(c, "沙箱模式", form.sandbox, sandboxes, snap.Submitting); changed {
 									form.sandbox = sandbox
 								}
-								formText(c, "超时秒数", &form.timeout, snap.Submitting)
+								formTextPlaceholder(c, "超时秒数", "600", &form.timeout, snap.Submitting)
 							})
 							if !form.advanced {
 								for _, mode := range sandboxes {
@@ -213,18 +215,19 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 								}
 							}
 						default:
-							formText(c, "命令", &form.command, snap.Submitting)
-							formArea(c, "参数（每行一项）", &form.args, 90, snap.Submitting)
+							formTextPlaceholder(c, "命令", "例如 go test ./...", &form.command, snap.Submitting)
+							formAreaPlaceholder(c, "参数（每行一项）", "每行填写一个参数", &form.args, 90, snap.Submitting)
 							native.Collapsible(c, "更多选项", &form.advanced, func() {
 								native.Column(c).FillWidth().Gap(theme.Space2).Children(func() {
-									formText(c, "工作目录（可选）", &form.dir, snap.Submitting)
-									formText(c, "设备标签（可选，逗号分隔）", &form.capabilities, snap.Submitting)
+									formTextPlaceholder(c, "工作目录（可选）", "留空使用设备默认工作目录", &form.dir, snap.Submitting)
+									formTextPlaceholder(c, "设备标签（可选，逗号分隔）", "例如 gpu, docker", &form.capabilities, snap.Submitting)
 								})
 							})
 						}
 					})
 				})
 			})
+			native.Box(c).FillWidth().Height(1).Background(paletteOf(c).Line)
 			if form.kind != taskKindWorkflow {
 				var hint string
 				hint, ready = taskAvailability(snap, form)

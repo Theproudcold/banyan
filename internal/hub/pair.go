@@ -136,10 +136,16 @@ func (hub *Hub) createPairCode(ttl time.Duration, scope string) (PairCode, error
 
 // ClaimPairCode consumes the active code and returns the HTTP status for the result.
 func (hub *Hub) ClaimPairCode(remoteAddr, code string) (ClaimResult, int, error) {
-	return hub.claimPairCode(remoteAddr, code, "", "")
+	return hub.claimPairCode(remoteAddr, "", pairRequest{WorkerPairRequest: bridge.WorkerPairRequest{Code: code}})
 }
 
-func (hub *Hub) claimPairCode(remoteAddr, code, scope, nodeID string) (ClaimResult, int, error) {
+type pairRequest struct {
+	bridge.WorkerPairRequest
+	NodeID string `json:"node_id"`
+}
+
+func (hub *Hub) claimPairCode(remoteAddr, pin string, request pairRequest) (ClaimResult, int, error) {
+	code, scope, nodeID := request.Code, request.Scope, request.NodeID
 	if scope != "" && scope != PairScopeAdmin && scope != PairScopeWorker {
 		return ClaimResult{}, http.StatusBadRequest, errPairScope
 	}
@@ -167,9 +173,25 @@ func (hub *Hub) claimPairCode(remoteAddr, code, scope, nodeID string) (ClaimResu
 			return ClaimResult{}, http.StatusForbidden, errors.New("this pairing code only permits worker access")
 		}
 		result := ClaimResult{HubName: hub.hubName, Version: version.Version}
-		if pair.active.Scope == PairScopeWorker || scope == PairScopeWorker {
+		if pin != "" {
+			issued, err := hub.pairDeviceLocked(pin, request.WorkerPairRequest)
+			if errors.Is(err, errDeviceConflict) {
+				return ClaimResult{}, http.StatusConflict, err
+			}
+			if err != nil {
+				return ClaimResult{}, http.StatusInternalServerError, errors.New("could not save paired device")
+			}
+			result.Token, result.Scope, result.NodeID = issued.Token, PairScopeWorker, issued.NodeID
+		} else if pair.active.Scope == PairScopeWorker || scope == PairScopeWorker {
 			if nodeID != "" && !validTokenNodeID(nodeID) {
 				return ClaimResult{}, http.StatusBadRequest, errors.New("invalid worker node ID")
+			}
+			nodeID = strings.TrimSpace(nodeID)
+			if _, exists := hub.tokens.issued[nodeID]; exists {
+				return ClaimResult{}, http.StatusConflict, errDeviceConflict
+			}
+			if _, exists := hub.nodes[nodeID]; exists {
+				return ClaimResult{}, http.StatusConflict, errDeviceConflict
 			}
 			if nodeID == "" {
 				for {
@@ -186,7 +208,7 @@ func (hub *Hub) claimPairCode(remoteAddr, code, scope, nodeID string) (ClaimResu
 					}
 				}
 			}
-			issued, err := hub.issueWorkerTokenLocked(strings.TrimSpace(nodeID))
+			issued, err := hub.issueWorkerTokenLocked(nodeID)
 			if errors.Is(err, errConfiguredWorkerToken) {
 				return ClaimResult{}, http.StatusConflict, err
 			}
@@ -262,21 +284,29 @@ func (hub *Hub) servePairCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (hub *Hub) servePairClaim(w http.ResponseWriter, r *http.Request) {
-	if bridge.Path(r) != "" {
+	path := bridge.Path(r)
+	if path != "" && path != "direct" {
 		writeError(w, 403, "use a secure invitation")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	var request struct {
-		Code   string `json:"code"`
-		Scope  string `json:"scope"`
-		NodeID string `json:"node_id"`
-	}
+	var request pairRequest
 	if err := readPairJSON(w, r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid pair claim request")
 		return
 	}
-	result, status, err := hub.claimPairCode(r.RemoteAddr, request.Code, request.Scope, request.NodeID)
+	pin := ""
+	if path == "direct" {
+		pin = bridge.PeerPin(r.TLS)
+		if pin == "" || request.Scope != PairScopeWorker || request.NodeID != "" {
+			writeError(w, http.StatusForbidden, "device pairing requires a worker and an assigned ID")
+			return
+		}
+	} else if request.PreviousID != "" || request.Proof != "" {
+		writeError(w, http.StatusForbidden, "device TLS required")
+		return
+	}
+	result, status, err := hub.claimPairCode(r.RemoteAddr, pin, request)
 	if err != nil {
 		writeError(w, status, err.Error())
 		return

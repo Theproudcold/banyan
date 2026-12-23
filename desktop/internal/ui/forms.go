@@ -84,16 +84,30 @@ func deviceChoices(snap state.AppSnapshot, label, selected string, onlineOnly bo
 }
 
 func formText(c *native.Context, label string, value *string, disabled bool) {
+	formTextPlaceholder(c, label, "", value, disabled)
+}
+
+func formTextPlaceholder(c *native.Context, label, placeholder string, value *string, disabled bool) {
 	native.Column(c).Gap(theme.Space1).Children(func() {
 		text(c, label).FontWeight(550)
-		native.TextInput(c, value).FillWidth().MinHeight(36).Label(label).Disabled(disabled)
+		input := native.TextInput(c, value).FillWidth().MinHeight(36).Label(label).Disabled(disabled)
+		if placeholder != "" {
+			input.Placeholder(placeholder)
+		}
 	})
 }
 
 func formArea(c *native.Context, label string, value *string, height float32, disabled bool) {
+	formAreaPlaceholder(c, label, "", value, height, disabled)
+}
+
+func formAreaPlaceholder(c *native.Context, label, placeholder string, value *string, height float32, disabled bool) {
 	native.Column(c).Gap(theme.Space1).Children(func() {
 		text(c, label).FontWeight(550)
-		native.TextArea(c, value).FillWidth().Height(height).Label(label).Disabled(disabled)
+		input := native.TextArea(c, value).FillWidth().Height(height).Label(label).Disabled(disabled)
+		if placeholder != "" {
+			input.Placeholder(placeholder)
+		}
 	})
 }
 
@@ -130,11 +144,22 @@ func (a *App) pickPath(title, current string, folder bool, filters []mygo.FileFi
 }
 
 func (a *App) pathField(c *native.Context, label string, value *string, disabled bool, choose func()) {
+	a.pathFieldWith(c, label, "", "选择目录", value, disabled, choose)
+}
+
+func (a *App) fileField(c *native.Context, label, placeholder, buttonLabel string, value *string, disabled bool, choose func()) {
+	a.pathFieldWith(c, label, placeholder, cmp.Or(buttonLabel, "选择文件"), value, disabled, choose)
+}
+
+func (a *App) pathFieldWith(c *native.Context, label, placeholder, buttonLabel string, value *string, disabled bool, choose func()) {
 	native.Column(c).Gap(theme.Space1).Children(func() {
 		text(c, label).FontWeight(550)
 		native.Row(c).Gap(theme.Space2).Children(func() {
-			native.TextInput(c, value).Grow(1).MinWidth(0).MinHeight(36).Label(label).Disabled(disabled)
-			if action(c, "选择目录", iconFolder, false, disabled || a.picking) {
+			input := native.TextInput(c, value).Grow(1).MinWidth(0).MinHeight(36).Label(label).Disabled(disabled)
+			if placeholder != "" {
+				input.Placeholder(placeholder)
+			}
+			if action(c, buttonLabel, iconFolder, false, disabled || a.picking) {
 				choose()
 			}
 		})

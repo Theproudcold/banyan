@@ -16,12 +16,7 @@ import (
 	"banyan/internal/protocol"
 )
 
-type invitation struct {
-	bridge.Invite
-	mobile bool
-}
 type InviteResult struct {
-	Mobile  bool      `json:"mobile,omitempty"`
 	Scope   string    `json:"scope,omitempty"`
 	Target  string    `json:"target,omitempty"`
 	Link    string    `json:"link"`
@@ -33,7 +28,6 @@ func (h *Hub) createInvite(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var in struct {
 		Scope  string
-		Mobile bool
 		Target string
 		Hub    string
 		TTL    int `json:"ttl_sec"`
@@ -41,13 +35,6 @@ func (h *Hub) createInvite(w http.ResponseWriter, r *http.Request) {
 	if readJSON(w, r, &in) != nil {
 		writeError(w, 400, "invalid invitation")
 		return
-	}
-	if in.Mobile {
-		if h.mobileURL == "" || in.Scope == PairScopeWorker {
-			writeError(w, 400, "mobile HTTPS must be configured and requires a control role")
-			return
-		}
-		in.Scope = cmp.Or(in.Scope, "viewer")
 	}
 	access := Access{Scope: cmp.Or(in.Scope, PairScopeWorker), Target: in.Target}
 	ttl := cmp.Or(in.TTL, 180)
@@ -68,9 +55,7 @@ func (h *Hub) createInvite(w http.ResponseWriter, r *http.Request) {
 		i.Bridge = i.Regions[0].Addr
 	}
 	link := i.Link()
-	if in.Mobile {
-		link = h.mobileURL + "/mobile/#join=" + i.Secret
-	} else if _, err := bridge.ParseInvite(link); err != nil {
+	if _, err := bridge.ParseInvite(link); err != nil {
 		writeError(w, 400, "invalid direct Hub URL")
 		return
 	}
@@ -92,9 +77,9 @@ func (h *Hub) createInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(i.Secret)))
 	i.Secret = ""
-	h.invites[key] = invitation{i, in.Mobile}
+	h.invites[key] = i
 	h.mu.Unlock()
-	writeJSON(w, 201, InviteResult{Mobile: in.Mobile, Scope: i.Scope, Target: i.Target, Link: link, QR: base64.StdEncoding.EncodeToString(png), Expires: i.Expires})
+	writeJSON(w, 201, InviteResult{Scope: i.Scope, Target: i.Target, Link: link, QR: base64.StdEncoding.EncodeToString(png), Expires: i.Expires})
 }
 
 func (h *Hub) claimInvite(w http.ResponseWriter, r *http.Request) {
@@ -117,13 +102,20 @@ func (h *Hub) claimInvite(w http.ResponseWriter, r *http.Request) {
 	if len(i.Regions) == 0 {
 		entry.Regions = nil
 	}
-	if !ok || entry.mobile || !reflect.DeepEqual(entry.Invite, i) || !time.Now().Before(i.Expires) || h.closed {
+	if !ok || !reflect.DeepEqual(entry, i) || !time.Now().Before(i.Expires) || h.closed {
 		h.mu.Unlock()
 		writeError(w, 401, "invalid or expired invitation")
 		return
 	}
 	id := i.Scope + "-" + requestID()
-	issued, err := h.issueDeviceLocked(id, Access{Scope: i.Scope, Target: i.Target, DevicePin: pin})
+	var issued IssuedToken
+	var err error
+	if i.Scope == PairScopeWorker {
+		issued, err = h.pairDeviceLocked(pin, bridge.WorkerPairRequest{})
+		id = issued.NodeID
+	} else {
+		issued, err = h.issueDeviceLocked(id, Access{Scope: i.Scope, Target: i.Target, DevicePin: pin})
+	}
 	if err == nil {
 		delete(h.invites, key)
 	}

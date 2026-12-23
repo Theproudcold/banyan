@@ -146,118 +146,108 @@ func (a *App) workflowFields(c *native.Context, snap state.AppSnapshot) {
 }
 
 func (a *App) workflowList(c *native.Context, snap state.AppSnapshot, scroll bool) {
-	container := native.Column
-	if scroll {
-		container = native.Scroll
-	}
-	list := container(c.Key("workflow-list")).FillWidth().Gap(theme.Space2)
-	if scroll {
-		list.Grow(1).MinHeight(0)
-	}
-	list.Children(func() {
+	taskListRows(c, "workflow-list", scroll, func() {
 		if len(snap.Workflows) == 0 && snap.WorkflowsError == "" {
-			muted(c, "暂无工作流")
+			emptyState(c, iconPipeline, "暂无工作流", "新建顺序接力或并行对比任务后会显示在这里", "", nil)
+			return
 		}
 		for _, flow := range snap.Workflows {
 			label, colors := jobStatus(flow.Status)
 			selected := snap.SelectedWorkflowID == flow.WorkflowID
-			row := rowButton(c.Key(flow.WorkflowID), workflowModeLabel(flow.Mode)+"，"+label, false).Checked(selected).
-				FillWidth().Padding(theme.Space3).Gap(theme.Space2).Radius(theme.Control)
-			if selected || row.Hovered() {
-				row.Background(paletteOf(c).SageTint)
-			}
-			row.Children(func() {
-				native.Column(c).Grow(1).MinWidth(0).Gap(theme.Space1).Children(func() {
-					text(c, workflowModeLabel(flow.Mode)).FontWeight(600)
+			modeLabel := workflowModeLabel(flow.Mode)
+			entry := taskListEntry(c.Key(flow.WorkflowID), modeLabel+"，"+label, selected)
+			entry.Children(func() {
+				native.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+					native.Row(c).Gap(5).AlignItems(native.Center).Children(func() {
+						native.Text(c, modeLabel).TextColor(rowTitleColor(c, selected)).
+							FontSize(theme.Small).FontWeight(650).Grow(1).MinWidth(0).MaxLines(1)
+						statusDot(c, label, colors)
+					})
 					muted(c, flow.RepoPath).MaxLines(1)
-					muted(c, fmt.Sprintf("%d 个阶段 · %d 个冲突文件", flow.StageCount, flow.ConflictCount))
+					muted(c, fmt.Sprintf("%d 个阶段 · %d 个冲突文件", flow.StageCount, flow.ConflictCount)).MaxLines(1)
 				})
-				statusDot(c, label, colors)
 			})
-			if row.Clicked() {
+			if entry.Clicked() {
 				a.tasks.narrowDetail = true
 				a.store.SelectWorkflow(flow.WorkflowID)
 				c.Invalidate()
 			}
 		}
 	})
-	if snap.WorkflowsTotal > state.WorkflowsPerPage || snap.WorkflowsOffset > 0 {
-		native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
-			offset := snap.WorkflowsOffset
-			if secondary(c, "上一页", offset == 0) {
-				a.store.WorkflowPage(offset - state.WorkflowsPerPage)
-			}
-			muted(c, fmt.Sprintf("第 %d 页", offset/state.WorkflowsPerPage+1))
-			if secondary(c, "下一页", offset+state.WorkflowsPerPage >= snap.WorkflowsTotal) {
-				a.store.WorkflowPage(offset + state.WorkflowsPerPage)
-			}
-		})
-	}
+	taskPager(c, snap.WorkflowsOffset, snap.WorkflowsTotal, state.WorkflowsPerPage, snap.Connection == state.Connected, a.store.WorkflowPage)
 }
 
 func (a *App) workflowDetail(c *native.Context, snap state.AppSnapshot) {
-	banner(c, snap.SelectedWorkflowError, caution)
-	flow := snap.SelectedWorkflow
-	if flow == nil {
-		if snap.SelectedWorkflowID == "" {
-			muted(c, "选择一个工作流查看详情")
-		} else if snap.SelectedWorkflowError == "" {
-			busyLine(c, "正在读取工作流…")
+	card(c.Key(snap.SelectedWorkflowID)).FillWidth().MinWidth(0).Gap(theme.Space2).Children(func() {
+		banner(c, snap.SelectedWorkflowError, caution)
+		flow := snap.SelectedWorkflow
+		if flow == nil {
+			if snap.SelectedWorkflowID == "" {
+				emptyState(c, iconPipeline, "选择一个工作流", "查看各阶段执行设备、改动文件与冲突情况", "", nil)
+			} else if snap.SelectedWorkflowError == "" {
+				busyLine(c, "正在读取工作流…")
+			}
+			return
 		}
-		return
-	}
-	label, colors := jobStatus(flow.Status)
-	native.Row(c).FillWidth().Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
-		subheading(c, workflowModeLabel(flow.Mode)).Grow(1)
-		statusPill(c, label, colors)
-		if !flow.Terminal() && flow.Status != protocol.Cancelling &&
-			danger(c, "停止工作流", clusterDisabled(snap)) {
-			a.confirm("停止工作流", "将取消正在运行的阶段并停止派发。", "停止工作流", func() {
-				a.store.CancelWorkflow(flow.WorkflowID)
+		label, colors := jobStatus(flow.Status)
+		native.Row(c).FillWidth().Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
+			subheading(c, workflowModeLabel(flow.Mode)).Grow(1)
+			statusPill(c, label, colors)
+			if !flow.Terminal() && flow.Status != protocol.Cancelling &&
+				danger(c, "停止工作流", clusterDisabled(snap)) {
+				a.confirm("停止工作流", "将取消正在运行的阶段并停止派发。", "停止工作流", func() {
+					a.store.CancelWorkflow(flow.WorkflowID)
+				})
+			}
+		})
+		muted(c, flow.RepoPath).Selectable()
+		clusterNotice(c, snap, state.AdminWorkflow)
+		banner(c, flow.Error, bad)
+		for _, stage := range flow.Stages {
+			insetRow(c.Key(stage.Index)).FillWidth().Padding(theme.Space3).Children(func() {
+				native.Column(c).FillWidth().MinWidth(0).Gap(theme.Space2).Children(func() {
+					native.Row(c).FillWidth().Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
+						subheading(c, cmp.Or(stage.Name, fmt.Sprintf("阶段 %d", stage.Index+1))).Grow(1)
+						label, colors := jobStatus(stage.Status)
+						statusDot(c, label, colors)
+						if stage.JobID != "" && secondary(c, "查看调用", false) {
+							a.store.OpenWorkflowJob(stage.JobID)
+						}
+					})
+					meta := []string{remoteAgentTitle(stage.Agent, stage.Model)}
+					if stage.NodeID != "" {
+						meta = append(meta, nodeName(snap, stage.NodeID))
+					}
+					if stage.DurationMS > 0 {
+						meta = append(meta, (time.Duration(stage.DurationMS) * time.Millisecond).String())
+					}
+					muted(c, strings.Join(meta, " · "))
+					if stage.Summary != "" {
+						text(c, stage.Summary).Selectable()
+					}
+					banner(c, stage.Error, bad)
+					for _, line := range stage.ErrorHighlights {
+						muted(c, line).Selectable()
+					}
+					if len(stage.ChangedFiles) > 0 {
+						text(c, fmt.Sprintf("变更文件（%d）", len(stage.ChangedFiles))).FontWeight(550)
+						for _, file := range stage.ChangedFiles {
+							muted(c, file).Font(theme.Mono).Selectable()
+						}
+					}
+				})
 			})
+		}
+		if len(flow.FileOverlaps) > 0 {
+			subheading(c, fmt.Sprintf("冲突文件（%d）", len(flow.FileOverlaps)))
+			for _, overlap := range flow.FileOverlaps {
+				insetRow(c.Key(overlap.Path)).Padding(theme.Space2, theme.Space3).Children(func() {
+					native.Column(c).FillWidth().Gap(2).Children(func() {
+						text(c, overlap.Path).Font(theme.Mono).Selectable()
+						muted(c, strings.Join(overlap.Stages, "、"))
+					})
+				})
+			}
 		}
 	})
-	muted(c, flow.RepoPath).Selectable()
-	clusterNotice(c, snap, state.AdminWorkflow)
-	banner(c, flow.Error, bad)
-	for _, stage := range flow.Stages {
-		card(c.Key(stage.Index)).FillWidth().MinWidth(0).Gap(theme.Space2).Children(func() {
-			native.Row(c).FillWidth().Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
-				subheading(c, cmp.Or(stage.Name, fmt.Sprintf("阶段 %d", stage.Index+1))).Grow(1)
-				label, colors := jobStatus(stage.Status)
-				statusDot(c, label, colors)
-				if stage.JobID != "" && secondary(c, "查看调用", false) {
-					a.store.OpenWorkflowJob(stage.JobID)
-				}
-			})
-			meta := []string{remoteAgentTitle(stage.Agent, stage.Model)}
-			if stage.NodeID != "" {
-				meta = append(meta, nodeName(snap, stage.NodeID))
-			}
-			if stage.DurationMS > 0 {
-				meta = append(meta, (time.Duration(stage.DurationMS) * time.Millisecond).String())
-			}
-			muted(c, strings.Join(meta, " · "))
-			if stage.Summary != "" {
-				text(c, stage.Summary).Selectable()
-			}
-			banner(c, stage.Error, bad)
-			for _, line := range stage.ErrorHighlights {
-				muted(c, line).Selectable()
-			}
-			if len(stage.ChangedFiles) > 0 {
-				text(c, fmt.Sprintf("变更文件（%d）", len(stage.ChangedFiles))).FontWeight(550)
-				for _, file := range stage.ChangedFiles {
-					muted(c, file).Selectable()
-				}
-			}
-		})
-	}
-	subheading(c, fmt.Sprintf("冲突文件（%d）", len(flow.FileOverlaps)))
-	for _, overlap := range flow.FileOverlaps {
-		native.Column(c.Key(overlap.Path)).FillWidth().Gap(theme.Space1).Children(func() {
-			text(c, overlap.Path).Selectable()
-			muted(c, strings.Join(overlap.Stages, "、"))
-		})
-	}
 }

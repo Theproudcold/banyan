@@ -67,7 +67,12 @@ func (a *App) pluginSettings(c *native.Context, snap state.AppSnapshot) {
 	card(c.Key("local-plugins")).FillWidth().Children(func() {
 		subheading(c, "本机插件")
 		if !snap.Runtime.WorkerRunning {
-			muted(c, "本机执行未启动。启动后可更改插件开关。")
+			insetRow(c.Key("worker-stopped-hint")).Padding(theme.Space2, theme.Space3).Children(func() {
+				muted(c, "本机执行未启动，启动后可调整插件开关。").Grow(1).MinWidth(0)
+				if snap.Runtime.Mode != "" && secondary(c, "启动本机执行", snap.Busy) {
+					a.store.SetLocalWorkerEnabled(true)
+				}
+			})
 		}
 		if view.toggles == nil {
 			view.toggles = make(map[string]bool)
@@ -81,8 +86,7 @@ func (a *App) pluginSettings(c *native.Context, snap state.AppSnapshot) {
 			}
 		}
 		for _, plugin := range snap.Plugins {
-			native.Row(c.Key(plugin.Name)).FillWidth().Gap(theme.Space3).AlignItems(native.Center).
-				Padding(theme.Space2, theme.Space3).Background(paletteOf(c).SurfaceHover).Radius(theme.Control).Children(func() {
+			insetRow(c.Key(plugin.Name)).Children(func() {
 				native.Column(c).Grow(1).MinWidth(0).Gap(theme.Space1).Children(func() {
 					text(c, cmp.Or(plugin.Label, plugin.Name)).FontWeight(600)
 					if plugin.Description != "" {
@@ -368,11 +372,16 @@ func (a *App) mcpRow(c *native.Context, tool mcpIntegration, entry state.MCPStat
 	target := strings.TrimSpace(path.value)
 	edited, expanded := target != entry.Path, view.expanded == tool.client
 	p := paletteOf(c)
-	row := native.Column(c).FillWidth().MinWidth(0).Gap(theme.Space2).
-		Padding(10, theme.Space3).Background(p.SurfaceHover).Radius(theme.Control)
-	if expanded {
-		row.Border(1, p.BorderHover)
+	rowBg := p.Page
+	if c.Theme().Dark {
+		rowBg = p.Inset
 	}
+	rowBorder := p.Line
+	if expanded {
+		rowBorder = p.BorderHover
+	}
+	row := native.Column(c).FillWidth().MinWidth(0).Gap(theme.Space2).
+		Padding(10, theme.Space3).Background(rowBg).Border(1, rowBorder).Radius(theme.Control)
 	row.Children(func() {
 		native.Row(c).FillWidth().Gap(theme.Space3).AlignItems(native.Center).Children(func() {
 			bg, fg := p.Inset, p.Muted

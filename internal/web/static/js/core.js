@@ -33,18 +33,9 @@
   try { initialToken ||= sessionStorage.getItem(storeKey) || ''; } catch {}
 
   const drawer = by('drawer');
-  const connectModal = by('connect-modal');
-  const sshHostModal = by('ssh-host-modal');
-  const sshSettingsModal = by('ssh-settings-modal');
-  const sshRemoveModal = by('ssh-remove-modal');
-  const sshLogModal = by('ssh-log-modal');
-  const sshDialogs = [sshHostModal, sshSettingsModal, sshRemoveModal, sshLogModal];
   const watchdogDrawer = by('watchdog-drawer');
-  const workflowDrawer = by('workflow-drawer');
-  const routerDrawer = by('router-drawer');
-  const tokenModal = by('token-modal');
-  const monitorDialogs = [watchdogDrawer, workflowDrawer, routerDrawer, tokenModal];
-  const dashboardEvents = new Set(['ready', 'node.capabilities_changed', 'node.online', 'node.offline', 'job.updated']);
+  const monitorDialogs = [watchdogDrawer];
+  const dashboardEvents = new Set(['ready', 'node.capabilities_changed', 'node.online', 'node.offline', 'node.group', 'job.updated']);
   const copyTimers = new WeakMap();
   const panelReads = new Map();
   const panelActions = new WeakMap();
@@ -84,13 +75,7 @@
     saveToken('');
     discardDetail();
     drawer.close();
-    connectModal.close();
-    for (const dialog of sshDialogs) closeSSHDialog(dialog, true);
     resetMonitorPanels();
-    sshHosts = [];
-    sshSettings = {};
-    sshPending.clear();
-    by('snippet').replaceChildren();
     status = undefined;
     resetWorkspace();
     jobs = [];
@@ -201,23 +186,15 @@
   async function loadDashboard(signal, verifyKey = false) {
     const statusRequest = api('/api/status', {signal});
     if (verifyKey) await statusRequest;
-    const sshRequest = api(sshPath, {signal}).catch(error => {
-      if (error.status === 404) return null;
-      throw error;
-    });
-    const [nextStatus, response, nextSSH] = await Promise.all([statusRequest, request('/api/jobs?limit=50', {signal}), sshRequest]);
+    const [nextStatus, response] = await Promise.all([statusRequest, request('/api/jobs?limit=50', {signal})]);
     const nextJobs = (await response.json()) || [];
-    return {nextStatus, nextJobs, nextSSH, total: response.headers.get('X-Total-Count') ?? nextJobs.length};
+    return {nextStatus, nextJobs, total: response.headers.get('X-Total-Count') ?? nextJobs.length};
   }
-  function renderDashboard({nextStatus, nextJobs, nextSSH, total}) {
+  function renderDashboard({nextStatus, nextJobs, total}) {
     status = nextStatus;
-    sshHosts = nextSSH?.hosts || [];
-    sshSettings = nextSSH?.settings || {};
     jobs = nextJobs;
     totalJobs = total;
     renderStatus();
-    if (sshSettingsModal.open) renderSSHSettings();
-    if (sshLogModal.open) renderSSHLog();
     updateFilters();
     renderJobs();
     const current = detail && jobs.find(job => job.job_id === detail.job.job_id);
@@ -264,10 +241,6 @@
     if (event === 'ready' || event === 'watchdog.alert' ||
         (watchdogDrawer.open && ['job.updated', 'node.online', 'node.offline'].includes(event))) {
       monitorRefreshes.add(loadWatchdog);
-    }
-    if (event === 'ready' || event === 'workflow.updated') monitorRefreshes.add(refreshWorkflows);
-    if (event === 'ready' || event === 'thread.updated' || event.startsWith('router.') || event.startsWith('trigger.')) {
-      monitorRefreshes.add(refreshRouter);
     }
     if (monitorRefreshes.size) scheduleRefreshFlush(signal);
   }
@@ -477,20 +450,9 @@
       panelActions.delete(dialog);
       setPanelBusy(dialog, false);
     }
-    workflowDetail = workflowOpener = threadRef = tokenVisit = undefined;
-    selectJobView(false);
-    selectRouterView(false);
-    closeRouterThread();
-    clearIssuedToken();
-    by('trigger-form').reset();
-    by('trigger-test').open = false;
-    by('token-form').reset();
-    by('watchdog-count').hidden = by('trigger-result').hidden = true;
+    by('watchdog-count').hidden = true;
     by('open-watchdog').classList.remove('attention');
-    for (const id of ['watchdog-count', 'watchdog-status', 'watchdog-jobs', 'watchdog-alerts', 'workflows', 'workflow-meta',
-      'workflow-stages', 'file-overlaps', 'router-status', 'router-threads', 'router-triggers', 'router-thread-title',
-      'router-thread-triggers', 'trigger-result', 'token-list', 'token-feedback', 'watchdog-error', 'workflow-list-error',
-      'workflow-error', 'router-error', 'router-thread-error', 'trigger-error', 'token-error']) {
+    for (const id of ['watchdog-count', 'watchdog-status', 'watchdog-jobs', 'watchdog-alerts', 'watchdog-error']) {
       const element = by(id);
       element.replaceChildren();
       delete element.dataset.readError;

@@ -34,9 +34,6 @@ type Config struct {
 	TLSCA              string            `json:"tls_ca,omitempty"`
 	BridgeAddr         string            `json:"bridge_addr,omitempty"`
 	BridgeRegions      []BridgeRegion    `json:"bridge_regions,omitempty"`
-	MobileURL          string            `json:"mobile_url,omitempty"`
-	MobileCert         string            `json:"mobile_cert,omitempty"`
-	MobileKey          string            `json:"mobile_key,omitempty"`
 	BridgeCA           string            `json:"bridge_ca,omitempty"`
 	HubPin             string            `json:"hub_pin,omitempty"`
 
@@ -359,6 +356,15 @@ type PluginConfig struct {
 }
 
 func Defaults() Config {
+	cfg := legacyDefaults()
+	var id [16]byte
+	rand.Read(id[:])
+	cfg.NodeID = "node-" + hex.EncodeToString(id[:])
+	return cfg
+}
+
+// Files without node_id and config-less legacy launches must keep their old ID.
+func legacyDefaults() Config {
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "banyan-worker"
@@ -375,7 +381,7 @@ func Defaults() Config {
 }
 
 func Load(path string) (Config, error) {
-	cfg := Defaults()
+	cfg := legacyDefaults()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return cfg, err

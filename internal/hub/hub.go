@@ -44,14 +44,13 @@ const (
 
 type Hub struct {
 	management       Management
-	mobileURL        string
 	maintenance      maintenance
 	links            map[string]*linkHistory
 	resumeCache      transport.ResumeCache
 	token            [sha256.Size]byte
 	endpoint         *bridge.Endpoint
 	bridgeAddr       string
-	invites          map[string]invitation
+	invites          map[string]bridge.Invite
 	sessionsByDevice map[string]map[*http.Request]context.CancelFunc
 	hubName          string
 	handler          http.Handler
@@ -119,19 +118,19 @@ type authAttempt struct {
 }
 
 type Status struct {
-	Version       string                `json:"version,omitempty"`
-	BridgeRegions []bridge.RegionStatus `json:"bridge_regions,omitempty"`
-	MobileURL     string                `json:"mobile_url,omitempty"`
-	BridgeReady   bool                  `json:"bridge_ready,omitempty"`
-	Access        Access                `json:"access,omitzero"`
-	GlobalDrain   bool                  `json:"global_drain,omitempty"`
-	Drained       bool                  `json:"drained,omitempty"`
-	HubPin        string                `json:"hub_pin,omitempty"`
-	BridgeAddr    string                `json:"bridge_addr,omitempty"`
-	HubName       string                `json:"hub_name,omitempty"`
-	GlobalPaused  bool                  `json:"global_paused"`
-	Nodes         []protocol.NodeInfo   `json:"nodes"`
-	Stats         JobStats              `json:"stats"`
+	Version       string                 `json:"version,omitempty"`
+	BridgeRegions []bridge.RegionStatus  `json:"bridge_regions,omitempty"`
+	BridgeReady   bool                   `json:"bridge_ready,omitempty"`
+	Access        Access                 `json:"access,omitzero"`
+	GlobalDrain   bool                   `json:"global_drain,omitempty"`
+	Drained       bool                   `json:"drained,omitempty"`
+	HubPin        string                 `json:"hub_pin,omitempty"`
+	BridgeAddr    string                 `json:"bridge_addr,omitempty"`
+	HubName       string                 `json:"hub_name,omitempty"`
+	GlobalPaused  bool                   `json:"global_paused"`
+	Nodes         []protocol.NodeInfo    `json:"nodes"`
+	DeviceGroups  map[string]DeviceGroup `json:"device_groups"`
+	Stats         JobStats               `json:"stats"`
 }
 
 type WorkerSelf struct {
@@ -152,10 +151,6 @@ func WithLogger(logger *log.Logger) Option {
 }
 
 func New(cfg config.Config, options ...Option) (*Hub, error) {
-	origin, err := mobileOrigin(cfg.MobileURL)
-	if err != nil {
-		return nil, err
-	}
 	if cfg.Token == "" {
 		return nil, errors.New("hub bearer token is required")
 	}
@@ -199,7 +194,7 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	hub := &Hub{
 		management: Management{Defaults: SettingsFrom(cfg)},
 		token:      adminDigest, store: store, tokens: tokens, workflows: workflows, router: router,
-		bridgeAddr: cfg.BridgeAddr, hubName: pairHubName(cfg), invites: make(map[string]invitation), sessionsByDevice: make(map[string]map[*http.Request]context.CancelFunc),
+		bridgeAddr: cfg.BridgeAddr, hubName: pairHubName(cfg), invites: make(map[string]bridge.Invite), sessionsByDevice: make(map[string]map[*http.Request]context.CancelFunc),
 		authAttempts: make(map[string]authAttempt),
 		nodes:        make(map[string]protocol.NodeInfo), workers: make(map[string]*peer),
 		inflight:        make(map[string]map[string]bool),
@@ -238,10 +233,6 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 		return nil, fmt.Errorf("initialize SSH hosts: %w", err)
 	}
 	mux := http.NewServeMux()
-	hub.mobileURL = origin
-	if origin != "" {
-		mux.Handle("/mobile/", hub.mobileHandler())
-	}
 	hub.maintenance, err = openMaintenance(cfg.DataDir)
 	if err != nil {
 		hub.sshHosts.Close()
@@ -254,6 +245,10 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 		return nil, err
 	}
 	mux.Handle("GET "+bridge.UpgradePath, hub.endpoint)
+	mux.HandleFunc("GET "+bridge.PairIdentityPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]string{"hub_pin": hub.endpoint.Pin()})
+	})
 	mux.HandleFunc("POST /api/invites/claim", hub.claimInvite)
 	mux.Handle("GET /{$}", web.Handler())
 	mux.HandleFunc("/ws/worker", hub.authWorker)
@@ -264,6 +259,7 @@ func New(cfg config.Config, options ...Option) (*Hub, error) {
 	api.HandleFunc("GET /api/management/system", hub.manageSystem)
 	api.HandleFunc("POST /api/management/system", hub.manageSystem)
 	api.HandleFunc("POST /api/maintenance", hub.serveMaintenance)
+	api.HandleFunc("POST /api/devices/group", hub.serveDeviceGroup)
 	api.HandleFunc("POST /api/invites", hub.createInvite)
 	api.HandleFunc("GET /api/status", hub.serveStatus)
 	hub.registerSSHHostRoutes(api)
@@ -505,9 +501,6 @@ func (hub *Hub) authenticate(w http.ResponseWriter, r *http.Request, allowWorker
 	}
 	digest := sha256.Sum256([]byte(strings.TrimSpace(token)))
 	credential, status := hub.checkAuth(pairClientIP(r.RemoteAddr), digest, allowWorker)
-	if credential.MobileUntil != 0 {
-		status = http.StatusUnauthorized
-	}
 	if status == http.StatusOK && credential.DevicePin != "" && (bridge.Path(r) == "" || bridge.PeerPin(r.TLS) != credential.DevicePin) {
 		status = http.StatusUnauthorized
 	}
@@ -683,7 +676,7 @@ func (hub *Hub) register(conn transport.Conn, node protocol.NodeInfo, credential
 
 	hub.mu.Lock()
 	// Revocation may race with a registration frame already read from the socket.
-	accepted := !hub.closed && hub.tokens.accepts(credential)
+	accepted := !hub.closed && hub.acceptsNodeLocked(node.NodeID, credential)
 	hub.mu.Unlock()
 	if !accepted {
 		return nil
@@ -699,9 +692,10 @@ func (hub *Hub) register(conn transport.Conn, node protocol.NodeInfo, credential
 	for _, job := range reconciled {
 		hub.finishTerminalJobLocked(job)
 	}
-	if err != nil || hub.closed || !hub.tokens.accepts(credential) {
+	if err != nil || hub.closed || !hub.acceptsNodeLocked(node.NodeID, credential) {
 		return nil
 	}
+	hub.recordIdentityLocked(&node, credential)
 	resume := hub.store.activeFor(node.NodeID, hub.inflight[node.NodeID])
 	worker := &peer{
 		conn: conn, out: link, done: make(chan struct{}),
@@ -780,7 +774,7 @@ func (hub *Hub) reconcileOrphans(nodeID string, knownJobs []string) ([]protocol.
 			}
 			switch current.Status {
 			case protocol.Running:
-				current.Status, current.Summary = protocol.Failed, "worker restarted before job completed"
+				current.Status, current.FailureKind, current.Summary = protocol.Failed, protocol.FailureTransport, "worker restarted before job completed"
 			case protocol.Cancelling:
 				current.Status, current.Summary = protocol.Cancelled, "job cancelled while worker was disconnected or restarted"
 			default:
@@ -974,6 +968,7 @@ func (hub *Hub) receiveJobTransition(id string, worker *peer, jobID string, resu
 	}
 	now := hub.now().UTC()
 	telemetry := hub.jobTelemetry[jobID]
+	net := hub.nodes[id].Network
 	hub.mu.Unlock()
 
 	job, ok, changed, err := hub.store.Update(jobID, func(job protocol.JobRecord) (protocol.JobRecord, bool) {
@@ -981,7 +976,18 @@ func (hub *Hub) receiveJobTransition(id string, worker *peer, jobID string, resu
 			return job, false
 		}
 		if result != nil {
-			job.JobResult = *result
+			res := *result
+			res.NormalizeOutcome()
+			if res.Status == protocol.Failed && res.FailureKind == "" {
+				if res.ExitCode > 0 {
+					res.FailureKind = protocol.FailureExitCode
+				} else {
+					res.FailureKind = protocol.FailureExecError
+				}
+			}
+			job.JobResult = res
+			job.DeliveryPath = cmp.Or(net.Path, job.DeliveryPath)
+			job.DeliveryRegion = cmp.Or(net.Region, job.DeliveryRegion)
 			job.Request.Payload = nil
 			return prepareTerminalJob(job, now, telemetry), true
 		}
@@ -989,6 +995,8 @@ func (hub *Hub) receiveJobTransition(id string, worker *peer, jobID string, resu
 			return job, false
 		}
 		job.Status, job.UpdatedAt, job.StartedAt = protocol.Running, now, now
+		job.DeliveryPath = cmp.Or(net.Path, job.DeliveryPath)
+		job.DeliveryRegion = cmp.Or(net.Region, job.DeliveryRegion)
 		if job.ArtifactID == "" && protocol.HasJobLog(job.Request.Kind) {
 			job.ArtifactID = job.JobID
 		}
@@ -1023,19 +1031,24 @@ func (hub *Hub) touchWorkerLocked(id string, worker *peer, node protocol.NodeInf
 	_ = worker.conn.SetReadDeadline(node.LastSeen.Add(hub.workerTimeout))
 }
 
-func (hub *Hub) Status() Status {
-	hub.mu.Lock()
-	defer hub.mu.Unlock()
+func (hub *Hub) statusNodesLocked() []protocol.NodeInfo {
 	nodes := hub.nodeList()
 	for i := range nodes {
 		nodes[i].Paused = nodes[i].Paused || hub.globalPaused
 	}
+	return nodes
+}
+
+func (hub *Hub) Status() Status {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	nodes := hub.statusNodesLocked()
 	result := Status{Version: version.Version, HubName: hub.hubName, GlobalPaused: hub.globalPaused, Nodes: nodes, Stats: hub.store.Stats(), GlobalDrain: hub.maintenance.Global, BridgeAddr: hub.bridgeAddr}
 	result.Drained = result.GlobalDrain && len(hub.inflight) == 0 && !slices.ContainsFunc(nodes, func(n protocol.NodeInfo) bool { return !n.Drained })
+	result.Nodes, result.DeviceGroups = hub.groupDevicesLocked(nodes)
 	if hub.endpoint != nil {
 		result.HubPin = hub.endpoint.Pin()
 		result.BridgeRegions = hub.endpoint.Status()
-		result.MobileURL = hub.mobileURL
 		result.BridgeReady = hub.endpoint.Ready()
 	}
 	return result
@@ -1189,8 +1202,11 @@ func (hub *Hub) dispatchWithRetry(request protocol.JobRequest, fixedNode string,
 		session = hub.assignSessionLocked(id, now, session)
 	}
 	job := protocol.JobRecord{
-		JobResult: protocol.JobResult{JobID: id, Status: protocol.Dispatched},
-		NodeID:    node.NodeID, Request: request, CreatedAt: now, UpdatedAt: now,
+		JobResult:      protocol.JobResult{JobID: id, Status: protocol.Dispatched},
+		NodeID:         node.NodeID,
+		DeliveryPath:   node.Network.Path,
+		DeliveryRegion: node.Network.Region,
+		Request:        request, CreatedAt: now, UpdatedAt: now,
 		Session: &session.JobSession,
 	}
 	pending := storedJob{JobRecord: job, sessionMetadata: session.sessionMetadata}
@@ -1381,7 +1397,7 @@ func (hub *Hub) serveJobs(w http.ResponseWriter, r *http.Request) {
 		jobs = jobs[:min(limit, len(jobs))]
 	}
 	for i := range jobs {
-		jobs[i] = jobView(r, jobs[i])
+		jobs[i] = publicJob(jobs[i])
 	}
 	writeJSON(w, http.StatusOK, jobs)
 }
@@ -1392,7 +1408,7 @@ func (hub *Hub) serveJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "job not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, jobView(r, job))
+	writeJSON(w, http.StatusOK, publicJob(job))
 }
 
 func (hub *Hub) serveRun(w http.ResponseWriter, r *http.Request) {
@@ -1458,7 +1474,7 @@ func (hub *Hub) serveCancel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "job not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, jobView(r, job))
+	writeJSON(w, http.StatusOK, publicJob(job))
 }
 
 func (hub *Hub) serveKillSwitch(w http.ResponseWriter, r *http.Request) {

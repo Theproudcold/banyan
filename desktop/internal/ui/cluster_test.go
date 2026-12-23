@@ -59,6 +59,8 @@ func TestRouterAndNodeTokensDialogs(t *testing.T) {
 			requireText(t, tester, label)
 		}
 		click(t, tester, "发送测试触发")
+		tester.Advance(200 * time.Millisecond)
+		clickControl(t, tester, native.RoleButton, "发送测试触发")
 		requireText(t, tester, "请填写来源与事件")
 	})
 
@@ -229,4 +231,62 @@ func TestLiveLogFollowsEndAndUsesTerminalLog(t *testing.T) {
 	tester.Frame()
 	requireText(t, tester, "日志输出")
 	requireText(t, tester, "复制当前页")
+}
+
+func TestDevicesHomeMovesDangerOpsAndShowsDrainBanner(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := desktopFixture()
+	snap.HubPin = strings.Repeat("a", 32)
+	tester := shellTester(app, snap, 1280, 820)
+	if tester.HasText("全局紧急停止") || tester.HasText("主机指纹") {
+		t.Fatal("danger ops or hub pin should not clutter device home")
+	}
+	click(t, tester, "集群管理")
+	menu := tester.Menu()
+	if len(menu) < 4 || menu[2] != "进入全局维护" || menu[3] != "全局紧急停止" {
+		t.Fatalf("cluster menu missing global maintenance items: %v", menu)
+	}
+	if err := tester.ChooseMenuItem("全局紧急停止"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Frame()
+	if !app.confirmOpen || app.confirmButton != "停止并取消" {
+		t.Fatal("global emergency stop did not require confirmation")
+	}
+	app.confirmOpen = false
+	snap.GlobalDrain = true
+	tester = shellTester(app, snap, 1280, 820)
+	requireText(t, tester, "集群处于维护模式，已停止派发新任务")
+	requireText(t, tester, "退出全局维护")
+}
+
+func TestNewTaskDialogFitsShortViewport(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := desktopFixture()
+	app.tasks.form = newTaskForm()
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.nativeTheme(false))
+		app.newTaskDialog(c, snap)
+	}, 1080, 680)
+	submit, ok := tester.AccessByRole(native.RoleButton, "提交任务")
+	if !ok || submit.Bounds.H <= 0 || submit.Bounds.Y+submit.Bounds.H > 680 {
+		t.Fatalf("submit button overflows short viewport: %+v", submit)
+	}
+}
+
+func TestPairDialogInviteHidesCodeCountdown(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	snap := desktopFixture()
+	snap.HubPin = strings.Repeat("b", 32)
+	snap.Pair = hub.PairCode{Scope: hub.PairScopeWorker, Code: "217483", ExpiresAt: time.Now().Add(time.Minute)}
+	app.pairOpen, app.pairTab = true, 2
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.nativeTheme(false))
+		app.pairDialog(c, snap)
+	}, 960, 760)
+	if tester.HasText("剩余 ") {
+		t.Fatal("invite tab should not show the 6-digit pairing code countdown")
+	}
+	requireText(t, tester, "主机指纹")
+	requireText(t, tester, "生成一次性邀请")
 }

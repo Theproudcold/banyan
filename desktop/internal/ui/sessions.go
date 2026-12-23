@@ -83,14 +83,19 @@ func (a *App) sessionList(c *native.Context, snap state.AppSnapshot, scroll bool
 	taskListRows(c, snap.SessionFilter, scroll, func() {
 		if len(sessions) == 0 {
 			switch {
-			case query != "" && len(snap.Sessions) > 0:
-				muted(c, "没有符合搜索条件的会话").Padding(theme.Space2)
 			case snap.Connection == state.Connecting:
 				busyLine(c, "正在连接主机…")
 			case snap.SessionsTotal > snap.SessionsOffset && snap.SessionsError == "" && snap.Connection == state.Connected:
 				busyLine(c, "正在读取会话…")
+			case query != "" || snap.SessionFilter.NodeID != "" || snap.SessionFilter.Status != "":
+				emptyState(c, iconSearch, "没有符合条件的会话", "试试其他关键词或调整筛选条件", "清除筛选", func() {
+					a.tasks.query = ""
+					a.tasks.narrowDetail = false
+					a.store.FilterSessions("", "")
+					c.Invalidate()
+				})
 			default:
-				muted(c, "没有符合条件的会话").Padding(theme.Space2)
+				emptyState(c, iconTask, "还没有会话记录", "点击「新建任务」或通过 AI 客户端提交任务", "", nil)
 			}
 			return
 		}
@@ -98,7 +103,7 @@ func (a *App) sessionList(c *native.Context, snap state.AppSnapshot, scroll bool
 		focus := -1
 		for i, session := range sessions {
 			title := sessionTitle(session)
-			label, colors := jobStatus(session.Status)
+			label, colors := sessionOutcome(session)
 			selected := session.SessionID == snap.SelectedSessionID
 			entry := taskListEntry(c.Key(session.SessionID), title+"，"+label, selected)
 			entry.Children(func() {
@@ -109,6 +114,15 @@ func (a *App) sessionList(c *native.Context, snap state.AppSnapshot, scroll bool
 						statusDot(c, label, colors)
 					})
 					meta := fmt.Sprintf("%s · %d 次调用 · %s", sessionSource(session), session.JobCount, taskTime(session.UpdatedAt, "01-02 15:04"))
+					if session.Status == protocol.Succeeded {
+						if total := session.NonZeroCount + session.RemoteErrorCount; total > 0 {
+							if session.RemoteErrorCount > 0 {
+								meta += fmt.Sprintf(" · 含 %d 次远端异常", total)
+							} else {
+								meta += fmt.Sprintf(" · 含 %d 次非 0 退出", session.NonZeroCount)
+							}
+						}
+					}
 					muted(c, meta).MaxLines(1)
 					var artifacts []string
 					if session.DiffCount > 0 {
@@ -155,13 +169,13 @@ func (a *App) sessionDetail(c *native.Context, snap state.AppSnapshot) {
 		if session == nil {
 			switch {
 			case snap.SelectedSessionID == "":
-				muted(c, "选择一个会话查看详情")
+				emptyState(c, iconTask, "选择一个会话", "按会话查看调用明细、变更 Diff 与截图", "", nil)
 			case snap.SelectedSessionError == "":
 				busyLine(c, "正在读取会话…")
 			}
 			return
 		}
-		label, colors := jobStatus(session.Status)
+		label, colors := sessionOutcome(session.SessionSummary)
 		native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
 			subheading(c, sessionTitle(session.SessionSummary)).Grow(1).MinWidth(0)
 			statusPill(c, label, colors)
@@ -220,16 +234,36 @@ func (a *App) sessionOverview(c *native.Context, snap state.AppSnapshot, session
 	if session.ActiveCount > 0 {
 		endLabel = "最近更新"
 	}
-	running := 0
+	running, deliveryFailed, remoteFailed := 0, 0, 0
 	for _, job := range session.Jobs {
 		if job.Status == protocol.Running || job.Status == protocol.Dispatched {
 			running++
 		}
+		switch job.NormalizedFailureKind() {
+		case protocol.FailureTransport:
+			deliveryFailed++
+		case protocol.FailureTimeout, protocol.FailureExecError, protocol.FailureExitCode:
+			remoteFailed++
+		}
+	}
+	if len(session.Jobs) == 0 {
+		deliveryFailed = session.DeliveryFailedCount
+		remoteFailed = session.NonZeroCount + session.RemoteErrorCount
+	}
+	stats := []string{fmt.Sprintf("%d 次调用", session.JobCount)}
+	if running > 0 {
+		stats = append(stats, fmt.Sprintf("%d 运行中", running))
+	}
+	if deliveryFailed > 0 {
+		stats = append(stats, fmt.Sprintf("%d 链路中断", deliveryFailed))
+	}
+	if remoteFailed > 0 {
+		stats = append(stats, fmt.Sprintf("%d 远端异常", remoteFailed))
 	}
 	metaStrip(c,
 		metaField{"开始时间", taskTime(session.CreatedAt, dateTime)},
 		metaField{endLabel, taskTime(session.UpdatedAt, dateTime)},
-		metaField{"调用统计", fmt.Sprintf("%d 次调用 · %d 运行中 · %d 失败", session.JobCount, running, session.FailedCount)},
+		metaField{"调用统计", strings.Join(stats, " · ")},
 		metaField{"输出与节省", fmt.Sprintf("%s · 节省 %s", bytesLabel(session.TotalRawBytes), bytesLabel(session.TotalSavedBytes))},
 	)
 	for _, job := range session.Jobs {
@@ -238,12 +272,12 @@ func (a *App) sessionOverview(c *native.Context, snap state.AppSnapshot, session
 			banner(c.Key(job.JobID), label+" · "+nodeName(snap, job.NodeID)+" · "+sessionCallTitle(job), colors)
 		}
 	}
-	if session.FailedCount > 0 {
-		subheading(c, "失败调用")
+	if deliveryFailed > 0 {
+		subheading(c, "链路中断")
 		native.Column(c).FillWidth().MinWidth(0).Gap(theme.Space2).Padding(theme.Space2).
 			Background(paletteOf(c).RedSurface).Radius(theme.Control).Children(func() {
 			for _, job := range session.Jobs {
-				if job.Status != protocol.Failed {
+				if !job.TransportFailed() {
 					continue
 				}
 				native.Column(c.Key(job.JobID)).FillWidth().Gap(theme.Space1).Children(func() {
@@ -255,11 +289,43 @@ func (a *App) sessionOverview(c *native.Context, snap state.AppSnapshot, session
 							c.Invalidate()
 						}
 					})
+					if link := deliveryLinkLabel(job.DeliveryPath, job.DeliveryRegion); link != "" {
+						muted(c, "传输链路："+link+" · 未收到回执")
+					}
 					if len(session.Jobs) > 1 && len(job.ErrorHighlights) == 0 && job.Summary != "" {
 						text(c, job.Summary).TextColor(paletteOf(c).Red).Selectable()
 					}
 					for _, line := range job.ErrorHighlights {
 						text(c, line).TextColor(paletteOf(c).Red).Selectable()
+					}
+				})
+			}
+		})
+	}
+	if remoteFailed > 0 {
+		subheading(c, "远端执行异常")
+		native.Column(c).FillWidth().MinWidth(0).Gap(theme.Space2).Padding(theme.Space2).
+			Background(paletteOf(c).AmberSurface).Radius(theme.Control).Children(func() {
+			for _, job := range session.Jobs {
+				if job.Status != protocol.Failed || job.TransportFailed() {
+					continue
+				}
+				label, colors := jobOutcome(job.Status, job.FailureKind, job.ExitCode)
+				native.Column(c.Key(job.JobID)).FillWidth().Gap(theme.Space1).Children(func() {
+					native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
+						text(c, sessionCallTitle(job)+" · "+nodeName(snap, job.NodeID)).Grow(1).MinWidth(0)
+						statusDot(c, label, colors)
+						if ghostAction(c, "查看明细") {
+							a.tasks.sessionTab, a.tasks.executionID = executionTab, job.JobID
+							a.store.SelectSessionJob(job)
+							c.Invalidate()
+						}
+					})
+					if len(session.Jobs) > 1 && len(job.ErrorHighlights) == 0 && job.Summary != "" {
+						text(c, job.Summary).TextColor(paletteOf(c).Amber).Selectable()
+					}
+					for _, line := range job.ErrorHighlights {
+						text(c, line).TextColor(paletteOf(c).Amber).Selectable()
 					}
 				})
 			}
@@ -360,7 +426,7 @@ func (a *App) useSessionJob(c *native.Context, snap state.AppSnapshot, job proto
 }
 
 func (a *App) sessionExecution(c *native.Context, snap state.AppSnapshot, jobs []protocol.JobRecord) {
-	native.Checkbox(c, &a.tasks.activeAndFailedOnly, "仅看运行中与失败")
+	native.Checkbox(c, &a.tasks.activeAndFailedOnly, "仅看运行中与异常")
 	shown := false
 	for _, job := range jobs {
 		if a.tasks.activeAndFailedOnly && job.Terminal() && job.Status != protocol.Failed {
@@ -369,7 +435,7 @@ func (a *App) sessionExecution(c *native.Context, snap state.AppSnapshot, jobs [
 		shown = true
 		native.Column(c.Key(job.JobID)).FillWidth().MinWidth(0).Gap(theme.Space2).Children(func() {
 			title := sessionCallTitle(job)
-			label, colors := jobStatus(job.Status)
+			label, colors := jobOutcome(job.Status, job.FailureKind, job.ExitCode)
 			expanded := a.tasks.executionID == job.JobID
 			row := rowButton(c, title+"，"+label, false).Padding(theme.Space2).Gap(theme.Space2).Checked(expanded)
 			background, ink := native.Color{}, rowTitleColor(c, expanded)

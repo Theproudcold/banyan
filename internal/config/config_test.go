@@ -14,6 +14,26 @@ import (
 	"banyan/internal/protocol"
 )
 
+func TestNewDeviceIDsAndLegacyDefaults(t *testing.T) {
+	first, second := Defaults(), Defaults()
+	if !strings.HasPrefix(first.NodeID, "node-") || first.NodeID == second.NodeID {
+		t.Fatal("fresh configurations must have independent IDs")
+	}
+	path := filepath.Join(t.TempDir(), "banyan.json")
+	if err := first.SaveNew(path); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := Load(path); err != nil || saved.NodeID != first.NodeID {
+		t.Fatal("ID did not persist")
+	}
+	if err := os.WriteFile(path, []byte(`{"node_name":"display only"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if legacy, err := Load(path); err != nil || legacy.NodeID != first.NodeName {
+		t.Fatal("legacy hostname fallback lost")
+	}
+}
+
 func TestOffloadEffective(t *testing.T) {
 	var cfg OffloadConfig
 	if !cfg.ShouldSyncClientRules() {

@@ -208,6 +208,7 @@ func (s *AppStore) finishNodeConfigSaveLocked(response protocol.UpdateNodeConfig
 	if index := slices.IndexFunc(next, func(entry Node) bool { return entry.ID == node.ID }); index >= 0 {
 		// The worker registration does not carry the Hub's pause state or peer address.
 		node.Paused, node.RemoteAddr = next[index].Paused, next[index].RemoteAddr
+		node.preserveIdentity(next[index])
 		node.Network, node.Draining, node.Drained, node.NodeDrain = next[index].Network, next[index].Draining, next[index].Drained, next[index].NodeDrain
 		next[index] = node
 	} else {

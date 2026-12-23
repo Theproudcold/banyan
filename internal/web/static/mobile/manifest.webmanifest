@@ -1,6 +1,0 @@
-{
- "name":"Banyan 移动控制台","short_name":"Banyan","lang":"zh-CN",
- "id":"/mobile/","start_url":"/mobile/","scope":"/mobile/","display":"standalone",
- "background_color":"#F8F7F2","theme_color":"#184E36",
- "icons":[{"src":"icon.png","sizes":"256x256","type":"image/png"},{"src":"mark.svg","sizes":"any","type":"image/svg+xml"}]
-}

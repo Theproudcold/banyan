@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -194,10 +195,12 @@ func (server *Server) buildInstructions(ctx context.Context) string {
 	} else {
 		guidance.WriteString(instructions)
 	}
-	if summary := server.nodeSummary(ctx); summary != "" {
-		guidance.WriteString("\n\n")
-		guidance.WriteString(summary)
+	summary := server.nodeSummary(ctx)
+	if summary == "" {
+		summary = "初始化时未获取 Hub 状态，节点是否在线未知。派发前用 cluster_status 重新检查。"
 	}
+	guidance.WriteString("\n\n")
+	guidance.WriteString(summary)
 	guidance.WriteString("\n\n")
 	guidance.WriteString(offload.RenderPolicySummary())
 	return guidance.String()
@@ -825,12 +828,18 @@ func (server *Server) refreshNodes(ctx context.Context, nodeID string) error {
 		return refresh(nodeID)
 	}
 	var status struct {
-		Nodes []protocol.NodeInfo `json:"nodes"`
+		Nodes  []protocol.NodeInfo `json:"nodes"`
+		Groups map[string]struct {
+			Aliases []protocol.NodeInfo `json:"aliases"`
+		} `json:"device_groups"`
 	}
 	if err := server.do(ctx, http.MethodGet, "api/status", nil, nil, &status); err != nil {
 		return err
 	}
 	var pending sync.WaitGroup
+	for _, group := range status.Groups {
+		status.Nodes = append(status.Nodes, group.Aliases...)
+	}
 	for _, node := range status.Nodes {
 		if node.Online && node.NodeID != "" {
 			pending.Go(func() { _ = refresh(node.NodeID) })
@@ -1070,7 +1079,7 @@ func (server *Server) inspectJSON(ctx context.Context, method, path string, quer
 }
 
 func (server *Server) runWorkflow(ctx context.Context, input protocol.WorkflowRequest, async bool) (workflow protocol.WorkflowRecord, err error) {
-	if err := server.do(ctx, http.MethodPost, "api/workflows", nil, input, &workflow); err != nil {
+	if err := server.submit(ctx, "api/workflows", "workflows", input, &workflow); err != nil {
 		return workflow, err
 	}
 	if !protocol.ValidJobID(workflow.WorkflowID) {
@@ -1079,7 +1088,8 @@ func (server *Server) runWorkflow(ctx context.Context, input protocol.WorkflowRe
 	if async {
 		return workflow, nil
 	}
-	path := "api/workflows/" + workflow.WorkflowID
+	id := workflow.WorkflowID
+	path := "api/workflows/" + id
 	defer func() {
 		if ctx.Err() != nil && !workflow.Terminal() {
 			cancelCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -1087,9 +1097,8 @@ func (server *Server) runWorkflow(ctx context.Context, input protocol.WorkflowRe
 			_ = server.do(cancelCtx, http.MethodPost, path+"/cancel", nil, nil, nil)
 		}
 	}()
-	query := url.Values{"timeout_sec": {"30"}}
 	for !workflow.Terminal() {
-		if err := server.do(ctx, http.MethodGet, path+"/wait", query, nil, &workflow); err != nil {
+		if err := server.waitForUpdate(ctx, path+"/wait", "workflow_id", id, &workflow); err != nil {
 			return workflow, err
 		}
 	}
@@ -1097,7 +1106,7 @@ func (server *Server) runWorkflow(ctx context.Context, input protocol.WorkflowRe
 }
 
 func (server *Server) runJob(ctx context.Context, path string, params any, async bool) (job protocol.JobRecord, err error) {
-	if err := server.do(ctx, http.MethodPost, path, nil, params, &job); err != nil {
+	if err := server.submit(ctx, path, "jobs", params, &job); err != nil {
 		return job, err
 	}
 	if !protocol.ValidJobID(job.JobID) {
@@ -1115,14 +1124,54 @@ func (server *Server) runJob(ctx context.Context, path string, params any, async
 		}
 	}()
 	waitPath := "api/jobs/" + id + "/wait"
-	query := url.Values{"timeout_sec": {"30"}}
 	for !job.Terminal() {
 		job.LiveTail = ""
-		if err := server.do(ctx, http.MethodGet, waitPath, query, nil, &job); err != nil {
+		if err := server.waitForUpdate(ctx, waitPath, "job_id", id, &job); err != nil {
 			return job, err
 		}
 	}
 	return job, nil
+}
+
+// Losing a submission response does not tell us whether the Hub accepted it.
+func (server *Server) submit(ctx context.Context, path, list string, data, result any) error {
+	err := server.do(ctx, http.MethodPost, path, nil, data, result)
+	if ctx.Err() == nil && (interruptedResponse(err) || errors.Is(err, context.DeadlineExceeded)) {
+		return fmt.Errorf("未能确认 Hub 是否已接收请求。请先用 job_inspect(list=%q) 核对，避免重复提交。%w", list, err)
+	}
+	return err
+}
+
+// Only replay the read-only long poll. The Hub already accepted the submission.
+func (server *Server) waitForUpdate(ctx context.Context, path, key, id string, result any) error {
+	query := url.Values{"timeout_sec": {"30"}}
+	poll := func() error { return server.do(ctx, http.MethodGet, path, query, nil, result) }
+	err := poll()
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	var op *net.OpError
+	if interruptedResponse(err) || (errors.As(err, &op) && op.Op == "dial") {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+			err = poll()
+		}
+	}
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	return fmt.Errorf("Hub 已接收请求，等待结果中断。请先用 job_inspect(%s=%q) 查询进度，避免重复提交。%w", key, id, err)
+}
+
+func interruptedResponse(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var op *net.OpError
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		(errors.As(err, &op) && (op.Op == "read" || op.Op == "write"))
 }
 
 func renderJob(job protocol.JobRecord) toolResult {
@@ -1216,7 +1265,19 @@ func (server *Server) request(ctx context.Context, method, path string, query ur
 	}
 	response, err := server.client.Do(request)
 	if err != nil {
-		return nil, err
+		// The request URL can contain private search terms or thread references.
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			err = requestErr.Err
+		}
+		var op *net.OpError
+		if errors.As(err, &op) && op.Op == "dial" {
+			if addr, ok := op.Addr.(*net.TCPAddr); ok && addr.IP.IsLoopback() {
+				return nil, fmt.Errorf("无法连接本机 Hub。请确认 Hub 已启动并核对监听端口，再用 cluster_status 检查。%w", err)
+			}
+			return nil, fmt.Errorf("无法连接 Hub %s。请核对 Hub 地址和网络，再用 cluster_status 检查。%w", server.hub.Host, err)
+		}
+		return nil, fmt.Errorf("Hub %s 请求失败。%w", server.hub.Host, err)
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		defer response.Body.Close()

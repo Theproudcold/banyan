@@ -35,6 +35,10 @@ func failureLabel(s string) string {
 		return "插件错误"
 	case "cancelled":
 		return "已取消"
+	case "transport":
+		return "链路中断"
+	case "dangling_stdio":
+		return "子进程句柄未释放"
 	}
 	return s
 }

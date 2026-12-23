@@ -12,7 +12,7 @@ import (
 )
 
 type connectionForm struct {
-	regions, mobileURL, mobileCert, mobileKey string
+	regions                                   string
 	bridgeAddr, bridgeCA, invite, inviteFile  string
 	showInvite                                bool
 	mode                                      host.Mode
@@ -25,7 +25,7 @@ type connectionForm struct {
 
 func (a *App) editConnection(snap state.AppSnapshot, reconnect bool) {
 	a.form = connectionForm{
-		regions: snap.RegionConfig, mobileURL: snap.MobileURL, mobileCert: snap.MobileCert, mobileKey: snap.MobileKey,
+		regions:    snap.RegionConfig,
 		bridgeAddr: snap.BridgeAddr, bridgeCA: snap.BridgeCA,
 		mode: snap.Prefs.Mode, name: snap.NodeName, listen: snap.ListenAddr, address: snap.HubURL, tlsCA: snap.TLSCA,
 		localWorker: snap.Prefs.LocalWorker, useSaved: !reconnect && !snap.AuthFailed && snap.HubURL != "",
@@ -64,15 +64,10 @@ func (a *App) onboarding(c *native.Context, snap state.AppSnapshot) {
 								text(c, "同时启用本机执行").Grow(1)
 								native.Switch(c, &a.form.localWorker).Label("同时启用本机执行").Disabled(snap.Busy)
 							})
-							native.Collapsible(c, "高级：修改监听地址", &a.form.advanced, func() {
+							native.Collapsible(c, "高级网络与中继设置", &a.form.advanced, func() {
 								field(c, "监听地址", "0.0.0.0:7788", &a.form.listen, false)
 								field(c, "加密中继（可选）", "bridge.example.com:443", &a.form.bridgeAddr, false)
 								field(c, "多区域中继（可选）", "east=a.example.com:443,west@1=b.example.com:443", &a.form.regions, false)
-								field(c, "手机控制地址（可选）", "https://phone.example.com", &a.form.mobileURL, false)
-								if a.form.mobileURL != "" {
-									field(c, "手机 HTTPS 证书", "证书链 PEM 路径", &a.form.mobileCert, false)
-									field(c, "手机 HTTPS 私钥", "私钥 PEM 路径", &a.form.mobileKey, false)
-								}
 								field(c, "中继私有 CA（可选）", "PEM 文件路径", &a.form.bridgeCA, false)
 							})
 						} else {
@@ -105,7 +100,7 @@ func (a *App) onboarding(c *native.Context, snap state.AppSnapshot) {
 					if action(c, label, iconArrow, true, snap.Busy || invalid) {
 						submit := func() {
 							input := state.ConnectionInput{
-								RegionConfig: a.form.regions, MobileURL: a.form.mobileURL, MobileCert: a.form.mobileCert, MobileKey: a.form.mobileKey,
+								RegionConfig: a.form.regions,
 								BridgeAddr: a.form.bridgeAddr, BridgeCA: a.form.bridgeCA,
 								Mode: a.form.mode, NodeName: a.form.name, ListenAddr: a.form.listen,
 								Address: a.form.address, LocalWorker: a.form.localWorker, UseSaved: a.form.useSaved,
@@ -189,13 +184,20 @@ func (a *App) roleCard(c *native.Context, snap state.AppSnapshot, mode host.Mode
 }
 
 func (a *App) remoteFields(c *native.Context, snap state.AppSnapshot) {
+	authTab := 0
 	if a.form.showInvite {
-		if secondary(c, "返回手动配对", snap.Busy) {
-			a.form.showInvite = false
-			c.Invalidate()
-		}
+		authTab = 1
+	} else if a.form.manualToken {
+		authTab = 2
+	}
+	if smoothSegmented(c, "remote-auth-mode", &authTab, "连接方式", snap.Busy, "配对码", "邀请链接", "访问密钥").AlignSelf(native.Start).Changed() {
+		a.form.showInvite = authTab == 1
+		a.form.manualToken = authTab == 2
+		c.Invalidate()
+	}
+	if a.form.showInvite {
 		field(c, "一次性邀请链接", "粘贴 banyan://join#…", &a.form.invite, true)
-		a.pathField(c, "或选择邀请二维码图片", &a.form.inviteFile, snap.Busy, func() {
+		a.fileField(c, "或选择邀请二维码图片", "PNG / JPG 图片路径", "选择图片", &a.form.inviteFile, snap.Busy, func() {
 			a.pickPath("打开邀请二维码", a.form.inviteFile, false, []mygo.FileFilter{{Name: "二维码", Extensions: []string{"png", "jpg", "jpeg"}}}, func(path string) { a.form.inviteFile = path; a.form.invite = "" })
 		})
 		muted(c, "仅接受可信主机发来的邀请。二维码图片优先于链接。")
@@ -204,10 +206,6 @@ func (a *App) remoteFields(c *native.Context, snap state.AppSnapshot) {
 			field(c, "直连 HTTPS CA（可选）", "PEM 文件路径", &a.form.tlsCA, false)
 		})
 		return
-	}
-	if secondary(c, "使用邀请链接或二维码", snap.Busy) {
-		a.form.showInvite = true
-		c.Invalidate()
 	}
 	native.Row(c).Justify(native.SpaceBetween).Children(func() {
 		subheading(c, "局域网主机")
@@ -248,23 +246,13 @@ func (a *App) remoteFields(c *native.Context, snap state.AppSnapshot) {
 	}
 	field(c, "主机地址", "例如 192.168.1.50:7788", &a.form.address, false)
 	if a.form.manualToken {
-		field(c, "Token", "输入主机 Token", &a.form.token, true)
+		field(c, "访问密钥", "输入主机 Token", &a.form.token, true)
 	} else {
 		text(c, "6 位配对码").FontWeight(550)
 		native.TextInput(c, &a.form.code).FillWidth().MinHeight(46).Font(theme.Mono).FontSize(22).MaxLength(6).
 			Label("6 位配对码").Placeholder("000000").Disabled(snap.Busy)
 		muted(c, "在主机上选择「添加设备」获取配对码")
 	}
-	label := "手动输入 Token"
-	if a.form.manualToken {
-		label = "使用配对码"
-	}
-	native.Row(c).Justify(native.Start).Children(func() {
-		if secondary(c, label, snap.Busy) {
-			a.form.manualToken = !a.form.manualToken
-			c.Invalidate()
-		}
-	})
 	if a.form.useSaved && a.form.address == snap.HubURL &&
 		strings.TrimSpace(a.form.code) == "" && strings.TrimSpace(a.form.token) == "" {
 		muted(c, "留空将沿用已保存的连接凭据")
@@ -277,7 +265,7 @@ func (a *App) remoteFields(c *native.Context, snap state.AppSnapshot) {
 }
 
 func (a *App) tlsCAField(c *native.Context, value *string, disabled bool, editable func() bool) {
-	a.pathField(c, "自定义 TLS CA 证书（可选）", value, disabled, func() {
+	a.fileField(c, "自定义 TLS CA 证书（可选）", "PEM / CRT 证书路径", "选择证书", value, disabled, func() {
 		a.pickPath("选择 TLS CA 证书", *value, false,
 			[]mygo.FileFilter{{Name: "PEM 证书", Extensions: []string{"pem", "crt", "cer"}}}, func(path string) {
 				if editable() {

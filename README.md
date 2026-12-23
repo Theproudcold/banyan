@@ -10,7 +10,7 @@
 
 Banyan 把 Windows、Linux 和 macOS 设备组成任务集群，分发构建、测试、远程 Agent 和图形自动化任务。Hub 按负载、能力和网络成本调度，Worker 主动连接。支持局域网直连、SSH 云主机和可选的自托管加密中继。可通过桌面端或 MCP 客户端提交任务，并在 Web 面板查看设备、跟踪日志和取回产物。
 
-[手机控制与多区域部署](docs/mobile-regions.md) · [跨网连接、设备邀请和维护指南](docs/bridge.md) · [连接协议与故障恢复](docs/worker-transport.md)
+[多区域中继部署](docs/regions.md) · [跨网连接、设备邀请和维护指南](docs/bridge.md) · [连接协议与故障恢复](docs/worker-transport.md)
 
 **快速导航**
 
@@ -18,11 +18,9 @@ Banyan 把 Windows、Linux 和 macOS 设备组成任务集群，分发构建、�
 
 ## 核心特性
 
-### 手机控制与跨区域连接
+### 跨区域中继连接
 
-- 手机浏览器扫码打开移动控制台，可添加到主屏幕。查看设备、任务日志和告警，按角色派发命令、取消任务或管理维护。手机入口默认关闭，需配置 HTTPS。
 - Hub 可同时连接最多六个中继区域。Worker、桌面和 CLI 优先直连，同优先级的区域并行握手，优先区域速度慢或故障时自动尝试其他区域。原有 `bridge_addr` 可继续使用。
-- 通过桌面端「设备 → 添加设备 → 安全邀请」或 Web「节点令牌 → 创建安全邀请」生成限时手机邀请。命令行使用 `banyan invite --mobile --qr phone.png`，默认只读。
 
 ### 调度与容错（Phase 1）
 
@@ -167,7 +165,7 @@ bash scripts/build-desktop.sh linux
 
 ### 2. 接入副电脑（Windows 图形节点）
 
-只选择需要的插件。给每个 Worker 设置唯一的 `node_id`，并用对应的 Worker Token 接入，或在初次连通测试时使用主机 Admin Token。
+只选择需要的插件。新建配置默认生成随机 `node_id`，计算机名用作显示名称。使用已签发的 Worker Token 时，请用 `--node-id` 指定令牌绑定的 ID。旧配置省略 `node_id` 时仍沿用原来的计算机名规则。
 
 ```powershell
 .\banyan.exe init --preset win-runner --plugins playwright,windows-gui,mobile-adb,ego-lite --node-id win-runner-02 --node-name '副电脑' --hub-url http://192.168.1.50:7788 --token '替换为节点Token'
@@ -176,10 +174,10 @@ bash scripts/build-desktop.sh linux
 
 ### 3. 接入 Linux、macOS 或 GPU 服务器
 
-将对应平台的可执行文件放在当前目录并命名为 `banyan`。不需要 Docker MCP Gateway 时可省略 `--plugins docker`。
+将对应平台的可执行文件放在当前目录并命名为 `banyan`。将示例中的 `123456` 替换为主机生成的副机配对码。不需要 Docker MCP Gateway 时可省略 `--plugins docker`。
 
 ```bash
-./banyan init --preset linux-server --plugins docker --hub-url http://192.168.1.50:7788 --token '替换为节点Token'
+./banyan init --preset linux-server --plugins docker --hub-url http://192.168.1.50:7788 --pair-code 123456
 ./banyan worker
 ```
 
@@ -340,6 +338,8 @@ BANYAN_TOKEN = "替换为主机AdminToken"
 
 ### 长任务、会话与日志/图片产物
 
+- 如果 MCP 初始化时未获取 Hub 状态，先用 `cluster_status` 复查。连接本机失败时，确认 Hub 已启动，且 MCP 使用的地址和端口与 Hub 一致。
+- Hub 已返回编号后，MCP 同步等待任务或工作流时若遇到断线或响应截断，会在 500 毫秒后重试一次状态查询。仍失败时，按错误提示用 `job_inspect` 传入原 `job_id` 或 `workflow_id` 查询，避免重复提交。若提交时就断线、尚未取得编号，先查 `list: "jobs"` 或 `list: "workflows"` 确认是否已受理。
 - `run_command`、`run_pipeline`、`run_remote_agent` 和 `run_remote_codex` 支持 `timeout_sec`（1–86400 秒）。长任务可设置 `async: true`，取得 `job_id` 后用 `job_inspect` 和 `wait_sec`（1–120 秒）等待任务结束。任务仍在运行且已有日志时，返回 `live_tail`。
 - 相关调用可通过 `session_id`、`session_title` 归组，省略时由 Hub 自动归组。`job_inspect` 支持 `list: "jobs"`、`list: "sessions"` 和 `list: "workflows"`。按 `job_id`、`session_id` 或 `workflow_id` 查看详情，附加 `cancel: true` 可取消。
 - 运行中即可用 `tail: true` 和 `limit` 读取日志尾部。分页用 `offset` 和 `limit`，按 `next_offset` 续读。`grep` 可用于尾部或分页搜索。
@@ -518,7 +518,13 @@ Hub 同时提供证书和私钥即启用 HTTPS/WSS。替换下例主机地址和
 
 - **Admin Token** 可访问 Web 面板、MCP、任务及令牌管理等控制 API，也可接入 `/ws/worker`。
 - **Worker Token** 可接入 `/ws/worker`，注册时校验绑定的 `node_id`。调用 `GET /api/worker/self` 可获取主机名称、全局暂停状态、绑定节点 ID 及该节点已知的状态。静态 Token 在 Hub 的 `worker_tokens` 中按 `node_id` 配置，例如 `{"worker_tokens":{"win-runner-02":"替换为节点Token"}}`。Worker 将自己的 Token 配入 `token`，桌面副机使用这类凭据时进入受限视图。
-- **按角色配对**由管理员调用 `POST /api/pair/create` 发放限定 `scope` 的一次性配对码，设备通过 `POST /api/pair/claim` 提交 `code` 和所需权限。兑换可仅凭配对码调用。选 `worker` 时签发绑定到单个 `node_id` 的 Worker Token，可在兑换时指定节点 ID，省略时由 Hub 分配。选 `admin` 时需要具有控制权限的配对码，并返回现有 Admin Token。控制端配对码也可按 `worker` 兑换。API 发码省略 `scope` 时沿用 `admin` 默认值，桌面发码默认选择 `worker`。
+- **按角色配对**由管理员调用 `POST /api/pair/create` 发放一次性配对码。API 默认发放控制端码，桌面默认发放副机码。控制端码也能用于副机，副机码不能申请控制权限。
+- **副机身份**使用桌面配对或 `banyan init --preset linux-server --hub-url http://主机地址:7788 --pair-code 123456`。客户端通过 `GET /.well-known/banyan-pair` 获取主机公钥指纹，再通过设备 TLS 直连提交 `POST /api/pair/claim`。首次使用 HTTP 地址时只在可信网络操作，跨网请用安全邀请。Hub 分配随机 ID，将令牌绑定到设备公钥。同一密钥重新配对或兑换副机邀请会沿用有效绑定并轮换令牌。请保留 `data_dir/device.ed25519`，不要把它复制给另一台设备。
+- **旧设备**可继续用原配置连接。桌面副机在同一主机地址用配对码重新配对，可用已保存的动态副机凭据证明原 ID 归属并升级绑定。密钥冲突时请先核对设备，确认换机后吊销旧凭据，再重新配对为新节点。静态令牌仍由配置管理。旧版客户端的普通配对只能申请未占用的 ID。新版首次配对遇到不支持指纹发现的旧 Hub（404）时沿用令牌模式。已保存主机指纹或设备 TLS 失败时不会自动降级。
+- **硬件指纹**仅用于辅助核对。绑定公钥的副机在系统允许时读取固件 UUID，仅上报按主机公钥指纹区分的 SHA-256 摘要。Hub 保存首次有效摘要，变化时提示核对，缺失或变化均不会阻止连接。虚拟机克隆可能保留相同 UUID，不能据此判定两台设备相同。
+- **重复注册**在桌面端、Web 和 MCP 中共享同一份设备列表。已验证公钥相同且硬件信息无冲突时自动合并显示，优先展示在线并有未完成任务的注册。若公钥不同但硬件指纹相同，管理员可打开「设备详情 → 核对并合并」，核实两组注册属于同一台设备后确认。合并决定随凭据保存，使用「撤销手动合并」可将整组恢复为按公钥分组。
+- **旧版注册**只有在局域网私有 IP、名称、系统和架构都一致，且仅一条在线时，才临时折叠没有未完成任务的离线记录。界面标记「身份未验证」。两条同时在线时分开展示，不写入永久关联。
+- **任务和旧 ID**保持原有归属。合并不轮换令牌、不关闭连接，不迁移、重试或取消任务。调度、暂停、维护、日志和产物访问仍按各自的注册 ID 处理。打开设备详情可查看各条注册。`GET /api/status` 和 `cluster_status` 的 `nodes` 返回每组主记录，`device_groups[主记录 ID].aliases` 保留其余注册，`candidates` 列出待核对的其他主记录 ID。管理员通过 `POST /api/devices/group` 提交 `action`（`merge` 或 `split`）、`node_id` 和该组 `revision`，合并时还要提供 `other_id`、`other_revision`。若分组已变化，刷新后重新确认。
 - **动态签发**仅在 Hub 的 `data_dir/tokens.json` 落盘 SHA-256 哈希及节点、时间元数据，明文仅在签发响应中返回。吊销或轮换即时断开使用旧 Token 的连接。静态 Token 由配置文件管理。
 - Bearer 鉴权按来源 IP 计数，累计 20 次失败后锁定 60 秒并返回 `429`，成功鉴权会清零。配对码另有限流。
 

@@ -46,15 +46,20 @@ type IssuedToken struct {
 
 type storedToken struct {
 	Access
+	hardware  string
+	group     string
 	digest    [sha256.Size]byte
 	createdAt time.Time
 }
 
 type tokenRecord struct {
 	Access
-	NodeID    string    `json:"node_id"`
-	Hash      string    `json:"hash"`
-	CreatedAt time.Time `json:"created_at"`
+	MobileUntil int64     `json:"mobile_until,omitempty"` // Legacy phone sessions are ignored on load.
+	Hardware    string    `json:"hardware_fingerprint,omitempty"`
+	Group       string    `json:"device_group,omitempty"`
+	NodeID      string    `json:"node_id"`
+	Hash        string    `json:"hash"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 type workerCredential struct {
@@ -94,6 +99,9 @@ func openTokenStore(dataDir string, configured map[string]string, adminDigest [s
 		return nil, fmt.Errorf("decode worker token store: %w", err)
 	}
 	for _, record := range records {
+		if record.MobileUntil != 0 {
+			continue
+		}
 		_, duplicate := store.issued[record.NodeID]
 		if duplicate || !validTokenNodeID(record.NodeID) || record.NodeID != strings.TrimSpace(record.NodeID) || record.CreatedAt.IsZero() {
 			return nil, fmt.Errorf("invalid worker token record for node %q", record.NodeID)
@@ -112,7 +120,7 @@ func openTokenStore(dataDir string, configured map[string]string, adminDigest [s
 		if !record.Access.valid() {
 			return nil, errors.New("invalid device permissions")
 		}
-		store.issued[record.NodeID] = storedToken{Access: record.Access, digest: digest, createdAt: record.CreatedAt}
+		store.issued[record.NodeID] = storedToken{Access: record.Access, digest: digest, createdAt: record.CreatedAt, hardware: record.Hardware, group: record.Group}
 	}
 	return store, nil
 }
@@ -122,7 +130,7 @@ func (store *TokenStore) save(issued map[string]storedToken) error {
 	records := make([]tokenRecord, 0, len(issued))
 	for _, nodeID := range slices.Sorted(maps.Keys(issued)) {
 		token := issued[nodeID]
-		records = append(records, tokenRecord{Access: token.Access, NodeID: nodeID, Hash: hex.EncodeToString(token.digest[:]), CreatedAt: token.createdAt})
+		records = append(records, tokenRecord{Access: token.Access, NodeID: nodeID, Hash: hex.EncodeToString(token.digest[:]), CreatedAt: token.createdAt, Hardware: token.hardware, Group: token.group})
 	}
 	file, err := os.CreateTemp(filepath.Dir(store.path), ".tokens-*")
 	if err != nil {
@@ -246,16 +254,12 @@ func (hub *Hub) issueWorkerTokenLocked(nodeID string) (IssuedToken, error) {
 }
 
 type Access struct {
-	MobileUntil int64  `json:"mobile_until,omitempty"`
-	Scope       string `json:"scope,omitempty"`
-	DevicePin   string `json:"device_pin,omitempty"`
-	Target      string `json:"target,omitempty"`
+	Scope     string `json:"scope,omitempty"`
+	DevicePin string `json:"device_pin,omitempty"`
+	Target    string `json:"target,omitempty"`
 }
 
 func (a Access) valid() bool {
-	if a.MobileUntil != 0 && (a.DevicePin != "" || a.Scope == PairScopeWorker || a.MobileUntil < 0) {
-		return false
-	}
 	if a.DevicePin != "" && !bridge.ValidPin(a.DevicePin) {
 		return false
 	}
@@ -280,14 +284,7 @@ func (hub *Hub) issueDeviceLocked(nodeID string, access Access) (IssuedToken, er
 	digest := sha256.Sum256([]byte(token.Token))
 	old, replaced := hub.tokens.issued[nodeID]
 	issued := maps.Clone(hub.tokens.issued)
-	// Expired phone credentials cannot authenticate. Prune on the next
-	// successful issuance without adding disk writes to ordinary requests.
-	for id, record := range issued {
-		if record.MobileUntil != 0 && record.MobileUntil <= token.CreatedAt.Unix() {
-			delete(issued, id)
-		}
-	}
-	issued[nodeID] = storedToken{Access: access, digest: digest, createdAt: token.CreatedAt}
+	issued[nodeID] = storedToken{Access: access, digest: digest, createdAt: token.CreatedAt, hardware: old.hardware, group: old.group}
 	err := hub.tokens.save(issued)
 	if err == nil && replaced {
 		hub.closeWorkerWithTokenLocked(nodeID, old.digest)

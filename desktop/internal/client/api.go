@@ -130,9 +130,17 @@ func (a *API) Maintenance(ctx context.Context, node, action string) error {
 	return err
 }
 
-func (a *API) Invite(ctx context.Context, address, scope, target string, mobile bool) (hub.InviteResult, error) {
+func (a *API) UpdateDeviceGroup(ctx context.Context, change hub.DeviceGroupRequest) error {
+	_, err := a.request(ctx, http.MethodPost, "api/devices/group", nil, change, nil, false)
+	if e, ok := errors.AsType[*HTTPError](err); ok && e.Status == http.StatusConflict {
+		return errors.New("设备身份或分组已变化，请刷新后重新确认")
+	}
+	return err
+}
+
+func (a *API) Invite(ctx context.Context, address, scope, target string) (hub.InviteResult, error) {
 	var result hub.InviteResult
-	_, err := a.request(ctx, "POST", "api/invites", nil, map[string]any{"scope": scope, "target": target, "hub": address, "mobile": mobile}, &result, false)
+	_, err := a.request(ctx, "POST", "api/invites", nil, map[string]any{"scope": scope, "target": target, "hub": address}, &result, false)
 	return result, err
 }
 

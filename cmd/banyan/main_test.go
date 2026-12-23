@@ -17,9 +17,36 @@ import (
 	"time"
 
 	"banyan/internal/config"
+	"banyan/internal/hub"
 	"banyan/internal/protocol"
 	"banyan/internal/ws"
 )
+
+func TestInitWorkerPairCode(t *testing.T) {
+	t.Chdir(t.TempDir())
+	h, err := hub.New(config.Config{DataDir: t.TempDir(), Token: "admin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	server := httptest.NewServer(h)
+	defer server.Close()
+	code, err := h.CreatePairCode(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"init", "--preset", "linux-server", "--hub-url", server.URL, "--pair-code", code.Code}
+	if err := run(t.Context(), args); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(defaultConfig)
+	if err != nil || cfg.HubPin != h.Status().HubPin || !strings.HasPrefix(cfg.NodeID, "worker-") || cfg.Token == "" || cfg.Token == "admin" {
+		t.Fatalf("missing bound worker config: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "device.ed25519")); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestInitAcceptsNodeIdentity(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "node.json")

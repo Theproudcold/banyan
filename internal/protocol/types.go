@@ -94,6 +94,9 @@ type NodeInfo struct {
 	Negotiation
 	TransportStats          *TransportStats   `json:"transport_stats,omitempty"`
 	NodeID                  string            `json:"node_id"`
+	DeviceFingerprint       string            `json:"device_fingerprint,omitempty"`
+	HardwareFingerprint     string            `json:"hardware_fingerprint,omitempty"`
+	HardwareChanged         bool              `json:"hardware_changed,omitempty"`
 	Name                    string            `json:"name"`
 	RemoteAddr              string            `json:"remote_addr,omitempty"`
 	OS                      string            `json:"os"`
@@ -463,6 +466,11 @@ const (
 	Failed     = "failed"
 	Cancelled  = "cancelled"
 	Skipped    = "skipped"
+
+	FailureTransport = "transport"  // Hub lost link / worker restarted / no result received
+	FailureExecError = "exec_error" // Delivered & returned, but remote setup/launch failed
+	FailureTimeout   = "timeout"    // Delivered & returned, but remote command/agent timed out
+	FailureExitCode  = "exit_code"  // Delivered & returned, remote process/plugin returned non-zero exit code
 )
 
 // HasJobLog reports whether the worker writes a text artifact named by job ID.
@@ -533,6 +541,7 @@ type JobResult struct {
 	RawExitCode       *int                 `json:"raw_exit_code,omitempty"`
 	FailureReason     string               `json:"failure_reason,omitempty"`
 	RecoveryHint      string               `json:"recovery_hint,omitempty"`
+	FailureKind       string               `json:"failure_kind,omitempty"`
 	DurationMS        int64                `json:"duration_ms"`
 	Summary           string               `json:"summary,omitempty"`
 	ErrorHighlights   []string             `json:"error_highlights,omitempty"`
@@ -937,10 +946,37 @@ func (result JobResult) Terminal() bool {
 	return result.Status == Succeeded || result.Status == Failed || result.Status == Cancelled
 }
 
+func (result JobResult) NormalizedFailureKind() string {
+	if result.Status != Failed {
+		return ""
+	}
+	if result.FailureKind != "" {
+		return result.FailureKind
+	}
+	if result.ExitCode > 0 {
+		return FailureExitCode
+	}
+	return FailureTransport
+}
+
+func (result JobResult) ExitedNonZero() bool {
+	return result.NormalizedFailureKind() == FailureExitCode
+}
+
+func (result JobResult) TransportFailed() bool {
+	return result.NormalizedFailureKind() == FailureTransport
+}
+
+func (result JobResult) DeliveryFailed() bool {
+	return result.TransportFailed()
+}
+
 type JobRecord struct {
 	JobResult
-	NodeID       string      `json:"node_id"`
-	Request      JobRequest  `json:"request"`
+	NodeID         string      `json:"node_id"`
+	DeliveryPath   string      `json:"delivery_path,omitempty"`
+	DeliveryRegion string      `json:"delivery_region,omitempty"`
+	Request        JobRequest  `json:"request"`
 	CreatedAt    time.Time   `json:"created_at"`
 	StartedAt    time.Time   `json:"started_at,omitzero"`
 	UpdatedAt    time.Time   `json:"updated_at"`
@@ -970,9 +1006,14 @@ type SessionSummary struct {
 	Status           string    `json:"status,omitempty"`
 	NodeIDs          []string  `json:"node_ids,omitempty"`
 	ActiveCount      int       `json:"active_count,omitempty"`
-	JobCount         int       `json:"job_count,omitempty"`
-	FailedCount      int       `json:"failed_count,omitempty"`
-	DiffCount        int       `json:"diff_count,omitempty"`
+	JobCount            int       `json:"job_count,omitempty"`
+	FailedCount         int       `json:"failed_count,omitempty"`
+	DeliveryFailedCount int       `json:"delivery_failed_count,omitempty"`
+	NonZeroCount        int       `json:"non_zero_count,omitempty"`
+	RemoteErrorCount    int       `json:"remote_error_count,omitempty"`
+	LatestExitCode      int       `json:"latest_exit_code,omitempty"`
+	LatestFailureKind   string    `json:"latest_failure_kind,omitempty"`
+	DiffCount           int       `json:"diff_count,omitempty"`
 	ImageCount       int       `json:"image_count,omitempty"`
 	ChangedFileCount int       `json:"changed_file_count,omitempty"`
 	LatestJobID      string    `json:"latest_job_id,omitempty"`

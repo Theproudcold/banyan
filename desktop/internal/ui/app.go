@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"time"
@@ -318,12 +319,26 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 					continue
 				}
 				if item.page == settingsPage && !snap.WorkerOnly {
-					label := fmt.Sprintf("告警（%d）", snap.UnackedAlerts)
-					alert := rowButton(c.Key("alerts"), label, false).MinHeight(42).PaddingX(11).Gap(theme.Space2)
+					a11yLabel := "告警"
+					if snap.UnackedAlerts > 0 {
+						a11yLabel = fmt.Sprintf("告警（%d）", snap.UnackedAlerts)
+					}
+					alert := rowButton(c.Key("alerts"), a11yLabel, false).MinHeight(42).Gap(theme.Space2)
 					ghostHover(c, alert)
+					iconInk := palette.Muted
+					if snap.UnackedAlerts > 0 {
+						iconInk = palette.Amber
+					}
 					alert.Children(func() {
-						native.Icon(c, iconWarning).Size(16, 16).TextColor(palette.Muted)
-						text(c, label).FontSize(theme.Small).FontWeight(550)
+						native.Box(c).Width(3).Height(24).Shrink(0).Radius(2).Background(native.Color{})
+						native.Icon(c, iconWarning).Size(16, 16).Shrink(0).TextColor(iconInk)
+						native.Text(c, "告警").TextColor(rowTitleColor(c, false)).FontSize(theme.Small).FontWeight(550).Shrink(0)
+						native.Box(c).Grow(1).MinWidth(0)
+						if snap.UnackedAlerts > 0 {
+							native.Text(c, fmt.Sprint(snap.UnackedAlerts)).Font(theme.Mono).FontSize(11).
+								Shrink(0).Padding(2, 6).Background(palette.AmberSurface).TextColor(palette.Amber).Radius(theme.Badge)
+						}
+						native.Box(c).Width(1).Shrink(0)
 					})
 					if alert.Clicked() {
 						a.cluster.watchdogOpen = true
@@ -377,11 +392,19 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 			if _, h := c.Size(); h >= 710 {
 				native.Image(c, artGrove).Size(navWidth-24, (navWidth-24)*.78)
 			}
-			hubLabel := "调度主机 " + hubHostLabel(snap.HubURL)
-			if snap.HubName != "" {
-				hubLabel = "调度主机 " + snap.HubName + " · " + hubHostLabel(snap.HubURL)
+			native.Box(c).FillWidth().Height(1).Shrink(0).Background(palette.Line)
+			hubHost := hubHostLabel(snap.HubURL)
+			hubPrimary := cmp.Or(snap.HubName, hubHost)
+			hubTip := hubPrimary
+			if snap.HubName != "" && hubHost != "" {
+				hubTip = snap.HubName + " · " + hubHost
 			}
-			muted(c, hubLabel).FontSize(12).MaxLines(1).Tooltip(hubLabel)
+			native.Column(c).FillWidth().Gap(2).Tooltip(hubTip).Children(func() {
+				native.Text(c, hubPrimary).FontSize(13).FontWeight(600).TextColor(palette.Ink).MaxLines(1)
+				if snap.HubName != "" && hubHost != "" {
+					muted(c, hubHost).Font(theme.Mono).FontSize(11.5).MaxLines(1)
+				}
+			})
 			native.Row(c).FillWidth().Shrink(0).Gap(theme.Space1).AlignItems(native.Center).Justify(native.SpaceBetween).Children(func() {
 				native.Box(c).Grow(1).MinWidth(0).Children(func() { a.sidebarConnection(c, snap) })
 				a.themeShortcut(c)
@@ -518,16 +541,16 @@ func (a *App) themeShortcut(c *native.Context) {
 func connectionStatus(snap state.AppSnapshot) (string, tone) {
 	switch {
 	case snap.AuthFailed:
-		return "鉴权失效", bad
+		return "凭据已失效", bad
 	case snap.Connection == state.Connected:
 		if snap.Prefs.Mode == host.Host && snap.Runtime.ExternalHub {
-			return "已连本机 Hub", good
+			return "已连本机主机", good
 		}
-		return "Hub 已连接", good
+		return "主机已连接", good
 	case snap.Connection == state.Connecting:
-		return "正在连接 Hub", caution
+		return "正在连接主机", caution
 	default:
-		return "Hub 未连接", bad
+		return "主机未连接", bad
 	}
 }
 
@@ -616,6 +639,69 @@ func jobStatus(status string) (string, tone) {
 	default:
 		return "状态未知", neutral
 	}
+}
+
+func jobOutcome(status, failureKind string, exitCode int) (string, tone) {
+	if status == protocol.Failed {
+		kind := protocol.JobResult{Status: status, FailureKind: failureKind, ExitCode: exitCode}.NormalizedFailureKind()
+		switch kind {
+		case protocol.FailureTransport:
+			return "链路中断", bad
+		case protocol.FailureTimeout:
+			return "执行超时", caution
+		case protocol.FailureExecError:
+			return "远端无法启动", caution
+		default:
+			return fmt.Sprintf("退出码 %d", exitCode), caution
+		}
+	}
+	return jobStatus(status)
+}
+
+func sessionOutcome(session protocol.SessionSummary) (string, tone) {
+	if session.Status == protocol.Failed {
+		if session.DeliveryFailedCount > 0 {
+			return "链路中断", bad
+		}
+		return jobOutcome(protocol.Failed, session.LatestFailureKind, session.LatestExitCode)
+	}
+	return jobStatus(session.Status)
+}
+
+func deliveryLinkLabel(path, region string) string {
+	switch path {
+	case "lan":
+		return "局域网直连"
+	case "direct":
+		return "直连"
+	case "bridge":
+		if region != "" {
+			return "加密中继 · " + region
+		}
+		return "加密中继"
+	case "ssh":
+		return "SSH 穿透"
+	default:
+		return path
+	}
+}
+
+func jobDeliverySummary(job protocol.JobRecord) string {
+	var text string
+	switch {
+	case job.Status == protocol.Dispatched:
+		text = "已派发 · 等待设备确认"
+	case !job.Terminal():
+		text = "已送达 · 执行中"
+	case job.TransportFailed():
+		text = "链路中断 · 未收到回执"
+	default:
+		text = "已送达并回传"
+	}
+	if link := deliveryLinkLabel(job.DeliveryPath, job.DeliveryRegion); link != "" {
+		return text + "（" + link + "）"
+	}
+	return text
 }
 
 func (a *App) confirm(title, body, button string, action func()) {

@@ -617,6 +617,10 @@ func TestWorkerPairingUsesScopedTokenOverTLS(t *testing.T) {
 		saved.TLSCA != ca || saved.Token == cfg.Token || saved.Token == "" || saved.NodeID != connected.Runtime.NodeID {
 		t.Fatal("worker connection did not save its scoped token, node ID and TLS CA")
 	}
+	pin := connected.Nodes[0].DeviceFingerprint
+	if saved.HubPin != mesh.Status().HubPin || len(pin) != 64 {
+		t.Fatal("worker pairing did not bind both device identities")
+	}
 	store.SaveTLSCA(filepath.Join(dir, "missing.pem"))
 	if failed := waitSnapshot(t, store, func(s AppSnapshot) bool { return !s.Busy && s.Notice.Error }); failed.TLSCA != ca {
 		t.Fatal("invalid certificate path replaced the active configuration")
@@ -633,7 +637,10 @@ func TestWorkerPairingUsesScopedTokenOverTLS(t *testing.T) {
 
 	reopened := New(paths, nil)
 	t.Cleanup(reopened.Close)
-	waitSnapshot(t, reopened, func(s AppSnapshot) bool { return workerConnected(s) && s.TLSCA == newCA })
+	restored := waitSnapshot(t, reopened, func(s AppSnapshot) bool { return workerConnected(s) && s.TLSCA == newCA })
+	if restored.Nodes[0].DeviceFingerprint != pin || restored.Nodes[0].ID != saved.NodeID {
+		t.Fatal("restarting the desktop changed the worker identity")
+	}
 	if err := mesh.RevokeWorkerToken(saved.NodeID); err != nil {
 		t.Fatal(err)
 	}

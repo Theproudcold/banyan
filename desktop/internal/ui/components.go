@@ -35,6 +35,36 @@ func card(c *native.Context) native.Element {
 		Shadow(0, 1, 2, 0, paletteOf(c).Shadow)
 }
 
+func insetRow(c *native.Context) native.Element {
+	p := paletteOf(c)
+	bg := p.Page
+	if c.Theme().Dark {
+		bg = p.Inset
+	}
+	return native.Row(c).FillWidth().Gap(theme.Space3).AlignItems(native.Center).
+		Padding(10, theme.Space3).Background(bg).Border(1, p.Line).Radius(theme.Control)
+}
+
+func emptyState(c *native.Context, icon *native.SVG, title, subtitle, actionLabel string, onAction func()) {
+	p := paletteOf(c)
+	native.Column(c).FillWidth().Padding(theme.Gap, theme.Space4).Gap(theme.Space2).AlignItems(native.Center).Children(func() {
+		if icon != nil {
+			native.Box(c).Size(40, 40).Center().Radius(theme.Card).Background(p.Inset).Children(func() {
+				native.Icon(c, icon).Size(20, 20).TextColor(p.Muted)
+			})
+		}
+		text(c, title).FontWeight(600).TextColor(p.Ink)
+		if subtitle != "" {
+			muted(c, subtitle).FontSize(13)
+		}
+		if actionLabel != "" && onAction != nil {
+			if secondary(c, actionLabel, false) {
+				onAction()
+			}
+		}
+	})
+}
+
 func modalDialog(c *native.Context, key string, open *bool, content func()) {
 	panel := native.Modal(c.Key(key), open, content)
 	if c.Theme().Dark {
@@ -91,8 +121,14 @@ func smoothSegmented(c *native.Context, key string, selected *int, label string,
 			}
 			segment.Children(func() {
 				if on {
-					slidingIndicator(c, parts.Track, segment, 0).Top(0).Bottom(0).ZIndex(-1).
-						Background(paletteOf(c).Surface).Radius(theme.Control-2).Shadow(0, 1, 2, 0, paletteOf(c).Shadow)
+					p := paletteOf(c)
+					indicator := slidingIndicator(c, parts.Track, segment, 0).Top(0).Bottom(0).ZIndex(-1).
+						Radius(theme.Control - 2).Shadow(0, 1, 2, 0, p.Shadow)
+					if c.Theme().Dark {
+						indicator.Background(p.Raised).Border(1, p.BorderHover)
+					} else {
+						indicator.Background(p.Surface)
+					}
 				}
 				native.Text(c, label).FontSize(theme.Small).SingleLine()
 			})
@@ -257,8 +293,16 @@ func busyLine(c *native.Context, label string) {
 }
 
 func danger(c *native.Context, label string, disabled bool) bool {
-	return native.Button(c, label).MinHeight(34).PaddingX(theme.Space3).TextColor(paletteOf(c).Red).
-		Background(paletteOf(c).RedSurface).Border(1, paletteOf(c).RedLine).Disabled(disabled).Clicked()
+	p := paletteOf(c)
+	button := native.Button(c, label).MinHeight(34).PaddingX(theme.Space3).TextColor(p.Red).
+		Background(p.RedSurface).Border(1, p.RedLine).Disabled(disabled)
+	if !disabled {
+		button.Cursor(native.CursorPointer)
+		if button.Hovered() {
+			button.Border(1, p.Red)
+		}
+	}
+	return button.Clicked()
 }
 
 func field(c *native.Context, label, placeholder string, value *string, password bool) {
@@ -344,6 +388,17 @@ func banner(c *native.Context, message string, colors tone) {
 	})
 }
 
+func metricColor(p theme.Palette, percent float64) native.Color {
+	switch {
+	case percent >= 85:
+		return p.Red
+	case percent >= 65:
+		return p.Amber
+	default:
+		return p.Leaf
+	}
+}
+
 func progress(c *native.Context, label, value string, percent float64, available bool) {
 	if math.IsNaN(percent) || math.IsInf(percent, 0) {
 		available = false
@@ -352,18 +407,28 @@ func progress(c *native.Context, label, value string, percent float64, available
 	if !available {
 		percent, value = 0, "—"
 	}
-	color := paletteOf(c).Leaf
-	if percent > 85 {
-		color = paletteOf(c).Red
-	} else if percent >= 65 {
-		color = paletteOf(c).Amber
-	}
+	color := metricColor(paletteOf(c), percent)
 	native.Row(c).Gap(theme.Space2).AlignItems(native.Center).Children(func() {
 		muted(c, label).Width(34).Shrink(0)
 		native.Progress(c, percent/100).Grow(1).MinWidth(20).Height(6).TextColor(color).
 			Background(paletteOf(c).Raised).Radius(theme.Meter).Label(label + " " + value)
 		native.Text(c, value).Font(theme.Mono).FontSize(12).TextColor(paletteOf(c).Muted).Shrink(0)
 	})
+}
+
+func networkPathLabel(path string) string {
+	switch path {
+	case "lan":
+		return "局域网直连"
+	case "direct":
+		return "直连"
+	case "bridge":
+		return "加密中继"
+	case "ssh":
+		return "SSH 穿透"
+	default:
+		return path
+	}
 }
 
 func modeLabel(mode host.Mode) string {

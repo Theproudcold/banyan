@@ -389,11 +389,58 @@ func TestSessionStatusPriority(t *testing.T) {
 	} {
 		var jobs []storedJob
 		for _, status := range tc.jobs {
-			jobs = append(jobs, storedJob{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: status}}})
+			result := protocol.JobResult{Status: status}
+			if status == protocol.Failed {
+				result.ExitCode = 1
+				result.FailureKind = protocol.FailureExitCode
+			}
+			jobs = append(jobs, storedJob{JobRecord: protocol.JobRecord{JobResult: result}})
 		}
 		if got := summarizeSession("status", jobs).Status; got != tc.want {
 			t.Errorf("statuses %v aggregate to %s, want %s", tc.jobs, got, tc.want)
 		}
+	}
+	recovered := summarizeSession("recovered", []storedJob{
+		{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: protocol.Succeeded}}},
+		{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: protocol.Failed, ExitCode: 1}}},
+	})
+	if recovered.Status != protocol.Succeeded || recovered.FailedCount != 1 || recovered.NonZeroCount != 1 || recovered.DeliveryFailedCount != 0 {
+		t.Fatalf("unexpected recovered session summary: %+v", recovered)
+	}
+	deliveryFailed := summarizeSession("delivery", []storedJob{
+		{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: protocol.Succeeded}}},
+		{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: protocol.Failed, ExitCode: -1}}},
+	})
+	if deliveryFailed.Status != protocol.Failed || deliveryFailed.DeliveryFailedCount != 1 || deliveryFailed.NonZeroCount != 0 {
+		t.Fatalf("unexpected delivery failure session summary: %+v", deliveryFailed)
+	}
+	latestNonZero := summarizeSession("nonzero", []storedJob{
+		{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: protocol.Failed, ExitCode: 2}}},
+		{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: protocol.Succeeded}}},
+	})
+	if latestNonZero.Status != protocol.Failed || latestNonZero.LatestExitCode != 2 || latestNonZero.NonZeroCount != 1 || latestNonZero.DeliveryFailedCount != 0 {
+		t.Fatalf("unexpected latest non-zero session summary: %+v", latestNonZero)
+	}
+	recoveredTimeout := summarizeSession("timeout-recovered", []storedJob{
+		{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: protocol.Succeeded}}},
+		{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: protocol.Failed, ExitCode: -1, FailureKind: protocol.FailureTimeout}}},
+	})
+	if recoveredTimeout.Status != protocol.Succeeded || recoveredTimeout.RemoteErrorCount != 1 || recoveredTimeout.DeliveryFailedCount != 0 {
+		t.Fatalf("unexpected recovered timeout session summary: %+v", recoveredTimeout)
+	}
+	transportFail := summarizeSession("transport", []storedJob{
+		{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: protocol.Succeeded}}},
+		{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: protocol.Failed, ExitCode: -1, FailureKind: protocol.FailureTransport}}},
+	})
+	if transportFail.Status != protocol.Failed || transportFail.DeliveryFailedCount != 1 || transportFail.RemoteErrorCount != 0 {
+		t.Fatalf("unexpected transport failure session summary: %+v", transportFail)
+	}
+	latestExecError := summarizeSession("exec-error", []storedJob{
+		{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: protocol.Failed, ExitCode: -1, FailureKind: protocol.FailureExecError}}},
+		{JobRecord: protocol.JobRecord{JobResult: protocol.JobResult{Status: protocol.Succeeded}}},
+	})
+	if latestExecError.Status != protocol.Failed || latestExecError.LatestFailureKind != protocol.FailureExecError || latestExecError.RemoteErrorCount != 1 || latestExecError.DeliveryFailedCount != 0 {
+		t.Fatalf("unexpected latest exec_error session summary: %+v", latestExecError)
 	}
 }
 
