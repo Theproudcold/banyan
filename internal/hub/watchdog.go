@@ -326,12 +326,12 @@ func (hub *Hub) watchdogHealth(now time.Time, job protocol.JobRecord) (protocol.
 	}
 
 	lastActivity := cmp.Or(job.LastOutputAt, job.StartedAt, job.CreatedAt)
+	if telemetry.progressAt.After(lastActivity) {
+		lastActivity = telemetry.progressAt
+	}
 	limit := watchdog.status.StallTimeoutSec
 	if job.Request.Workload == "build" || job.Request.Kind == protocol.Pipeline && job.Request.Workload == "" {
 		limit = min(86400, limit*3)
-		if telemetry.progressAt.After(lastActivity) {
-			lastActivity = telemetry.progressAt
-		}
 	}
 	if job.Request.StallTimeoutSec > 0 {
 		limit = job.Request.StallTimeoutSec
@@ -433,12 +433,10 @@ func (hub *Hub) scanWatchdog(ctx context.Context) (scanErr error) {
 	hub.mu.Unlock()
 
 	detected := make(map[watchdogKey]struct{})
-	recovered := make(map[string]bool)
 	for _, job := range hub.store.List() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		recovered[job.JobID] = job.Status == protocol.Succeeded || job.Status == protocol.Running
 		if job.Terminal() {
 			continue
 		}
@@ -469,7 +467,7 @@ func (hub *Hub) scanWatchdog(ctx context.Context) (scanErr error) {
 	}
 	hub.mu.Lock()
 	watchdog.activeKeys = detected
-	resolveCleared(watchdog, now, detected, recovered)
+	resolveCleared(watchdog, now, detected)
 	hub.mu.Unlock()
 	return ctx.Err()
 }
@@ -724,6 +722,7 @@ func (hub *Hub) watchdogStatus() protocol.WatchdogStatus {
 	hub.mu.Lock()
 	now := hub.now().UTC()
 	status := hub.watchdog.status
+	aliases := nodeAliasesLocked(hub.nodes)
 	status.Alerts = make([]protocol.WatchdogAlert, 0, len(hub.watchdog.alerts))
 	for _, alert := range hub.watchdog.alerts {
 		status.Alerts = append(status.Alerts, alert)
@@ -731,7 +730,7 @@ func (hub *Hub) watchdogStatus() protocol.WatchdogStatus {
 	hub.mu.Unlock()
 	slices.SortFunc(status.Alerts, compareWatchdogAlerts)
 	status.ActiveJobs = []protocol.WatchdogJobHealth{}
-	jobs, rows := hub.store.healthSnapshot()
+	jobs, rows := hub.store.healthSnapshot(aliases)
 	status.Health = rows
 	for _, job := range jobs {
 		health, _ := hub.watchdogHealth(now, job)

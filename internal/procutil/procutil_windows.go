@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
 )
@@ -16,6 +17,7 @@ var (
 	kernel32       = syscall.NewLazyDLL("kernel32.dll")
 	createJob      = kernel32.NewProc("CreateJobObjectW")
 	setJobInfo     = kernel32.NewProc("SetInformationJobObject")
+	queryJobInfo   = kernel32.NewProc("QueryInformationJobObject")
 	assignJob      = kernel32.NewProc("AssignProcessToJobObject")
 	createSnapshot = kernel32.NewProc("CreateToolhelp32Snapshot")
 	threadFirst    = kernel32.NewProc("Thread32First")
@@ -73,24 +75,54 @@ type extendedJobLimits struct {
 	peakProcess, peakJob     uintptr
 }
 
-func start(cmd *exec.Cmd) (func(), error) {
+type jobBasicAccounting struct {
+	totalUserTime, totalKernelTime                 int64
+	thisPeriodTotalUserTime, thisPeriodTotalKernel int64
+	totalPageFaultCount, totalProcesses            uint32
+	activeProcesses, totalTerminatedProcesses      uint32
+}
+
+func start(cmd *exec.Cmd) (func(), func() uint64, error) {
 	const (
-		jobObjectExtendedLimitInformation = 9
-		killOnClose                       = 0x2000
-		processSetQuota                   = 0x0100
-		processTerminate                  = 0x0001
-		createSuspended                   = 0x0004
+		jobObjectBasicAccountingInformation = 1
+		jobObjectExtendedLimitInformation   = 9
+		killOnClose                         = 0x2000
+		processSetQuota                     = 0x0100
+		processTerminate                    = 0x0001
+		createSuspended                     = 0x0004
 	)
 	job, _, err := createJob.Call(0, 0)
 	if job == 0 {
-		return nil, err
+		return nil, nil, err
 	}
-	closeJob := func() { _ = syscall.CloseHandle(syscall.Handle(job)) }
+	var jobMu sync.Mutex
+	closed := false
+	closeJob := func() {
+		jobMu.Lock()
+		defer jobMu.Unlock()
+		if !closed {
+			closed = true
+			_ = syscall.CloseHandle(syscall.Handle(job))
+		}
+	}
+	cpuTime := func() uint64 {
+		jobMu.Lock()
+		defer jobMu.Unlock()
+		if closed {
+			return 0
+		}
+		var info jobBasicAccounting
+		ok, _, _ := queryJobInfo.Call(job, jobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&info)), unsafe.Sizeof(info), 0)
+		if ok == 0 {
+			return 0
+		}
+		return uint64(info.totalUserTime) + uint64(info.totalKernelTime)
+	}
 	limits := extendedJobLimits{basic: jobLimits{flags: killOnClose}}
 	ok, _, err := setJobInfo.Call(job, jobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), unsafe.Sizeof(limits))
 	if ok == 0 {
 		closeJob()
-		return nil, err
+		return nil, nil, err
 	}
 	HideConsole(cmd)
 	// A launcher can spawn a child immediately. Assign the suspended process to
@@ -98,7 +130,7 @@ func start(cmd *exec.Cmd) (func(), error) {
 	cmd.SysProcAttr.CreationFlags |= createSuspended
 	if err := cmd.Start(); err != nil {
 		closeJob()
-		return nil, err
+		return nil, nil, err
 	}
 	child, err := syscall.OpenProcess(processSetQuota|processTerminate, false, uint32(cmd.Process.Pid))
 	if err == nil {
@@ -107,14 +139,14 @@ func start(cmd *exec.Cmd) (func(), error) {
 		if ok != 0 {
 			err = resumePrimaryThread(uint32(cmd.Process.Pid))
 			if err == nil {
-				return closeJob, nil
+				return closeJob, cpuTime, nil
 			}
 		}
 	}
 	closeJob()
 	_ = cmd.Process.Kill()
 	_ = cmd.Wait()
-	return nil, fmt.Errorf("start command inside Windows job object: %w", err)
+	return nil, nil, fmt.Errorf("start command inside Windows job object: %w", err)
 }
 
 // HideConsole prevents console programs from opening a new window.

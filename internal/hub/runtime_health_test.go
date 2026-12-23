@@ -114,16 +114,16 @@ func TestTaskHealthRows(t *testing.T) {
 	if err := store.Save(job); err != nil {
 		t.Fatal(err)
 	}
-	_, cached := store.healthSnapshot()
+	_, cached := store.healthSnapshot(nil)
 	cached[0].Total = 99
-	if _, again := store.healthSnapshot(); again[0].Total != 1 {
+	if _, again := store.healthSnapshot(nil); again[0].Total != 1 {
 		t.Fatal("cache exposed to callers")
 	}
 	job.Status = protocol.Failed
 	if err := store.Save(job); err != nil {
 		t.Fatal(err)
 	}
-	if _, updated := store.healthSnapshot(); updated[0].Failed != 1 {
+	if _, updated := store.healthSnapshot(nil); updated[0].Failed != 1 {
 		t.Fatal("stale cache")
 	}
 	var jobs []protocol.JobRecord
@@ -140,6 +140,54 @@ func TestTaskHealthRows(t *testing.T) {
 	if r.Total != 21 || r.Failed != 1 || r.Timeouts != 1 || r.Cancelled != 1 || r.P50MS != 10 || r.P95MS != 19 || r.MainFailure != "timeout" {
 		t.Fatal(r)
 	}
+
+	// Request.Dir should take priority over Session.Workspace, and nodeAliases should merge duplicate registrations.
+	aliasJobs := []protocol.JobRecord{
+		{JobResult: protocol.JobResult{Status: protocol.Succeeded, DurationMS: 10}, NodeID: "sub-win", Request: protocol.JobRequest{Dir: `/root/work/kefu-staging`}, Session: &protocol.JobSession{Workspace: `C:\Users\user1\antigravity-acp`}},
+		{JobResult: protocol.JobResult{Status: protocol.Succeeded, DurationMS: 20}, NodeID: "DESKTOP-3BT5NOM", Request: protocol.JobRequest{Dir: `/root/work/workspace`}, Session: &protocol.JobSession{Workspace: `E:\work\real-proj`}},
+	}
+	nodes := map[string]protocol.NodeInfo{
+		"sub-win":         {NodeID: "sub-win", Name: "DESKTOP-3BT5NOM", RemoteAddr: "192.168.150.69", OS: "windows", Arch: "amd64", Online: false},
+		"DESKTOP-3BT5NOM": {NodeID: "DESKTOP-3BT5NOM", Name: "DESKTOP-3BT5NOM", RemoteAddr: "192.168.150.69", OS: "windows", Arch: "amd64", Online: true},
+	}
+	aliases := nodeAliasesLocked(nodes)
+	rows := healthRowsWithAliases(aliasJobs, aliases)
+	var nodeRows []protocol.HealthRow
+	projects := map[string]bool{}
+	for _, row := range rows {
+		if row.Group == "node" {
+			nodeRows = append(nodeRows, row)
+		}
+		if row.Group == "project" {
+			projects[row.Name] = true
+		}
+	}
+	if len(nodeRows) != 1 || nodeRows[0].Name != "DESKTOP-3BT5NOM" || nodeRows[0].Total != 2 {
+		t.Fatalf("expected merged node row, got %+v (aliases=%v)", nodeRows, aliases)
+	}
+	if !projects["kefu-staging"] || !projects["real-proj"] {
+		t.Fatalf("unexpected projects: %+v", projects)
+	}
+}
+
+func TestDockerReadySchedulerCheck(t *testing.T) {
+	bad := protocol.NodeInfo{
+		NodeID: "bad", Online: true, Role: protocol.Runner, Capabilities: []string{"shell", "docker"},
+		Env: &protocol.NodeEnvironment{Devices: &protocol.DeviceCapabilities{DockerReady: false, DockerDetail: "docker info timed out"}},
+	}
+	good := protocol.NodeInfo{
+		NodeID: "good", Online: true, Role: protocol.Runner, Capabilities: []string{"shell", "docker"},
+		Env: &protocol.NodeEnvironment{Devices: &protocol.DeviceCapabilities{DockerReady: true}},
+	}
+	sel := protocol.ScheduleSelector{RequireCaps: []string{"docker"}}
+	got, err := SelectNode([]protocol.NodeInfo{bad, good}, sel)
+	if err != nil || got.NodeID != "good" {
+		t.Fatalf("expected good docker node, got %+v err=%v", got, err)
+	}
+	sel.TargetNode = "bad"
+	if _, err := SelectNode([]protocol.NodeInfo{bad, good}, sel); err == nil || !strings.Contains(err.Error(), "docker is unavailable") {
+		t.Fatalf("expected docker is unavailable error, got %v", err)
+	}
 }
 
 func TestWatchdogActivityAndRecovery(t *testing.T) {
@@ -154,8 +202,13 @@ func TestWatchdogActivityAndRecovery(t *testing.T) {
 		}
 	}
 	check(true)
-	j.Request.Workload = "build"
+	// Plain commands (empty Workload) should also avoid stalled alerts while CPU progresses.
 	h.activityLocked("n", &protocol.JobActivity{"job": {Running: true, Progress: 5}})
+	check(false)
+	now = now.Add(301 * time.Second)
+	check(true)
+	j.Request.Workload = "build"
+	h.activityLocked("n", &protocol.JobActivity{"job": {Running: true, Progress: 10}})
 	check(false)
 	now = now.Add(901 * time.Second)
 	check(true)
@@ -168,9 +221,17 @@ func TestWatchdogActivityAndRecovery(t *testing.T) {
 	j.Request.StallTimeoutSec = 7200
 	check(false)
 	key := watchdogKey{"job", protocol.WatchdogStalled}
-	h.watchdog.alerts = map[watchdogKey]protocol.WatchdogAlert{key: {JobID: "job"}}
-	resolveCleared(h.watchdog, now, nil, map[string]bool{"job": true})
-	if h.watchdog.alerts[key].ResolvedAt.IsZero() || h.watchdog.alerts[key].Acknowledged {
-		t.Fatal("recovery must not impersonate acknowledgement")
+	evicted := watchdogKey{"evicted", protocol.WatchdogStalled}
+	cancelled := watchdogKey{"cancelled", protocol.WatchdogStalled}
+	h.watchdog.alerts = map[watchdogKey]protocol.WatchdogAlert{
+		key:       {JobID: "job"},
+		evicted:   {JobID: "evicted"},
+		cancelled: {JobID: "cancelled"},
+	}
+	resolveCleared(h.watchdog, now, nil)
+	for _, k := range []watchdogKey{key, evicted, cancelled} {
+		if h.watchdog.alerts[k].ResolvedAt.IsZero() || h.watchdog.alerts[k].Acknowledged {
+			t.Fatalf("alert %v not resolved properly: %+v", k, h.watchdog.alerts[k])
+		}
 	}
 }

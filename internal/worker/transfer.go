@@ -127,7 +127,11 @@ func (worker *Worker) resolveTransferTarget(target string) (*os.Root, string, st
 		}
 	}
 	if matchLength < 0 {
-		return nil, "", "", fmt.Errorf("target_dir %q is outside allowed_transfer_roots", target)
+		allowedDirs := make([]string, 0, len(state.transferRoots))
+		for _, r := range state.transferRoots {
+			allowedDirs = append(allowedDirs, r.declared)
+		}
+		return nil, "", "", fmt.Errorf("target_dir %q is outside allowed_transfer_roots (%s)", target, strings.Join(allowedDirs, ", "))
 	}
 	if relative != "." {
 		if err := transfer.ValidatePath(relative); err != nil {
@@ -176,7 +180,7 @@ func applyTransferFiles(ctx context.Context, allowed *os.Root, relative string, 
 	}
 
 	root, err := openTransferTarget(allowed, relative)
-	if err != nil && (input.DryRun || !errors.Is(err, fs.ErrNotExist)) {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	if root != nil {

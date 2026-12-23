@@ -39,6 +39,7 @@ func TestLogScannerMatchesBytewiseReference(t *testing.T) {
 		{name: "plain long log", input: strings.Repeat("compile package\n\nlink binary\n", 12000), limit: 8192},
 		{name: "ANSI and carriage returns", input: "10%\r\x1b[32m100%\x1b[0m\r\n\x1b]title\nignored\x07text\n\x1b]link\x1bXignored\x1b\\last\nold\r", limit: 8192},
 		{name: "split CSI", input: strings.Repeat("a", bufferSize-1) + "\x1b[31mred\x1b[0m\nplain\n", limit: bufferSize + 8},
+		{name: "split CSI overwrite", input: "pulling 1%\x1b[1Gpulling 50%\x1b[2Kpulling 100%\nfinal\n", limit: 8192},
 		{name: "split OSC terminator", input: "\x1b]" + strings.Repeat("x", bufferSize-3) + "\x1b\\text\n", limit: 8192},
 		{name: "split CRLF", input: strings.Repeat("x", bufferSize-1) + "\r\nnew", limit: bufferSize},
 		{name: "exact buffer with no newline", input: strings.Repeat("x", bufferSize), limit: bufferSize},
@@ -125,6 +126,7 @@ func scanLogBytewiseReference(input string, limit int) (lines []string, clipped 
 	)
 	state := text
 	var line []byte
+	var csiBuf []byte
 	var overwrite bool
 	emit := func() {
 		var preview string
@@ -145,6 +147,7 @@ func scanLogBytewiseReference(input string, limit int) (lines []string, clipped 
 			switch b {
 			case '[':
 				state = csi
+				csiBuf = csiBuf[:0]
 			case ']':
 				state = osc
 			default:
@@ -152,7 +155,13 @@ func scanLogBytewiseReference(input string, limit int) (lines []string, clipped 
 			}
 		case csi:
 			if b >= '@' && b <= '~' {
+				param := string(csiBuf)
+				if (b == 'G' && (param == "" || param == "0" || param == "1")) || (b == 'K' && param == "2") {
+					overwrite = true
+				}
 				state = text
+			} else if len(csiBuf) < 16 {
+				csiBuf = append(csiBuf, b)
 			}
 		case osc:
 			if b == '\a' {
@@ -199,6 +208,9 @@ func TestCommandAwareDiagnostics(t *testing.T) {
 		{"tsc", "main.ts(1,2): error TS2322: invalid assignment"},
 		{"git status", "    both modified: main.go"},
 		{"git diff", "diff --git a/main.go b/main.go"},
+		{"pwsh", "[FAIL] 05 S9 gate failed"},
+		{"pwsh tsc", "apps/server/src/app.ts(1,2): error TS2322: mismatch"},
+		{"bash docker", "failed to solve: process exit code: 1"},
 	} {
 		t.Run(tt.command, func(t *testing.T) {
 			result := CleanAndSummarize(tt.command, []byte(tt.output), 0)
@@ -206,6 +218,25 @@ func TestCommandAwareDiagnostics(t *testing.T) {
 				t.Fatalf("expected %q, got %v", tt.output, result.ErrorHighlights)
 			}
 		})
+	}
+}
+
+func TestCleanerCSIOverwriteAndTracebackPriority(t *testing.T) {
+	progress := "pulling manifest ⠋\x1b[1Gpulling manifest ⠙\x1b[2Kdone\n"
+	got := CleanAndSummarize("bash docker", []byte(progress), 0)
+	if got.Summary != "done" || got.TotalLines != 1 {
+		t.Fatalf("expected progress overwrite to collapse, got %+v", got)
+	}
+	tb := "Traceback (most recent call last):\n  File \"a.py\", line 1, in <module>\njinja2.exceptions.UndefinedError: 'x' is undefined\n"
+	gotTB := CleanAndSummarize("pwsh python", []byte(tb), 0)
+	if len(gotTB.ErrorHighlights) < 2 || !strings.HasPrefix(gotTB.ErrorHighlights[0], "jinja2.exceptions.UndefinedError") {
+		t.Fatalf("expected root exception first in highlights, got %v", gotTB.ErrorHighlights)
+	}
+	longTB := "HEAD start\n" + strings.Repeat("build step output padding line\n", 200) + tb + strings.Repeat("tail padding line\n", 50)
+	gotLongTB := CleanAndSummarize("pwsh python", []byte(longTB), 1024)
+	if len(gotLongTB.ErrorHighlights) < 2 || !strings.HasPrefix(gotLongTB.ErrorHighlights[0], "jinja2.exceptions.UndefinedError") ||
+		!strings.Contains(gotLongTB.Summary, "jinja2.exceptions.UndefinedError") {
+		t.Fatalf("expected truncated summary and highlights to prioritize root exception, got %+v", gotLongTB)
 	}
 }
 

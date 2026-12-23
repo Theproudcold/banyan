@@ -574,8 +574,42 @@ func runMockCodex() error {
 	return nil
 }
 
+func TestJobWaitDelayDanglingStdio(t *testing.T) {
+	cfg := integrationConfig(t)
+	server := startMesh(t, cfg)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := protocol.JobRequest{
+		Command:    exe,
+		Args:       []string{"-test.run=^TestMilestoneTwoStepProcess$"},
+		Env:        map[string]string{"BANYAN_M2_STEP": "dangling-parent", "BANYAN_M2_SELF": exe},
+		TimeoutSec: 15,
+	}
+	var accepted protocol.JobRecord
+	request(t, server, cfg.Token, http.MethodPost, "/api/jobs/run", req, http.StatusAccepted, &accepted)
+	result := waitResult(t, server, cfg.Token, accepted.JobID)
+	if result.Status != protocol.Failed || result.FailureReason != "dangling_stdio" || result.RecoveryHint == "" ||
+		result.RawExitCode == nil || *result.RawExitCode != 0 || result.ExitCode == 0 ||
+		!strings.Contains(strings.ToLower(result.Summary), "waitdelay") {
+		t.Fatalf("unexpected dangling stdio result: %+v", result.JobResult)
+	}
+}
+
 func TestMilestoneTwoStepProcess(t *testing.T) {
 	switch os.Getenv("BANYAN_M2_STEP") {
+	case "dangling-parent":
+		child := exec.Command(os.Getenv("BANYAN_M2_SELF"), "-test.run=^TestMilestoneTwoStepProcess$")
+		child.Env = append(os.Environ(), "BANYAN_M2_STEP=dangling-child")
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(0)
+	case "dangling-child":
+		time.Sleep(15 * time.Second)
 	case "slow":
 		time.Sleep(15 * time.Second)
 	case "verify":

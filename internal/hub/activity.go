@@ -23,9 +23,9 @@ func (h *Hub) activityLocked(node string, active *protocol.JobActivity) {
 	}
 }
 
-func resolveCleared(w *watchdogState, now time.Time, detected map[watchdogKey]struct{}, recovered map[string]bool) {
+func resolveCleared(w *watchdogState, now time.Time, detected map[watchdogKey]struct{}) {
 	for key, alert := range w.alerts {
-		if _, present := detected[key]; present || !alert.ResolvedAt.IsZero() || !recovered[alert.JobID] {
+		if _, present := detected[key]; present || !alert.ResolvedAt.IsZero() {
 			continue
 		}
 		alert.ResolvedAt, alert.UpdatedAt = now, now

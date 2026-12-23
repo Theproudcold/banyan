@@ -25,6 +25,10 @@ func localReady(ctx context.Context, port int) bool {
 }
 
 func (w *Worker) observeProcess(id string, pid int) func() {
+	return w.observeProcessWithCPU(id, pid, nil)
+}
+
+func (w *Worker) observeProcessWithCPU(id string, pid int, cpu func() uint64) func() {
 	w.mu.Lock()
 	job, ok := w.active[id]
 	if !ok {
@@ -36,12 +40,20 @@ func (w *Worker) observeProcess(id string, pid int) func() {
 	w.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	sampleCPU := func() uint64 {
+		if cpu != nil {
+			if total := cpu(); total > 0 {
+				return total
+			}
+		}
+		return processCPU(pid)
+	}
 	go func() {
 		defer close(done)
 		tick := time.NewTicker(10 * time.Second)
 		defer tick.Stop()
 		for {
-			a := protocol.ProcessActivity{Running: true, Progress: processCPU(pid), PortReady: localReady(ctx, job.port)}
+			a := protocol.ProcessActivity{Running: true, Progress: sampleCPU(), PortReady: localReady(ctx, job.port)}
 			w.mu.Lock()
 			current, exists := w.active[id]
 			if exists {

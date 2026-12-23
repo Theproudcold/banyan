@@ -153,6 +153,9 @@ func ineligible(node protocol.NodeInfo, selector protocol.ScheduleSelector, gui 
 		return reason
 	}
 	for _, capability := range selector.RequireCaps {
+		if capability == "docker" && node.Env != nil && node.Env.Devices != nil && !node.Env.Devices.DockerReady {
+			return "docker is unavailable: " + cmp.Or(node.Env.Devices.DockerDetail, "docker daemon is not ready")
+		}
 		if !slices.Contains(node.Capabilities, capability) {
 			if name, ok := strings.CutPrefix(capability, "agent:"); ok {
 				for _, agent := range node.Agents {

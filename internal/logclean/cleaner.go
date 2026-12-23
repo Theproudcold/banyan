@@ -162,6 +162,11 @@ func (c *StreamCleaner) Finish() CleanResult {
 
 	result := &c.result
 	result.RawBytes = c.scanner.bytesRead
+	if len(result.ErrorHighlights) > 1 {
+		slices.SortStableFunc(result.ErrorHighlights, func(a, b string) int {
+			return cmpHighlightPriority(a, b)
+		})
+	}
 	summaryBudget := c.maxBytes - c.highlightBytes
 	if !c.overflow && !c.scanner.clipped && c.full.Len() <= summaryBudget {
 		result.Summary = strings.TrimSpace(c.full.String())
@@ -240,6 +245,8 @@ type logScanner struct {
 	line           []byte
 	lineLimit      int
 	tailCursor     int
+	csiBuf         [16]byte
+	csiLen         int
 	bytesRead      uint64
 	carriageReturn bool
 	lineClipped    bool
@@ -273,6 +280,7 @@ func (s *logScanner) consume(chunk []byte, onLine func(string)) {
 			switch b {
 			case '[':
 				s.state = scanCSI
+				s.csiLen = 0
 			case ']':
 				s.state = scanOSC
 			default:
@@ -281,7 +289,14 @@ func (s *logScanner) consume(chunk []byte, onLine func(string)) {
 			continue
 		case scanCSI:
 			if b >= 0x40 && b <= 0x7e {
+				param := string(s.csiBuf[:s.csiLen])
+				if (b == 'G' && (param == "" || param == "0" || param == "1")) || (b == 'K' && param == "2") {
+					s.carriageReturn = true
+				}
 				s.state = scanText
+			} else if s.csiLen < len(s.csiBuf) {
+				s.csiBuf[s.csiLen] = b
+				s.csiLen++
 			}
 			continue
 		case scanOSC:
@@ -348,34 +363,72 @@ func (s *logScanner) finish(onLine func(string)) {
 	}
 }
 
-var sourceLocation = regexp.MustCompile(`:\d+:\d+:\s`)
+var (
+	sourceLocation   = regexp.MustCompile(`:\d+:\d+:\s`)
+	exceptionPattern = regexp.MustCompile(`(?i)^[a-z_][\w.]*(?:error|exception)(?::|\s|$)`)
+)
+
+func cmpHighlightPriority(a, b string) int {
+	pa, pb := highlightPenalty(a), highlightPenalty(b)
+	if pa < pb {
+		return -1
+	}
+	if pa > pb {
+		return 1
+	}
+	return 0
+}
+
+func highlightPenalty(line string) int {
+	lower := strings.ToLower(strings.TrimSpace(line))
+	if strings.HasPrefix(lower, "traceback (most recent call last)") {
+		return 1
+	}
+	return 0
+}
 
 func diagnostic(command []string, line string) bool {
 	line = strings.ToLower(strings.TrimSpace(line))
-	for _, prefix := range []string{"error", "fatal:", "panic:", "fail", "--- fail", "assertionerror", "traceback ", "npm err!", "npm error", "err_pnpm_", "test suite failed", "stderr:"} {
+	for _, prefix := range []string{
+		"error", "fatal:", "panic:", "fail", "--- fail", "[fail]", "failure:",
+		"failed to solve:", "execution failed for task", "assertionerror", "traceback ",
+		"npm err!", "npm error", "err_pnpm_", "test suite failed", "stderr:",
+		"× ", "✖ ",
+	} {
 		if strings.HasPrefix(line, prefix) {
 			return true
 		}
+	}
+	if strings.Contains(line, "error ts") || exceptionPattern.MatchString(line) {
+		return true
 	}
 	if len(command) == 0 {
 		return false
 	}
 	tool := commandName(command[0])
-	switch tool {
-	case "git":
+	if tool == "git" {
 		if len(command) < 2 || (command[1] != "status" && command[1] != "diff") {
 			return false
 		}
 		return strings.HasPrefix(line, "diff --git ") || strings.HasPrefix(line, "unmerged paths") ||
 			strings.HasPrefix(line, "both modified:") || strings.HasPrefix(line, "modified:") ||
 			strings.HasPrefix(line, "deleted:") || strings.Contains(line, "conflict")
-	case "go", "npm", "pnpm", "vitest", "jest", "pytest", "cargo", "tsc", "pipeline":
-		return strings.Contains(line, "error ts") || strings.Contains(line, ": error") ||
+	}
+	hasTool := func(names ...string) bool {
+		for _, tok := range command {
+			if slices.Contains(names, commandName(tok)) {
+				return true
+			}
+		}
+		return false
+	}
+	if hasTool("go", "npm", "pnpm", "vitest", "jest", "pytest", "cargo", "tsc", "pipeline") {
+		return strings.Contains(line, ": error") ||
 			strings.Contains(line, " failed") || strings.Contains(line, "test result: failed") ||
 			strings.Contains(line, "assert ") || strings.HasPrefix(line, "[build failed]") ||
-			strings.Contains(line, "exception:") || strings.HasPrefix(line, "× ") ||
-			((tool == "go" || tool == "pipeline") && sourceLocation.MatchString(line)) ||
-			((tool == "pytest" || tool == "pipeline") && strings.HasPrefix(line, "e "))
+			strings.Contains(line, "exception:") ||
+			(hasTool("go", "pipeline") && sourceLocation.MatchString(line)) ||
+			(hasTool("pytest", "pipeline") && strings.HasPrefix(line, "e "))
 	}
 	return false
 }

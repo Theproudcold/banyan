@@ -380,7 +380,9 @@ func TestSessionStatusPriority(t *testing.T) {
 		{protocol.Running, []string{protocol.Cancelled, protocol.Failed, protocol.Cancelling, protocol.Dispatched}},
 		{protocol.Running, []string{protocol.Failed, protocol.Running}},
 		{protocol.Cancelling, []string{protocol.Failed, protocol.Cancelling}},
-		{protocol.Failed, []string{protocol.Succeeded, protocol.Cancelled, protocol.Failed}},
+		{protocol.Succeeded, []string{protocol.Succeeded, protocol.Cancelled, protocol.Failed}},
+		{protocol.Failed, []string{protocol.Failed, protocol.Succeeded}},
+		{protocol.Failed, []string{protocol.Cancelled, protocol.Failed}},
 		{protocol.Cancelled, []string{protocol.Cancelled, protocol.Succeeded}},
 		{protocol.Cancelled, []string{protocol.Cancelled}},
 		{protocol.Succeeded, []string{protocol.Succeeded, protocol.Cancelled}},
@@ -391,6 +393,17 @@ func TestSessionStatusPriority(t *testing.T) {
 		}
 		if got := summarizeSession("status", jobs).Status; got != tc.want {
 			t.Errorf("statuses %v aggregate to %s, want %s", tc.jobs, got, tc.want)
+		}
+	}
+}
+
+func TestLongWorkspacePathPreservesBasename(t *testing.T) {
+	var s sessionInput
+	longPath := `C:\Users\user1\.t3\userdata\providers\antigravity\ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32\very\deep\nested\folder\to\ensure\over\two\hundred\fifty\six\bytes\in\total\length\for\truncation\test\antigravity-acp`
+	for _, input := range []string{longPath, longPath + `\`} {
+		s.setHints(input, "test")
+		if got := workspaceName(s.Workspace); got != "antigravity-acp" {
+			t.Fatalf("workspaceName(%q) = %q, want antigravity-acp", s.Workspace, got)
 		}
 	}
 }

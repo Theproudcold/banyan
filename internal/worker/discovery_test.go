@@ -280,6 +280,38 @@ func TestDiscoveryRefreshAndNodeUpdateOverWebSocket(t *testing.T) {
 	}
 }
 
+func TestDockerPluginCapabilityGatedByDockerReady(t *testing.T) {
+	cfg := integrationConfig(t)
+	cfg.Agents = disabledBuiltinAgents()
+	cfg.Plugins = []config.PluginConfig{
+		{Name: "docker", Enabled: true, Capabilities: []string{"docker"}},
+	}
+	var ready atomic.Bool
+	node, err := New(cfg, WithCapabilityProbes(nil, func(context.Context) protocol.DeviceCapabilities {
+		if ready.Load() {
+			return protocol.DeviceCapabilities{DockerReady: true}
+		}
+		return protocol.DeviceCapabilities{DockerReady: false, DockerDetail: "docker info timed out"}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(node.plugins.Close)
+	if err := node.discovery.refresh(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if got := node.discovery.current(); slices.Contains(got.Capabilities, "docker") {
+		t.Fatalf("docker capability advertised while docker_ready=false: %v", got.Capabilities)
+	}
+	ready.Store(true)
+	if err := node.discovery.refresh(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if got := node.discovery.current(); !slices.Contains(got.Capabilities, "docker") {
+		t.Fatalf("docker capability missing while docker_ready=true: %v", got.Capabilities)
+	}
+}
+
 func TestADBDeviceCounts(t *testing.T) {
 	authorized, unauthorized := adbDeviceCounts("* daemon started successfully\r\nList of devices attached\r\nemulator-5554\tdevice\r\n123 unauthorized\n456 offline\n")
 	if authorized != 1 || unauthorized != 1 {

@@ -39,6 +39,7 @@ type JobStore struct {
 	archived       JobStats
 	liveStats      JobStats
 	healthRevision uint64
+	healthAliasKey string
 	healthCache    []protocol.HealthRow
 	archiveDirty   bool
 }
