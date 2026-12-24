@@ -514,9 +514,9 @@ func (a *App) mcpDetails(c *native.Context, tool mcpIntegration, entry state.MCP
 			banner(c.Key("read-error"), entry.Error, caution)
 			mcpWriteFeedback(c, tool, entry, edited, true)
 		}
-		if entry.Matches && !edited {
+		if entry.Configured && !edited {
 			native.Row(c).FillWidth().Gap(theme.Space2).Justify(native.End).Wrap().Children(func() {
-				if secondary(c.Key("rewrite"), "重新写入", entry.Busy) {
+				if entry.Matches && secondary(c.Key("rewrite"), "重新写入", entry.Busy) {
 					a.store.InstallMCP(tool.client, target)
 				}
 				if danger(c.Key("uninstall"), "移除接入", entry.Busy) {

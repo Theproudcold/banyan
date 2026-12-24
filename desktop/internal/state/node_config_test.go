@@ -12,6 +12,7 @@ import (
 
 	"banyan/desktop/internal/client"
 	"banyan/desktop/internal/host"
+	"banyan/internal/bridge"
 	"banyan/internal/config"
 	"banyan/internal/hub"
 	"banyan/internal/protocol"
@@ -251,4 +252,45 @@ func TestRemoteWorkerConfigUpdatesLocalStore(t *testing.T) {
 		persisted.Offload.Mode != cfg.Offload.Mode {
 		t.Fatalf("remote save did not update desktop config: %+v, %v", persisted, err)
 	}
+}
+
+func TestSnapshotIsolationAndConcurrentToolProbe(t *testing.T) {
+	s := New(testConfigPaths(t), nil)
+	defer s.Close()
+
+	s.mu.Lock()
+	s.snap.Regions = []bridge.RegionStatus{{Name: "east", Addr: "east.example:8443"}}
+	s.snap.NodeConfig.Snapshot = &protocol.NodeConfigSnapshot{
+		NodeID:         "n1",
+		ConfigRevision: 1,
+		Tools:          []protocol.NodeToolStatus{{Name: "go", Status: "ready"}},
+	}
+	s.mu.Unlock()
+
+	snap := s.Snapshot()
+	snap.Regions[0].Name = "mutated"
+	snap.NodeConfig.Snapshot.Tools[0].Name = "mutated"
+	check := s.Snapshot()
+	if check.Regions[0].Name != "east" || check.NodeConfig.Snapshot.Tools[0].Name != "go" {
+		t.Fatalf("snapshot mutation leaked into store: regions=%+v tools=%+v", check.Regions, check.NodeConfig.Snapshot.Tools)
+	}
+
+	// Simulate concurrent copy-on-write Updates while Snapshot() reads.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			s.mu.Lock()
+			if s.snap.NodeConfig.Snapshot != nil {
+				cloned := *s.snap.NodeConfig.Snapshot
+				cloned.Tools = []protocol.NodeToolStatus{{Name: "node", Status: "ready"}}
+				s.snap.NodeConfig.Snapshot = &cloned
+			}
+			s.mu.Unlock()
+		}
+	}()
+	for range 200 {
+		_ = s.Snapshot()
+	}
+	<-done
 }

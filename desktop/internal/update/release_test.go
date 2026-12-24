@@ -145,6 +145,32 @@ func TestVerifiedDownloadAndInstall(t *testing.T) {
 	expect(content)
 }
 
+func TestGetPreservesRedirectAndCancellationErrors(t *testing.T) {
+	c := client()
+	c.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": {"http://evil.example/payload"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})
+	var buf strings.Builder
+	err := get(t.Context(), c, "https://api.github.com/repos/Theproudcold/banyan/releases/latest", 1024, &buf)
+	if !errors.Is(err, errInvalidRedirect) || errors.Is(err, ErrOffline) {
+		t.Fatalf("invalid redirect error = %v, want errInvalidRedirect (not ErrOffline)", err)
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	c.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		return nil, req.Context().Err()
+	})
+	err = get(canceled, c, "https://api.github.com/repos/Theproudcold/banyan/releases/latest", 1024, &buf)
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrOffline) {
+		t.Fatalf("canceled error = %v, want context.Canceled (not ErrOffline)", err)
+	}
+}
+
 func TestLiveRelease(t *testing.T) {
 	if os.Getenv("BANYAN_TEST_LIVE_RELEASE") != "1" {
 		t.Skip("explicit integration check")

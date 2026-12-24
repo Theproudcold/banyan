@@ -123,6 +123,12 @@ func (r release) selectAsset(current, name string) (asset, error) {
 	return asset{}, errors.New("未找到适合当前平台的桌面更新包")
 }
 
+var (
+	// ErrOffline distinguishes a failed connection from a withdrawn or invalid release.
+	ErrOffline         = errors.New("无法连接 GitHub，请检查网络或代理设置")
+	errInvalidRedirect = errors.New("更新地址无效")
+)
+
 func client() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy := httpproxy.FromEnvironment()
@@ -134,14 +140,11 @@ func client() *http.Client {
 	return &http.Client{Transport: transport, Timeout: 5 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		host := req.URL.Hostname()
 		if len(via) > 5 || req.URL.Scheme != "https" || (host != "github.com" && !strings.HasSuffix(host, ".githubusercontent.com")) {
-			return errors.New("更新地址无效")
+			return errInvalidRedirect
 		}
 		return nil
 	}}
 }
-
-// ErrOffline distinguishes a failed connection from a withdrawn or invalid release.
-var ErrOffline = errors.New("无法连接 GitHub，请检查网络或代理设置")
 
 func get(ctx context.Context, c *http.Client, url string, limit int64, dst io.Writer) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -151,6 +154,12 @@ func get(ctx context.Context, c *http.Client, url string, limit int64, dst io.Wr
 	req.Header.Set("User-Agent", "Banyan-Desktop")
 	res, err := c.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, errInvalidRedirect) {
+			return errInvalidRedirect
+		}
 		return ErrOffline
 	}
 	defer res.Body.Close()

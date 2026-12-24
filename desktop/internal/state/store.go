@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -213,6 +212,14 @@ type claimedPair struct {
 	result                              hub.ClaimResult
 }
 
+type ViewInterest struct {
+	Explicit   bool
+	OnDevices  bool
+	OnJobs     bool
+	RouterOpen bool
+	SSHOpen    bool
+}
+
 type AppStore struct {
 	updates updateState
 	mu      sync.RWMutex
@@ -231,6 +238,8 @@ type AppStore struct {
 	wake              chan struct{}
 	visibilityChanged chan struct{}
 	windowVisible     bool
+	visibilitySet     bool
+	viewInterest      ViewInterest
 	pendingWindow     *host.WindowBounds
 	pendingTheme      bool
 	api               *client.API
@@ -266,7 +275,7 @@ func New(paths host.Paths, logger *log.Logger) *AppStore {
 		logger = log.Default()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &AppStore{paths: paths, ctx: ctx, cancel: cancel, windowVisible: true,
+	s := &AppStore{paths: paths, ctx: ctx, cancel: cancel, windowVisible: true, visibilitySet: true,
 		snap:    AppSnapshot{TaskViewMode: TaskViewSessions, SessionFilter: client.SessionFilter{Limit: SessionsPerPage}},
 		changes: make(chan struct{}, 1), wake: make(chan struct{}, 1), visibilityChanged: make(chan struct{}, 1),
 		streams: liveStreams{events: make(chan struct{}, 1), cadence: make(chan struct{}, 1)}}
@@ -281,34 +290,8 @@ func (s *AppStore) Changes() <-chan struct{} { return s.changes }
 
 func (s *AppStore) Snapshot() AppSnapshot {
 	s.mu.RLock()
-	snap := s.snap
-	s.mu.RUnlock()
-	snap.Runtime.Addresses = copySlice(snap.Runtime.Addresses)
-	snap.Nodes = copySlice(snap.Nodes)
-	for i, node := range snap.Nodes {
-		node.Group.Candidates = copySlice(node.Group.Candidates)
-		node.Plugins = copySlice(node.Plugins)
-		node.Capabilities = copySlice(node.Capabilities)
-		node.Agents = cloneAgentStatuses(node.Agents)
-		if node.Devices != nil {
-			devices := *node.Devices
-			devices.GPUs = copySlice(devices.GPUs)
-			node.Devices = &devices
-		}
-		snap.Nodes[i] = node
-	}
-	snap.RefreshingNodes = maps.Clone(snap.RefreshingNodes)
-	snap.NodeConfig.Snapshot = cloneNodeConfig(snap.NodeConfig.Snapshot)
-	snap.Jobs = copySlice(snap.Jobs)
-	snap.Plugins = copySlice(snap.Plugins)
-	for i := range snap.Plugins {
-		snap.Plugins[i].Tools = copySlice(snap.Plugins[i].Tools)
-	}
-	s.clonePhase2(&snap)
-	snap.Discovered = copySlice(snap.Discovered)
-	cloneSSH(&snap)
-	snap.ClusterFeatures = snap.ClusterFeatures.clone()
-	return snap
+	defer s.mu.RUnlock()
+	return s.snap.Clone()
 }
 
 func copySlice[T any](items []T) []T { return append([]T(nil), items...) }
@@ -340,14 +323,30 @@ func (s *AppStore) refresh() {
 func (s *AppStore) SetWindowVisible(visible bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing || s.windowVisible == visible {
+	if s.closing || ((s.visibilitySet || s.windowVisible) && s.windowVisible == visible) {
 		return
 	}
-	s.windowVisible = visible
+	s.windowVisible, s.visibilitySet = visible, true
 	select {
 	case s.visibilityChanged <- struct{}{}:
 	default:
 	}
+}
+
+func (s *AppStore) SetViewInterest(interest ViewInterest) {
+	interest.Explicit = true
+	s.mu.Lock()
+	if s.closing || s.viewInterest == interest {
+		s.mu.Unlock()
+		return
+	}
+	routerOpened := interest.RouterOpen && !s.viewInterest.RouterOpen
+	s.viewInterest = interest
+	if routerOpened && s.api != nil && s.snap.Connection == Connected && !s.snap.WorkerOnly {
+		ctx, api, revision := s.ctx, s.api, s.responseRevision
+		s.wg.Go(func() { s.pollAdmin(ctx, api, revision, topicRouter) })
+	}
+	s.mu.Unlock()
 }
 
 func (s *AppStore) SetWindowBounds(bounds host.WindowBounds) {
@@ -873,7 +872,12 @@ func (s *AppStore) verify(input ConnectionInput, core *config.Config) (string, e
 	code := strings.TrimSpace(input.Code)
 	token := strings.TrimSpace(input.Token)
 	name := ""
-	s.logs.remember(code, token)
+	if len(code) >= minDiagnosticSecretLen {
+		s.logs.remember(code)
+	}
+	if len(token) >= minDiagnosticSecretLen {
+		s.logs.remember(token)
+	}
 	switch {
 	case code != "":
 		scope, nodeID := hub.PairScopeAdmin, ""
@@ -1168,7 +1172,7 @@ func (s *AppStore) CreateInvite(address, scope, target string) {
 		if err != nil {
 			return err
 		}
-		s.logs.remember(result.Link, result.QR)
+		s.logs.remember(result.Link)
 		s.mu.Lock()
 		s.snap.Invite = result
 		s.mu.Unlock()
@@ -1327,6 +1331,7 @@ func (s *AppStore) poll() {
 	sessionID, session := s.snap.SelectedSessionID, s.snap.SelectedSession
 	sshRevision := s.sshRevision
 	mode, workerOnly := s.snap.Prefs.Mode, s.snap.WorkerOnly
+	hidden, interest := !s.windowVisible && s.visibilitySet, s.viewInterest
 	s.mu.Unlock()
 	defer cancel()
 	var status hub.Status
@@ -1366,6 +1371,40 @@ func (s *AppStore) poll() {
 			return
 		}
 	}
+	if hidden {
+		if mode != host.Worker {
+			status, err = api.FetchStatus(ctx)
+		}
+		var health host.LocalRuntimeStatus
+		if runtime != nil {
+			health = runtime.LocalHealth()
+		}
+		s.mu.Lock()
+		if revision == s.responseRevision && !s.closing {
+			if s.applyStatusLocked(status, err, health) {
+				s.snap.WorkerOnly = false
+			}
+			s.changedLocked()
+		}
+		s.mu.Unlock()
+		if err == nil {
+			s.pollAdmin(ctx, api, revision, topicWatchdog)
+		}
+		return
+	}
+	fetchSSH := !interest.Explicit || interest.OnDevices || interest.SSHOpen
+	fetchList := !interest.Explicit || interest.OnJobs
+	fetchSelectedJob := !workflowMode && (!sessionMode || sessionID == "") && id != "" && (selected == nil || !selected.Terminal())
+	adminTopics := topicAdmin
+	if interest.Explicit {
+		adminTopics = topicWatchdog
+		if interest.OnJobs {
+			adminTopics |= topicWorkflows
+		}
+		if interest.RouterOpen {
+			adminTopics |= topicRouter
+		}
+	}
 	var page client.JobPage
 	var selection *protocol.JobRecord
 	var sessions client.SessionPage
@@ -1383,20 +1422,20 @@ func (s *AppStore) poll() {
 		if mode != host.Worker {
 			status, err = api.FetchStatus(ctx)
 		}
-		if err == nil {
+		if err == nil && fetchSSH {
 			s.pollSSHHosts(ctx, api, revision, sshRevision)
 		}
 	})
-	if sessionMode {
+	if fetchList && sessionMode {
 		wg.Go(func() { sessions, sessionsErr = api.FetchSessions(ctx, sessionFilter) })
-	} else if !workflowMode {
+	} else if fetchList && !workflowMode {
 		wg.Go(func() { page, jobsErr = api.FetchJobs(ctx, filter) })
 	}
-	fetchSessionNow := sessionMode && sessionID != "" && (session == nil || !sessionTerminal(session.Status))
+	fetchSessionNow := fetchList && sessionMode && sessionID != "" && (session == nil || !sessionTerminal(session.Status))
 	if fetchSessionNow {
 		wg.Go(fetchSession)
 	}
-	if !workflowMode && (!sessionMode || sessionID == "") && id != "" && (selected == nil || !selected.Terminal()) {
+	if fetchSelectedJob {
 		wg.Go(func() {
 			job, err := api.GetJob(ctx, id)
 			if err == nil {
@@ -1406,7 +1445,7 @@ func (s *AppStore) poll() {
 		})
 	}
 	wg.Wait()
-	if sessionMode && sessionID != "" && !fetchSessionNow && ctx.Err() == nil &&
+	if fetchList && sessionMode && sessionID != "" && !fetchSessionNow && ctx.Err() == nil &&
 		sessionNeedsRefresh(session.SessionSummary, sessions.Items) {
 		fetchSession()
 	}
@@ -1414,9 +1453,9 @@ func (s *AppStore) poll() {
 	if runtime != nil {
 		health = runtime.LocalHealth()
 	}
-	if sessionMode {
+	if fetchList && sessionMode {
 		s.applySessionPoll(revision, status, err, sessions, sessionsErr, health, sessionID, detail, sessionErr, id, selection, selectionErr)
-	} else if !workflowMode {
+	} else if fetchList && !workflowMode {
 		s.applyPollResult(revision, status, err, page, jobsErr, health, id, selection, selectionErr)
 	} else {
 		s.mu.Lock()
@@ -1424,12 +1463,15 @@ func (s *AppStore) poll() {
 			if s.applyStatusLocked(status, err, health) {
 				s.snap.WorkerOnly = false
 			}
+			if fetchSelectedJob && err == nil {
+				s.applyJobSelectionLocked(id, selection, selectionErr)
+			}
 			s.changedLocked()
 		}
 		s.mu.Unlock()
 	}
 	if err == nil {
-		s.pollAdmin(ctx, api, revision, topicAdmin)
+		s.pollAdmin(ctx, api, revision, adminTopics)
 	}
 }
 

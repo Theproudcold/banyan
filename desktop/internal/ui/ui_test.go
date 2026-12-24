@@ -1035,8 +1035,8 @@ func TestCodeBlockCacheAndScrolling(t *testing.T) {
 	opts.Height = 0
 	tester.Frame()
 	preview := pane.editor
-	if preview == fixed || preview.FitContent || preview.ViewportHeight() != 96 {
-		t.Fatalf("long block should cap its viewport at 96, got %v", preview.ViewportHeight())
+	if preview != fixed || preview.FitContent || preview.ViewportHeight() != 96 {
+		t.Fatalf("long block should reuse editor and cap its viewport at 96, got reused=%v viewport=%v", preview == fixed, preview.ViewportHeight())
 	}
 	box, ok := tester.AccessByRole(native.RoleTextField, opts.Title)
 	if !ok {
@@ -1046,6 +1046,40 @@ func TestCodeBlockCacheAndScrolling(t *testing.T) {
 	last, found := preview.Rect(len(content))
 	if preview.ScrollY() <= 0 || !found || float32(preview.ViewportHeight())-(last.Y+last.H) < codeTrackWidth-1 {
 		t.Fatalf("last row should scroll into view above the horizontal track: scroll=%v, row=%+v", preview.ScrollY(), last)
+	}
+}
+
+func TestCodeBlockIncrementalAppendPreservesScroll(t *testing.T) {
+	app := New(&state.AppStore{}, nil, nil)
+	var pane codePane
+	var b strings.Builder
+	for i := range 30 {
+		fmt.Fprintf(&b, "line %02d\n", i)
+	}
+	content := b.String()
+	opts := codeBlockOptions{Title: "实时日志", Height: 96, FollowEnd: true}
+	tester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app.nativeTheme(false))
+		app.codeBlock(c, &pane, content, opts)
+	}, 420, 320)
+	first := pane.editor
+	if first.ScrollY() <= 0 {
+		t.Fatalf("expected FollowEnd initial scroll, got %v", first.ScrollY())
+	}
+	// Scroll upward away from bottom; appending should keep editor.State and scroll position.
+	first.SetScrollY(0)
+	tester.Frame()
+	scrolledUp := first.ScrollY()
+	content += "line 30\nline 31\n"
+	tester.Frame()
+	if pane.editor != first {
+		t.Fatal("incremental append rebuilt editor.State")
+	}
+	if !strings.HasSuffix(pane.editor.Buffer.String(), "line 31\n") {
+		t.Fatalf("incremental append lost content: tail=%q", pane.editor.Buffer.String())
+	}
+	if pane.editor.ScrollY() != scrolledUp {
+		t.Fatalf("append forced scroll while user scrolled up: got %v want %v", pane.editor.ScrollY(), scrolledUp)
 	}
 }
 

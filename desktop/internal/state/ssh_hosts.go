@@ -2,36 +2,12 @@ package state
 
 import (
 	"context"
-	"maps"
 	"slices"
 	"strings"
 
 	"banyan/desktop/internal/client"
 	"banyan/internal/sshhost"
 )
-
-func cloneSSH(snap *AppSnapshot) {
-	snap.SSHHosts = copySlice(snap.SSHHosts)
-	for i := range snap.SSHHosts {
-		host := &snap.SSHHosts[i]
-		host.Config.Capabilities = copySlice(host.Config.Capabilities)
-		host.Config.Plugins = copySlice(host.Config.Plugins)
-		host.Config.AllowedTransferRoots = copySlice(host.Config.AllowedTransferRoots)
-		host.Config.Labels = maps.Clone(host.Config.Labels)
-		host.RemoteTools = copySlice(host.RemoteTools)
-		host.RecentStderr = copySlice(host.RecentStderr)
-	}
-	snap.SSHConfigEntries = copySlice(snap.SSHConfigEntries)
-	for i := range snap.SSHConfigEntries {
-		entry := &snap.SSHConfigEntries[i]
-		entry.IdentityFiles = copySlice(entry.IdentityFiles)
-	}
-	if snap.SSHTestResult != nil {
-		result := *snap.SSHTestResult
-		result.RemoteTools = copySlice(result.RemoteTools)
-		snap.SSHTestResult = &result
-	}
-}
 
 func (s *AppStore) pollSSHHosts(ctx context.Context, api *client.API, revision, sshRevision uint64) {
 	result, err := api.SSHHosts(ctx)

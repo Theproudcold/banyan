@@ -290,3 +290,57 @@ func TestPairDialogInviteHidesCodeCountdown(t *testing.T) {
 	requireText(t, tester, "主机指纹")
 	requireText(t, tester, "生成一次性邀请")
 }
+
+func TestShouldShowWindowOnStartAndRBACGating(t *testing.T) {
+	prefs := host.DesktopConfig{Onboarded: true, StartOnLogin: true, StartMinimized: true}
+	if shouldShowWindowOnStart(true, true, prefs, false) {
+		t.Fatal("--login with StartMinimized should remain hidden in tray")
+	}
+	if !shouldShowWindowOnStart(true, false, prefs, false) {
+		t.Fatal("manual launch with StartOnLogin+StartMinimized should show window")
+	}
+	prefsNoLogin := host.DesktopConfig{Onboarded: true, StartOnLogin: false, StartMinimized: true}
+	if shouldShowWindowOnStart(true, false, prefsNoLogin, false) {
+		t.Fatal("StartMinimized without StartOnLogin should stay hidden")
+	}
+	if !shouldShowWindowOnStart(false, true, prefs, false) {
+		t.Fatal("missing tray must show window")
+	}
+
+	app := New(&state.AppStore{}, nil, nil)
+	app.page = jobsPage
+	snap := desktopFixture()
+	snap.Access = hub.Access{Scope: "viewer"}
+	tester := shellTester(app, snap, 1360, 960)
+	if tester.HasText("路由与触发") || tester.HasText("新建任务") {
+		t.Fatal("viewer should not see router or new task buttons")
+	}
+
+	app2 := New(&state.AppStore{}, nil, nil)
+	app2.page = jobsPage
+	opSnap := desktopFixture()
+	opSnap.Access = hub.Access{Scope: "operator", Target: "runner"}
+	opTester := shellTester(app2, opSnap, 1360, 960)
+	if opTester.HasText("路由与触发") || !opTester.HasText("新建任务") {
+		t.Fatal("operator should see new task button but not router button")
+	}
+	app2.openTask(opSnap, "")
+	if app2.tasks.form.kind != protocol.Command {
+		t.Fatalf("operator task form defaulted to %q, want command", app2.tasks.form.kind)
+	}
+
+	app3 := New(&state.AppStore{}, nil, nil)
+	entry := state.MCPState{MCPClientStatus: host.MCPClientStatus{
+		Path: "cursor.json", Configured: true, Matches: false, MismatchReason: "路径已变更",
+	}}
+	path := integrationPath{value: "cursor.json"}
+	tool := mcpIntegration{client: host.Cursor, label: "Cursor", extension: "json"}
+	intTester := native.NewTester(func(c *native.Context) {
+		c.SetTheme(app3.nativeTheme(false))
+		app3.mcpDetails(c, tool, entry, &path, "cursor.json", false)
+	}, 720, 480)
+	requireText(t, intTester, "移除接入")
+	if intTester.HasText("重新写入") {
+		t.Fatal("mismatched MCP entry should not show 重新写入")
+	}
+}

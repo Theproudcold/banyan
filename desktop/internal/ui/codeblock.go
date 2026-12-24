@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"strings"
+	"sync"
 
 	"banyan/desktop/internal/theme"
 	native "github.com/egoist/mygo/ui"
@@ -52,12 +53,33 @@ func (pane *codePane) prepare(c *native.Context, content string, opts codeBlockO
 	}
 	fitContent := height <= 0
 	dark := c.Theme().Dark
-	if pane.editor == nil || pane.text != content || pane.language != opts.Language ||
+	if pane.editor == nil || pane.language != opts.Language ||
 		pane.lineNumbers != opts.LineNumbers || pane.fitContent != fitContent || pane.dark != dark {
 		pane.text, pane.language = content, opts.Language
 		pane.lineNumbers, pane.fitContent, pane.dark = opts.LineNumbers, fitContent, dark
 		pane.editor = newCodeEditor(c, pane)
 		if opts.FollowEnd {
+			pane.editor.ScrollTo(pane.editor.Buffer.LineCount())
+		}
+	} else if pane.text != content {
+		vp := pane.editor.ViewportHeight()
+		totalH := pane.editor.LineTop(pane.editor.Buffer.LineCount())
+		if !pane.fitContent {
+			totalH += codeTrackWidth
+		}
+		atBottom := vp <= 0 || pane.editor.ScrollY()+vp >= totalH-24
+		hasSelection := pane.editor.SelectedText() != ""
+		if strings.HasPrefix(content, pane.text) && !strings.HasSuffix(pane.text, "\r") {
+			end := pane.editor.Buffer.Len()
+			pane.editor.Buffer.Edit(editor.Edit{Start: end, End: end, Text: content[len(pane.text):]})
+		} else {
+			pane.editor.Buffer.Reset(content)
+		}
+		pane.text = content
+		if !pane.fitContent {
+			setCodeBottomSpacer(pane.editor)
+		}
+		if opts.FollowEnd && atBottom && !hasSelection {
 			pane.editor.ScrollTo(pane.editor.Buffer.LineCount())
 		}
 	}
@@ -144,15 +166,36 @@ func newCodeEditor(c *native.Context, pane *codePane) *editor.State {
 		},
 	}
 	if !pane.fitContent {
-		// Keep the final row above the horizontal track when scrolled to the bottom.
-		preview.SetBlocks([]editor.Block{{Line: buffer.LineCount() - 1, Height: codeTrackWidth,
-			Content: func(_ *native.Context, el native.Element, _ editor.Block) { el.Height(codeTrackWidth) },
-		}})
+		setCodeBottomSpacer(preview)
 	}
 	return preview
 }
 
+func setCodeBottomSpacer(preview *editor.State) {
+	// Keep the final row above the horizontal track when scrolled to the bottom.
+	preview.SetBlocks([]editor.Block{{Line: max(0, preview.Buffer.LineCount()-1), Height: codeTrackWidth,
+		Content: func(_ *native.Context, el native.Element, _ editor.Block) { el.Height(codeTrackWidth) },
+	}})
+}
+
+var (
+	codeThemeMu      sync.Mutex
+	cachedCodeThemes [2][2]*editor.Theme
+)
+
 func codeTheme(p theme.Palette, dark, isDiff bool) *editor.Theme {
+	d, f := 0, 0
+	if dark {
+		d = 1
+	}
+	if isDiff {
+		f = 1
+	}
+	codeThemeMu.Lock()
+	defer codeThemeMu.Unlock()
+	if cached := cachedCodeThemes[d][f]; cached != nil {
+		return cached
+	}
 	colors := editor.DefaultTheme(theme.NativeFor(dark))
 	colors.Background, colors.Text = p.CodeBg, p.CodeText
 	colors.LineNumber, colors.ActiveLineNumber = p.CodeLineNumber, p.CodeActiveLineNumber
@@ -172,6 +215,7 @@ func codeTheme(p theme.Palette, dark, isDiff bool) *editor.Theme {
 	colors.Tokens[editor.TokenInserted].Color = p.CodeInserted
 	colors.Tokens[editor.TokenDeleted].Color = p.CodeDeleted
 	colors.Tokens[editor.TokenComment].Color = p.CodeComment
+	cachedCodeThemes[d][f] = colors
 	return colors
 }
 

@@ -76,6 +76,16 @@ type App struct {
 	copied                                    map[string]time.Time
 	trayError                                 bool
 	picking                                   bool
+	loginLaunch                               bool
+}
+
+func (a *App) SetLoginLaunch(fromLogin bool) { a.loginLaunch = fromLogin }
+
+func shouldShowWindowOnStart(trayAvailable, fromLogin bool, prefs host.DesktopConfig, loadFailed bool) bool {
+	if !trayAvailable || !prefs.Onboarded || loadFailed || !prefs.StartMinimized {
+		return true
+	}
+	return !fromLogin && prefs.StartOnLogin
 }
 
 func New(store *state.AppStore, exit func(), setLogin func(bool) error) *App {
@@ -149,7 +159,7 @@ func (a *App) Attach(ctx context.Context, window *mygo.Window, tray *Tray, trayF
 		if first && snap.Ready && !snap.Busy {
 			first = false
 			a.store.StartUpdates()
-			if tray == nil || !snap.Prefs.StartMinimized || !snap.Prefs.Onboarded || snap.LoadFailed {
+			if shouldShowWindowOnStart(tray != nil, a.loginLaunch, snap.Prefs, snap.LoadFailed) {
 				a.Show()
 			}
 		}
@@ -258,6 +268,14 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 			a.closeNodeConfig()
 		}
 	}
+	if a.store != nil {
+		a.store.SetViewInterest(state.ViewInterest{
+			OnDevices:  a.page == nodesPage,
+			OnJobs:     a.page == jobsPage,
+			RouterOpen: a.cluster.routerOpen,
+			SSHOpen:    a.sshForm != nil || a.sshLogOpen || a.sshRemoveOpen,
+		})
+	}
 	width, _ := c.Size()
 	bar := c.TitleBar()
 	dragHeight, contentTop := windowChromeTop(bar)
@@ -276,7 +294,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 				a.navigate(item.page, snap)
 			}
 		}
-		if c.Shortcut(native.Cmd, native.KeyN) && snap.Connection == state.Connected && !snap.Submitting {
+		if c.Shortcut(native.Cmd, native.KeyN) && snap.Connection == state.Connected && !snap.Submitting && canDispatch(snap) {
 			a.openTask(snap, "")
 		}
 	}
@@ -577,7 +595,7 @@ func (a *App) navigate(next page, snap state.AppSnapshot) {
 }
 
 func (a *App) openTask(snap state.AppSnapshot, target string) {
-	if snap.WorkerOnly || snap.Connection != state.Connected || snap.Submitting || snap.Paused {
+	if snap.WorkerOnly || snap.Connection != state.Connected || snap.Submitting || !canDispatch(snap) {
 		return
 	}
 	a.devices.inspecting = false
@@ -588,6 +606,9 @@ func (a *App) openTask(snap state.AppSnapshot, target string) {
 	if a.tasks.form.kind == "" {
 		a.tasks.formRevision++
 		a.tasks.form = newTaskForm()
+		if snap.Access.Scope == "operator" {
+			a.tasks.form.kind = protocol.Command
+		}
 	}
 	if a.tasks.form.target != target {
 		a.tasks.form.agentChosen = false

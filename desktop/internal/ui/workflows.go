@@ -193,7 +193,7 @@ func (a *App) workflowDetail(c *native.Context, snap state.AppSnapshot) {
 		native.Row(c).FillWidth().Gap(theme.Space2).AlignItems(native.Center).Wrap().Children(func() {
 			subheading(c, workflowModeLabel(flow.Mode)).Grow(1)
 			statusPill(c, label, colors)
-			if !flow.Terminal() && flow.Status != protocol.Cancelling &&
+			if !flow.Terminal() && flow.Status != protocol.Cancelling && canManageCluster(snap) &&
 				danger(c, "停止工作流", clusterDisabled(snap)) {
 				a.confirm("停止工作流", "将取消正在运行的阶段并停止派发。", "停止工作流", func() {
 					a.store.CancelWorkflow(flow.WorkflowID)

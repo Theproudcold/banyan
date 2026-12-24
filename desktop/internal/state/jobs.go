@@ -18,64 +18,6 @@ type Submission struct {
 	Uncertain    bool
 }
 
-func (s *AppStore) clonePhase2(snap *AppSnapshot) {
-	snap.Settings = snap.Settings.Clone()
-	snap.Doctor.Tools = copySlice(snap.Doctor.Tools)
-	snap.Doctor.Agents = cloneAgentStatuses(snap.Doctor.Agents)
-	snap.MCP = maps.Clone(snap.MCP)
-	snap.MCPChannel.Args = copySlice(snap.MCPChannel.Args)
-	snap.Sessions = copySlice(snap.Sessions)
-	for i := range snap.Sessions {
-		snap.Sessions[i].NodeIDs = copySlice(snap.Sessions[i].NodeIDs)
-	}
-	if snap.SelectedSession != nil {
-		detail := *snap.SelectedSession
-		detail.NodeIDs = copySlice(detail.NodeIDs)
-		detail.Jobs = copySlice(detail.Jobs)
-		for i := range detail.Jobs {
-			detail.Jobs[i] = cloneJob(detail.Jobs[i])
-		}
-		snap.SelectedSession = &detail
-	}
-	if snap.SelectedJob != nil {
-		job := cloneJob(*snap.SelectedJob)
-		snap.SelectedJob = &job
-	}
-}
-
-func cloneJob(job protocol.JobRecord) protocol.JobRecord {
-	job.ChangedFiles = copySlice(job.ChangedFiles)
-	job.ErrorHighlights = copySlice(job.ErrorHighlights)
-	job.Steps = copySlice(job.Steps)
-	job.Request.Args = copySlice(job.Request.Args)
-	job.Request.Env = maps.Clone(job.Request.Env)
-	job.Request.Selector.RequireCaps = copySlice(job.Request.Selector.RequireCaps)
-	job.Request.Payload = copySlice(job.Request.Payload)
-	if job.Plugin != nil {
-		result := *job.Plugin
-		result.Images = copySlice(result.Images)
-		result.ImageArtifacts = copySlice(result.ImageArtifacts)
-		job.Plugin = &result
-	}
-	if job.Sync != nil {
-		result := *job.Sync
-		result.KnownCommits = copySlice(result.KnownCommits)
-		result.Warnings = copySlice(result.Warnings)
-		job.Sync = &result
-	}
-	if job.Transfer != nil {
-		result := *job.Transfer
-		result.Files = copySlice(result.Files)
-		result.Warnings = copySlice(result.Warnings)
-		job.Transfer = &result
-	}
-	if job.Session != nil {
-		session := *job.Session
-		job.Session = &session
-	}
-	return job
-}
-
 func (s *AppStore) RefreshJobs() { s.refresh() }
 
 // OpenDeviceJobs changes the filter and selection together. A prior session or

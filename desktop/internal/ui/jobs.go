@@ -181,10 +181,10 @@ func (a *App) jobs(c *native.Context, snap state.AppSnapshot) {
 			} else {
 				native.Box(c).Grow(1)
 			}
-			if secondary(c, "路由与触发", snap.Connection != state.Connected || snap.Busy) {
+			if canManageCluster(snap) && secondary(c, "路由与触发", snap.Connection != state.Connected || snap.Busy) {
 				a.openRouter()
 			}
-			if action(c, "新建任务", iconPlus, true, snap.Connection != state.Connected || snap.Submitting || snap.Paused) {
+			if snap.Access.Scope != "viewer" && action(c, "新建任务", iconPlus, true, snap.Connection != state.Connected || snap.Submitting || !canDispatch(snap)) {
 				a.openTask(snap, "")
 			}
 		})
@@ -364,12 +364,13 @@ func (a *App) jobDetail(c *native.Context, snap state.AppSnapshot) {
 			}
 			subheading(c, title).Grow(1).MinWidth(0)
 			statusPill(c, label, colors)
-			if draft, ok := retryCommand(*job); ok && secondary(c, "修改后重试", snap.Connection != state.Connected || snap.Submitting || snap.Paused) {
+			if draft, ok := retryCommand(*job); ok && canDispatchTo(snap, job.NodeID) &&
+				secondary(c, "修改后重试", snap.Connection != state.Connected || snap.Submitting || snap.Paused || snap.GlobalDrain) {
 				a.tasks.formRevision++
 				a.tasks.form = draft
 				c.Invalidate()
 			}
-			if !job.Terminal() && job.Status != protocol.Cancelling &&
+			if !job.Terminal() && job.Status != protocol.Cancelling && canCancelJob(snap, job.NodeID) &&
 				danger(c, "取消任务", snap.Busy || snap.Connection != state.Connected) {
 				a.confirm("取消任务", "主机将向执行设备发送取消请求。", "取消任务", func() { a.store.CancelJob(job.JobID) })
 			}

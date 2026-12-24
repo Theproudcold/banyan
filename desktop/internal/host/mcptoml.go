@@ -520,7 +520,7 @@ func (doc tomlDocument) merge(entry mcpEntry) ([]byte, error) {
 	values := map[string]string{"command": tomlQuote(entry.Command), "args": tomlArgs(entry.Args), "tool_timeout_sec": "900"}
 	envRequired := false
 	managedEnv := func(key []string) bool {
-		return len(key) == 4 && key[2] == "env" && (key[3] == "BANYAN_TOKEN" || key[3] == "BANYAN_HUB_URL")
+		return len(key) == 4 && key[2] == "env" && (key[3] == "BANYAN_TOKEN" || key[3] == "BANYAN_HUB_URL" || key[3] == "BANYAN_TLS_CA")
 	}
 	for _, st := range doc.statements {
 		if isBanyanTOML(st.key) && len(st.key) > 3 && st.key[2] == "env" && !managedEnv(st.key) {
@@ -552,7 +552,7 @@ func (doc tomlDocument) merge(entry mcpEntry) ([]byte, error) {
 		case !st.header && len(key) == 3:
 			if key[2] == "env" {
 				if fields, ok := st.value.(map[string]any); ok {
-					for _, name := range []string{"BANYAN_TOKEN", "BANYAN_HUB_URL"} {
+					for _, name := range []string{"BANYAN_TOKEN", "BANYAN_HUB_URL", "BANYAN_TLS_CA"} {
 						if _, exists := fields[tomlKey([]string{name})]; exists {
 							return nil, errors.New("请先从内联 env 中移除旧的 Banyan 连接凭据")
 						}
