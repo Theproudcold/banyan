@@ -38,7 +38,7 @@
     }
   }
   function deliveryLinkText(job) {
-    const names = {lan: '局域网直连', direct: '直连', bridge: '加密中继', ssh: 'SSH 穿透'};
+    const names = {lan: '局域网直连', ipv6: 'IPv6 直连', p2p: '打洞直连', direct: '直连', bridge: '加密中继', ssh: 'SSH 穿透'};
     const label = names[job.delivery_path] || job.delivery_path || '';
     if (!label) return '';
     return job.delivery_path === 'bridge' && job.delivery_region ? label + ' · ' + job.delivery_region : label;

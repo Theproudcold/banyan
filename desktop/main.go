@@ -35,6 +35,7 @@ func run(args []string) error {
 	stdio := flags.Bool("mcp", false, "运行 MCP 标准输入输出服务")
 	configPath := flags.String("config", "", "内核配置文件路径")
 	login := flags.Bool("login", false, "从登录启动项打开")
+	network := flags.Bool("network-settings", false, "打开网络设置")
 	parent := flags.Int("update-parent", 0, "等待更新前的桌面进程退出")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -57,7 +58,7 @@ func run(args []string) error {
 			return err
 		}
 	}
-	return runGUI(paths, *login)
+	return runGUI(paths, *login, *network)
 }
 
 func buildMCPServer(cfg config.Config, getenv func(string) string) (*mcp.Server, error) {
@@ -92,7 +93,7 @@ func runMCP(path string, explicit bool) error {
 	return nil
 }
 
-func runGUI(paths host.Paths, fromLogin bool) error {
+func runGUI(paths host.Paths, fromLogin, openNetwork bool) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	mygo.App.SetName("Banyan")
@@ -103,7 +104,17 @@ func runGUI(paths host.Paths, fromLogin bool) error {
 	var focusPending, quitting, allowQuit bool
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	mygo.App.OnSecondInstance(func(_ []string, _ string) {
+	mygo.App.OnSecondInstance(func(args []string, _ string) {
+		for _, arg := range args {
+			if arg == "--network-settings" {
+				if app == nil {
+					openNetwork = true
+				} else if !quitting {
+					app.OpenNetworkSettings()
+				}
+				break
+			}
+		}
 		if app == nil {
 			focusPending = true
 		} else if !quitting {
@@ -135,6 +146,9 @@ func runGUI(paths host.Paths, fromLogin bool) error {
 		}
 		app = ui.New(store, exit, loginSetter(paths.Core))
 		app.SetLoginLaunch(fromLogin)
+		if openNetwork {
+			app.OpenNetworkSettings()
+		}
 		prefs, _ := paths.LoadDesktop()
 		mygo.Theme.SetSource(ui.ThemeSource(prefs.Theme))
 		areas := windowWorkAreas()

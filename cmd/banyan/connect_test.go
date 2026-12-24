@@ -20,6 +20,11 @@ import (
 // Exercise process boundaries, TLS on both hops, and credentials reloaded
 // from disk. All listeners, keys and config files belong to this test.
 func TestBridgeCLIProcesses(t *testing.T) {
+	t.Run("automatic", func(t *testing.T) { testBridgeCLIProcesses(t, true) })
+	t.Run("relayOnly", func(t *testing.T) { testBridgeCLIProcesses(t, false) })
+}
+
+func testBridgeCLIProcesses(t *testing.T, punch bool) {
 	dir := t.TempDir()
 	file := func(name string) string { return filepath.Join(dir, name) }
 	addr := func() string {
@@ -90,7 +95,11 @@ func TestBridgeCLIProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	pin := strings.TrimSpace(string(run("identity", "--config", file("hub.json"))))
-	start(cfg.BridgeAddr, "bridge", "--listen", cfg.BridgeAddr, "--allow-hub", pin, "--tls-cert", file("ca.pem"), "--tls-key", file("key.pem"))
+	args := []string{"bridge", "--listen", cfg.BridgeAddr, "--allow-hub", pin, "--tls-cert", file("ca.pem"), "--tls-key", file("key.pem")}
+	if !punch {
+		args = append(args, "--punch=false")
+	}
+	start(cfg.BridgeAddr, args...)
 	start(cfg.ListenAddr, "hub", "--config", file("hub.json"), "--regions", "near="+cfg.BridgeAddr)
 	run("invite", "--config", file("hub.json"), "--direct", "http://127.0.0.1:1", "--qr", file("invite.png"))
 	run("join", "--out", file("worker.json"), "--qr", file("invite.png"), "--bridge-ca", file("ca.pem"))
@@ -103,8 +112,16 @@ func TestBridgeCLIProcesses(t *testing.T) {
 			t.Fatal("invalid status")
 		}
 		if len(st.Nodes) == 1 && st.Nodes[0].Online {
-			if st.Nodes[0].Network.Path != "bridge" || st.Nodes[0].Network.Region != "near" {
-				t.Fatal("missing bridge path")
+			if punch && st.Nodes[0].Network.Path == "bridge" {
+				time.Sleep(80 * time.Millisecond)
+				continue
+			}
+			path, region := "bridge", "near"
+			if punch {
+				path, region = "p2p", ""
+			}
+			if st.Nodes[0].Network.Path != path || st.Nodes[0].Network.Region != region {
+				t.Fatalf("expected path %s region %q, got %+v", path, region, st.Nodes[0].Network)
 			}
 			data := run("maintenance", "--config", file("hub.json"), "--action", "drain")
 			var state hub.Status

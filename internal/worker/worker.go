@@ -423,7 +423,8 @@ func (worker *Worker) session(ctx context.Context) (bool, error) {
 	var conn *ws.Conn
 	var err error
 	if cfg.HubPin != "" {
-		raw, e := bridge.Dial(dialCtx, cfg)
+		headers.Set(ws.PathHeader, ws.PathRequest)
+		raw, e := bridge.DialWorker(dialCtx, cfg)
 		if e != nil {
 			cancel()
 			return false, e
@@ -435,6 +436,9 @@ func (worker *Worker) session(ctx context.Context) (bool, error) {
 	cancel()
 	if err != nil {
 		return false, fmt.Errorf("dial hub: %w", err)
+	}
+	if cfg.HubPin != "" {
+		return worker.runSession(ctx, ws.NewPathConn(conn, ""))
 	}
 	return worker.runSession(ctx, conn)
 }
@@ -481,7 +485,7 @@ func (worker *Worker) runSession(ctx context.Context, conn transport.Conn) (bool
 	done := make(chan struct{})
 	link := transport.NewLink(conn, selected, &worker.resumeCache, info.NodeID)
 	var loops sync.WaitGroup
-	defer func() { close(done); _ = conn.Close(); loops.Wait() }()
+	defer func() { stopRPC(); close(done); _ = conn.Close(); loops.Wait() }()
 	loops.Go(func() {
 		defer conn.Close()
 		if err := link.WriteLoop(done, nil); err != nil && ctx.Err() == nil {
@@ -509,10 +513,16 @@ func (worker *Worker) runSession(ctx context.Context, conn transport.Conn) (bool
 			}
 		}
 	})
-	return worker.runRegistered(ctx, rpcCtx, link, info.CapabilityRev, replies, incoming, readFailure)
+	var offers chan protocol.PathOffer
+	if path, ok := conn.(*ws.PathConn); ok && state.Paths != nil && state.Paths.Session != "" {
+		offers = make(chan protocol.PathOffer, 1)
+		offers <- *state.Paths
+		loops.Go(func() { worker.improvePath(rpcCtx, path, link, offers, state.Paths.Session) })
+	}
+	return worker.runRegistered(ctx, rpcCtx, link, info.CapabilityRev, replies, incoming, readFailure, offers)
 }
 
-func (worker *Worker) runRegistered(ctx, rpcCtx context.Context, conn *transport.Link, sentRev uint64, replies chan rpcReply, incoming <-chan protocol.Envelope, readFailure <-chan error) (bool, error) {
+func (worker *Worker) runRegistered(ctx, rpcCtx context.Context, conn *transport.Link, sentRev uint64, replies chan rpcReply, incoming <-chan protocol.Envelope, readFailure <-chan error, offers chan<- protocol.PathOffer) (bool, error) {
 	heartbeats := time.NewTicker(worker.interval)
 	defer heartbeats.Stop()
 	sent := make(map[string]bool)
@@ -567,6 +577,15 @@ func (worker *Worker) runRegistered(ctx, rpcCtx context.Context, conn *transport
 				return true, fmt.Errorf("read hub frame: %w", <-readFailure)
 			}
 			if envelope.Type == protocol.Heartbeat && !heartbeat.IsZero() && envelope.RequestID == sequence {
+				if offers != nil && len(envelope.Payload) > 0 {
+					var offer protocol.PathOffer
+					if json.Unmarshal(envelope.Payload, &offer) == nil && offer.Session != "" {
+						select {
+						case offers <- offer:
+						default:
+						}
+					}
+				}
 				ms := float64(time.Since(heartbeat)) / float64(time.Millisecond)
 				if latency > 0 {
 					ms = (3*latency + ms) / 4

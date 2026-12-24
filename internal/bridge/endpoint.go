@@ -21,6 +21,12 @@ type routed struct {
 }
 
 type regionKey struct{}
+type failureKey struct{}
+
+func PunchFailure(ctx context.Context) string {
+	v, _ := ctx.Value(failureKey{}).(string)
+	return v
+}
 
 func Region(ctx context.Context) string { v, _ := ctx.Value(regionKey{}).(string); return v }
 
@@ -46,13 +52,18 @@ func ContextPath(ctx context.Context) string {
 }
 
 type Endpoint struct {
-	id       *Identity
-	ctx      context.Context
-	cancel   context.CancelFunc
-	server   *http.Server
-	incoming chan net.Conn
-	wg       sync.WaitGroup
-	pools    []*regionPool
+	id           *Identity
+	ctx          context.Context
+	cancel       context.CancelFunc
+	server       *http.Server
+	incoming     chan net.Conn
+	wg           sync.WaitGroup
+	pools        []*regionPool
+	serverTLS    *tls.Config
+	paired       func(string) bool
+	listen       string
+	outerTLS     bool
+	disablePunch bool
 }
 
 func NewEndpoint(cfg config.Config) (*Endpoint, error) {
@@ -66,6 +77,7 @@ func NewEndpoint(cfg config.Config) (*Endpoint, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Endpoint{id: id, ctx: ctx, cancel: cancel, incoming: make(chan net.Conn)}
+	e.listen, e.outerTLS, e.disablePunch = cfg.ListenAddr, cfg.TLSCert != "", cfg.DisablePunch
 	for _, r := range regions {
 		e.pools = append(e.pools, &regionPool{entry: r})
 	}
@@ -89,14 +101,34 @@ func (e *Endpoint) Status() []RegionStatus {
 	}
 	return list
 }
-func (e *Endpoint) Start(cfg config.Config, handler http.Handler) {
+func (e *Endpoint) Start(cfg config.Config, handler http.Handler, paired func(string) bool) {
+	e.paired = paired
 	tc := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{e.id.cert}, ClientAuth: tls.RequireAnyClientCert, SessionTicketsDisabled: true}
+	tc.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		if raw, ok := hello.Conn.(*routed); ok && raw.path == "bridge" {
+			if p, ok := raw.Conn.(*punchRoute); ok {
+				p.background = slices.Contains(hello.SupportedProtos, backgroundHint)
+				p.addresses = slices.Contains(hello.SupportedProtos, addressHint)
+			}
+		}
+		return nil, nil
+	}
 	e.server = &http.Server{Handler: handler, ReadHeaderTimeout: 8 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			raw := c.(*tls.Conn).NetConn().(*routed)
+			if raw.path == "bridge" {
+				failure := "not_negotiated"
+				if cfg.DisablePunch {
+					failure = "disabled"
+				} else if p, ok := raw.Conn.(*punchRoute); ok {
+					failure = p.failure
+				}
+				ctx = context.WithValue(ctx, failureKey{}, failure)
+			}
 			return context.WithValue(context.WithValue(ctx, endpointKey{}, raw.path), regionKey{}, raw.region)
 		}}
-	e.wg.Go(func() { _ = e.server.Serve(tls.NewListener(e, tc)) })
+	e.serverTLS = tc
+	e.wg.Go(func() { _ = e.server.Serve(e) })
 	for _, pool := range e.pools {
 		for range 2 {
 			e.wg.Go(func() { e.listenRelay(cfg, pool) })
@@ -113,9 +145,14 @@ func (e *Endpoint) listenRelay(cfg config.Config, p *regionPool) {
 			p.active.Add(1)
 			wait = time.Second
 			return func() { p.active.Add(-1) }
-		})
+		}, !cfg.DisablePunch)
 		if err == nil {
-			e.offer(c, "bridge", p.entry.Name)
+			if _, ok := c.(*punchRoute); ok {
+				// Refill the registration pool while this pair probes UDP.
+				e.wg.Go(func() { e.offer(c, "bridge", p.entry.Name) })
+			} else {
+				e.offer(c, "bridge", p.entry.Name)
+			}
 			wait = time.Second
 			continue
 		}
@@ -129,8 +166,37 @@ func (e *Endpoint) listenRelay(cfg config.Config, p *regionPool) {
 	}
 }
 func (e *Endpoint) offer(c net.Conn, path, region string) {
+	raw := &routed{c, path, region}
+	tc := e.serverTLS
+	p, punch := c.(*punchRoute)
+	if punch {
+		tc = tc.Clone()
+		tc.NextProtos = []string{diagnosticProtocolV2, diagnosticProtocol, "http/1.1"}
+	}
+	inner := tls.Server(raw, tc)
+	if punch {
+		_ = c.SetDeadline(time.Now().Add(8 * time.Second))
+		if inner.HandshakeContext(e.ctx) != nil {
+			c.Close()
+			return
+		}
+		if protocol := inner.ConnectionState().NegotiatedProtocol; protocol == diagnosticProtocol || protocol == diagnosticProtocolV2 {
+			defer c.Close()
+			e.answerDiagnostic(inner, p)
+			return
+		}
+		if p.hostUpgrade(e, inner) != nil {
+			c.Close()
+			return
+		}
+		_ = c.SetDeadline(time.Time{})
+		if p.direct {
+			raw.path = "p2p"
+			raw.region = ""
+		}
+	}
 	select {
-	case e.incoming <- &routed{c, path, region}:
+	case e.incoming <- inner:
 	case <-e.ctx.Done():
 		c.Close()
 	}

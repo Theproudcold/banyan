@@ -22,6 +22,7 @@ const (
 	jobsPage     page = "任务"
 	pluginsPage  page = "插件与接入"
 	settingsPage page = "设置"
+	networkPage  page = "网络与跨网连接"
 )
 
 var navigation = []struct {
@@ -32,10 +33,12 @@ var navigation = []struct {
 	{nodesPage, iconDevice, native.Key1},
 	{jobsPage, iconTask, native.Key2},
 	{pluginsPage, iconPlugin, native.Key3},
+	{networkPage, iconNetwork, native.Key5},
 	{settingsPage, iconSettings, native.Key4},
 }
 
 type App struct {
+	openNetwork                               bool
 	store                                     *state.AppStore
 	window                                    *mygo.Window
 	lightColors, darkColors                   *native.Theme
@@ -159,7 +162,11 @@ func (a *App) Attach(ctx context.Context, window *mygo.Window, tray *Tray, trayF
 		if first && snap.Ready && !snap.Busy {
 			first = false
 			a.store.StartUpdates()
-			if shouldShowWindowOnStart(tray != nil, a.loginLaunch, snap.Prefs, snap.LoadFailed) {
+			if a.openNetwork {
+				a.openNetwork = false
+				a.OpenNetworkSettings()
+				a.Show()
+			} else if shouldShowWindowOnStart(tray != nil, a.loginLaunch, snap.Prefs, snap.LoadFailed) {
 				a.Show()
 			}
 		}
@@ -175,6 +182,18 @@ func (a *App) Attach(ctx context.Context, window *mygo.Window, tray *Tray, trayF
 			}
 		}
 	}()
+}
+
+func (a *App) OpenNetworkSettings() {
+	if a.window == nil || !a.store.Snapshot().Ready {
+		a.openNetwork = true
+		return
+	}
+	if a.editingRole || a.otherDialogOpen() {
+		return
+	}
+	a.navigate(networkPage, a.store.Snapshot())
+	a.window.Invalidate()
 }
 
 func (a *App) Show() {
@@ -364,7 +383,11 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 					}
 				}
 				selected := a.page == item.page
-				button := rowButton(c.Key(item.page), string(item.page), false).MinHeight(42).Gap(theme.Space2).Checked(selected)
+				title := string(item.page)
+				if item.page == networkPage {
+					title = "网络设置"
+				}
+				button := rowButton(c.Key(item.page), title, false).MinHeight(42).Gap(theme.Space2).Checked(selected)
 				bg, ink, accent := palette.SidebarBg, rowTitleColor(c, selected), palette.SidebarBg
 				switch {
 				case selected:
@@ -376,7 +399,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 				button.Background(button.AnimateColor("nav", bg, interaction)).TextColor(ink).Children(func() {
 					native.Box(c).Width(3).Height(24).Shrink(0).Radius(2).Background(accent)
 					native.Icon(c, item.icon).Size(16, 16).Shrink(0)
-					native.Text(c, string(item.page)).TextColor(ink).FontSize(theme.Small).FontWeight(550).Shrink(0)
+					native.Text(c, title).TextColor(ink).FontSize(theme.Small).FontWeight(550).Shrink(0)
 					native.Box(c).Grow(1).MinWidth(0)
 					var count int
 					switch item.page {
@@ -407,7 +430,7 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 				}
 			}
 			native.Box(c).Grow(1)
-			if _, h := c.Size(); h >= 710 {
+			if _, h := c.Size(); h >= 770 {
 				native.Image(c, artGrove).Size(navWidth-24, (navWidth-24)*.78)
 			}
 			native.Box(c).FillWidth().Height(1).Shrink(0).Background(palette.Line)
@@ -483,6 +506,8 @@ func (a *App) shell(c *native.Context, snap state.AppSnapshot) {
 						a.plugins(c, snap)
 					case settingsPage:
 						a.settingsPage(c, snap)
+					case networkPage:
+						a.networkPage(c, snap)
 					}
 				})
 			})
@@ -576,6 +601,13 @@ func (a *App) navigate(next page, snap state.AppSnapshot) {
 	if a.page == next || snap.WorkerOnly && next == jobsPage {
 		return
 	}
+	if a.page == networkPage && next == settingsPage {
+		a.backFromNetwork(snap)
+		return
+	}
+	if next == networkPage && a.page != settingsPage {
+		a.settings = newSettingsForm(snap)
+	}
 	a.page = next
 	if next != jobsPage {
 		a.tasks.fromDevices, a.tasks.fromAlerts, a.tasks.openLog = false, false, ""
@@ -583,6 +615,8 @@ func (a *App) navigate(next page, snap state.AppSnapshot) {
 	switch next {
 	case settingsPage:
 		a.settings = newSettingsForm(snap)
+	case networkPage:
+		a.settings.network = newNetworkForm(snap.Network)
 	case pluginsPage:
 		if !a.integrations.started {
 			a.integrations.started = true

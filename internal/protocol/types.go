@@ -16,6 +16,7 @@ const (
 	Register               MessageType = "register"
 	RegisterAck            MessageType = "register_ack"
 	Heartbeat              MessageType = "heartbeat"
+	PathFailure            MessageType = "path_failure"
 	NodeUpdate             MessageType = "node_update"
 	RefreshNode            MessageType = "refresh_node"
 	RefreshNodeResult      MessageType = "refresh_node_result"
@@ -431,11 +432,20 @@ type JobAck struct {
 	JobID string `json:"job_id"`
 }
 
+// PathOffer is only sent in the authenticated registration acknowledgement.
+type PathOffer struct {
+	Session   string   `json:"session"`
+	Addresses []string `json:"addresses,omitempty"`
+	TLS       bool     `json:"tls,omitempty"`
+	Punch     bool     `json:"punch,omitempty"`
+}
+
 type PauseState struct {
 	Negotiation
-	GlobalPaused bool     `json:"global_paused"`
-	NodePaused   bool     `json:"node_paused"`
-	CancelJobs   []string `json:"cancel_jobs,omitempty"`
+	Paths        *PathOffer `json:"paths,omitempty"`
+	GlobalPaused bool       `json:"global_paused"`
+	NodePaused   bool       `json:"node_paused"`
+	CancelJobs   []string   `json:"cancel_jobs,omitempty"`
 }
 
 var (

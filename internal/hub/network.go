@@ -90,11 +90,17 @@ func connectionPath(ctx context.Context, c workerCredential, addr string) string
 	if c.trusted {
 		return "ssh"
 	}
-	if bridge.ContextPath(ctx) == "bridge" {
-		return "bridge"
+	if path := bridge.ContextPath(ctx); path == "bridge" || path == "p2p" {
+		return path
 	}
-	if ip, err := netip.ParseAddr(addr); err == nil && (ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast()) {
-		return "lan"
+	if ip, err := netip.ParseAddr(addr); err == nil {
+		ip = ip.Unmap()
+		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			return "lan"
+		}
+		if ip.Is6() {
+			return "ipv6"
+		}
 	}
 	return "direct"
 }
