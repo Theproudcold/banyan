@@ -1,6 +1,6 @@
 :root {
   color-scheme: light;
-  --page: #F8F7F2; --surface: #FFFFFF; --inset: #F1EFE6; --raised: #E9E6DA;
+  --page: #F8F7F2; --surface: #FFFFFF; --inset: #F1EFE6; --raised: #E9E6DA; --sidebar: #F3F1E8; --hover-surface: #FAF9F5;
   --line: #DDD9CB; --control-line: #7D8373; --ink: #1C241E; --muted: #5C695F;
   --forest: #1F6B48; --forest-hover: #175538; --leaf: #3A9D6B; --sage: #8FD1AE; --trunk: #184E36;
   --action-ink: #FFFFFF; --sage-tint: #E3F2EA; --amber: #9A5B13; --amber-surface: #FDF3E3;

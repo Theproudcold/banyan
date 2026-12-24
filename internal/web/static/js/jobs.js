@@ -381,10 +381,12 @@
     }
     if (job.summary) summary.append(make('h3', '执行结果'), make('pre', job.summary));
     list('执行步骤', job.steps?.map(step => {
-      const stepLabel = jobStatusLabel(step.status === 'failed' && !(Number(step.exit_code) > 0)
-        ? {...step, failure_kind: 'exec_error'} : step);
-      return step.name + ' · ' + stepLabel +
-        (step.exit_code != null && step.exit_code >= 0 ? ' · 退出码 ' + step.exit_code : '');
+      const normalized = step.status === 'failed' && !step.failure_kind && !(Number(step.exit_code) > 0)
+        ? {...step, failure_kind: 'exec_error'} : step;
+      const stepLabel = jobStatusLabel(normalized);
+      const exitSuffix = step.exit_code != null && step.exit_code >= 0 && !stepLabel.includes('退出码')
+        ? ' · 退出码 ' + step.exit_code : '';
+      return step.name + ' · ' + stepLabel + exitSuffix;
     }), 'ol');
     list('错误摘要', job.error_highlights, 'ul', kind === 'transport' ? 'error-list' : 'warn-list');
     list('变更文件', job.changed_files);

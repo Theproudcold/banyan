@@ -14,7 +14,7 @@
       renderJobs();
     }
     const alerts = snapshot.alerts || [];
-    const count = alerts.filter(alert => !alert.acknowledged).length;
+    const count = alerts.filter(alert => !alert.acknowledged && !alert.resolved_at).length;
     const counter = by('watchdog-count');
     if (counter.firstChild?.nodeValue !== String(count)) {
       counter.replaceChildren(String(count), make('span', ' 条未确认告警', 'visually-hidden'));
@@ -40,15 +40,17 @@
           health.agent || kindName(health.kind), '空闲 ' + health.idle_sec + ' 秒', '输出 ' + size(health.output_bytes)));
       return row;
     }, '当前没有活跃任务。');
-    const orderedAlerts = alerts.slice().sort((a, b) => Number(a.acknowledged) - Number(b.acknowledged));
+    const alertRank = alert => alert.resolved_at ? 2 : alert.acknowledged ? 1 : 0;
+    const orderedAlerts = alerts.slice().sort((a, b) => alertRank(a) - alertRank(b));
     renderPanelList(by('watchdog-alerts'), orderedAlerts, alert => watchdogAlertRow(alert, cancellable.has(alert.job_id)), '暂无告警。');
   }
   function watchdogAlertRow(alert, canCancel) {
     const id = alert.alert_id;
-    const row = make('article', undefined, 'panel-record' + (alert.acknowledged ? '' : ' attention'));
+    const resolved = Boolean(alert.resolved_at);
+    const row = make('article', undefined, 'panel-record' + (resolved || alert.acknowledged ? '' : ' attention'));
     const labels = make('div', undefined, 'labels');
-    labels.append(badge(anomalyNames.get(alert.kind) || alert.kind, 'warn'),
-      badge(alert.acknowledged ? '已确认' : '未确认', alert.acknowledged ? '' : 'warn'));
+    labels.append(badge(anomalyNames.get(alert.kind) || alert.kind, resolved ? '' : 'warn'),
+      badge(resolved ? '已恢复' : alert.acknowledged ? '已确认' : '未确认', resolved ? 'ok' : alert.acknowledged ? '' : 'warn'));
     row.append(labels, jobLink(alert.job_id, 'alert-job:' + id, alert.node_id),
       metaLine('设备 ' + nodeLabel(alert.node_id), 'Agent ' + (alert.agent || '—'), localTime(alert.updated_at)),
       make('p', alert.detail, 'panel-note'),
@@ -64,7 +66,7 @@
     const actions = make('div', undefined, 'actions');
     const add = (label, action, tone) => actions.append(panelAction(watchdogDrawer, label, id + ':' + action,
       () => void acknowledgeAlert(id, action), tone));
-    if (!alert.acknowledged) add('确认告警', '');
+    if (!resolved && !alert.acknowledged) add('确认告警', '');
     if (canCancel) add('取消任务', 'cancel', 'danger');
     if (!alert.replacement_job_id) add('重试任务', 'retry');
     if (actions.childElementCount) row.append(actions);
