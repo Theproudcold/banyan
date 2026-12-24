@@ -240,6 +240,11 @@ const (
 	scanOSCEscape
 )
 
+const (
+	maxCSILen = 256
+	maxOSCLen = 128 << 10
+)
+
 type logScanner struct {
 	state          int
 	line           []byte
@@ -247,6 +252,7 @@ type logScanner struct {
 	tailCursor     int
 	csiBuf         [16]byte
 	csiLen         int
+	escLen         int
 	bytesRead      uint64
 	carriageReturn bool
 	lineClipped    bool
@@ -281,8 +287,10 @@ func (s *logScanner) consume(chunk []byte, onLine func(string)) {
 			case '[':
 				s.state = scanCSI
 				s.csiLen = 0
+				s.escLen = 0
 			case ']':
 				s.state = scanOSC
+				s.escLen = 0
 			default:
 				s.state = scanText
 			}
@@ -294,21 +302,42 @@ func (s *logScanner) consume(chunk []byte, onLine func(string)) {
 					s.carriageReturn = true
 				}
 				s.state = scanText
-			} else if s.csiLen < len(s.csiBuf) {
+				continue
+			}
+			if b == '\n' || b == '\r' {
+				s.state = scanText
+				break
+			}
+			if s.csiLen < len(s.csiBuf) {
 				s.csiBuf[s.csiLen] = b
 				s.csiLen++
 			}
+			s.escLen++
+			if s.escLen >= maxCSILen {
+				s.state = scanText
+			}
 			continue
 		case scanOSC:
-			switch b {
-			case 0x07:
+			if b == 0x07 {
 				s.state = scanText
-			case 0x1b:
+				continue
+			}
+			if b == 0x1b {
 				s.state = scanOSCEscape
+				continue
+			}
+			s.escLen++
+			if s.escLen >= maxOSCLen {
+				s.state = scanText
 			}
 			continue
 		case scanOSCEscape:
 			if b == '\\' || b == 0x07 {
+				s.state = scanText
+				continue
+			}
+			s.escLen++
+			if s.escLen >= maxOSCLen {
 				s.state = scanText
 			} else {
 				s.state = scanOSC

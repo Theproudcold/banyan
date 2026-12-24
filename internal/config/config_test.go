@@ -444,3 +444,23 @@ func TestConfigDefaultsAndRoundTrip(t *testing.T) {
 		t.Fatalf("config round trip changed values: %+v, %v", got, err)
 	}
 }
+
+func TestPresetPluginsOSOrdering(t *testing.T) {
+	find := func(goos, name string) PluginConfig {
+		for _, p := range PresetPlugins(goos) {
+			if p.Name == name {
+				return p
+			}
+		}
+		t.Fatalf("preset %q missing for %s", name, goos)
+		return PluginConfig{}
+	}
+	linux := find("linux", "chrome-devtools")
+	if linux.GUIExclusive || !slices.Contains(linux.Args, "--headless") {
+		t.Fatalf("linux chrome-devtools preset = %+v, want headless non-GUI", linux)
+	}
+	win := find("windows", "chrome-devtools")
+	if !win.GUIExclusive || slices.Contains(win.Args, "--headless") {
+		t.Fatalf("windows chrome-devtools preset = %+v, want GUI", win)
+	}
+}

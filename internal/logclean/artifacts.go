@@ -122,7 +122,7 @@ func (store *ArtifactStore) Prune(now time.Time, maxAge time.Duration, maxBytes 
 			continue
 		}
 		totalBytes += info.Size()
-		if protectedArtifact(base, protectedJobIDs) {
+		if protectedArtifact(base, protectedJobIDs) || info.ModTime().After(now) {
 			continue
 		}
 		if maxAge > 0 && now.Sub(info.ModTime()) > maxAge {
@@ -278,8 +278,11 @@ func ReadTextReader(ctx context.Context, r io.Reader, offsetLine, limitLines, ma
 			continue
 		}
 		if !tail && result.NextOffset != 0 {
-			remaining, err := countArtifactLines(ctx, reader)
+			remaining, capped, err := countArtifactLines(ctx, reader)
 			result.TotalLines += remaining
+			if capped {
+				result.Truncated = true
+			}
 			return result, err
 		}
 		part, prefix, err := reader.ReadLine()
@@ -349,26 +352,41 @@ func ReadTextReader(ctx context.Context, r io.Reader, offsetLine, limitLines, ma
 	}
 }
 
-func countArtifactLines(ctx context.Context, reader *bufio.Reader) (int, error) {
+const maxCountScanBytes = 64 << 20
+
+func countArtifactLines(ctx context.Context, reader *bufio.Reader) (int, bool, error) {
 	var count int
+	var scanned int64
 	var unterminated bool
 	for {
 		if err := ctx.Err(); err != nil {
-			return count, err
+			return count, false, err
+		}
+		if scanned >= maxCountScanBytes {
+			return count, true, nil
 		}
 		chunk, err := reader.Peek(reader.Size())
 		if len(chunk) > 0 {
-			count += bytes.Count(chunk, []byte{'\n'})
-			unterminated = chunk[len(chunk)-1] != '\n'
+			limit := int(min(int64(len(chunk)), maxCountScanBytes-scanned))
+			part := chunk[:limit]
+			count += bytes.Count(part, []byte{'\n'})
+			unterminated = part[len(part)-1] != '\n'
+			scanned += int64(limit)
+			if limit < len(chunk) {
+				if unterminated {
+					count++
+				}
+				return count, true, nil
+			}
 		}
 		if err == io.EOF {
 			if unterminated {
 				count++
 			}
-			return count, ctx.Err()
+			return count, false, ctx.Err()
 		}
 		if err != nil {
-			return count, err
+			return count, false, err
 		}
 		_, _ = reader.Discard(len(chunk))
 	}

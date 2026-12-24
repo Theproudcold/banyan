@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -25,7 +26,13 @@ func openPlatformStore(dataDir string) (Store, error) {
 	}
 	service := fmt.Sprintf("banyan.ssh.%x", sha256.Sum256([]byte(dir)))
 	if _, err := security("", "show-keychain-info"); err != nil {
-		return NewEncryptedFileStore(dataDir)
+		if _, set := os.LookupEnv("BANYAN_SECRET_KEY"); set {
+			return NewEncryptedFileStore(dataDir)
+		}
+		if _, statErr := os.Stat(filepath.Join(dataDir, "ssh_secrets.enc")); statErr == nil {
+			return NewEncryptedFileStore(dataDir)
+		}
+		return nil, fmt.Errorf("macOS Keychain unavailable (unlock login keychain or set BANYAN_SECRET_KEY): %w", err)
 	}
 	return &keychainStore{service: service}, nil
 }
@@ -56,7 +63,7 @@ func (s *keychainStore) Put(ref string, secret []byte) error {
 	if _, err := security(command, "-i"); err != nil {
 		return fmt.Errorf("write SSH Keychain item: %w", err)
 	}
-	stored, err := s.Get(ref)
+	stored, err := s.getLocked(ref)
 	if err != nil || !bytes.Equal(stored, secret) {
 		return errors.New("could not verify SSH Keychain write")
 	}
@@ -67,6 +74,12 @@ func (s *keychainStore) Get(ref string) ([]byte, error) {
 	if err := ValidateRef(ref); err != nil {
 		return nil, err
 	}
+	keychainMu.Lock()
+	defer keychainMu.Unlock()
+	return s.getLocked(ref)
+}
+
+func (s *keychainStore) getLocked(ref string) ([]byte, error) {
 	output, err := security("", "find-generic-password", "-s", s.service, "-a", ref, "-w")
 	if err != nil {
 		return nil, keychainError(err)

@@ -69,12 +69,28 @@ func newFileStore(dataDir, name, backend string, seal, unseal func([]byte) ([]by
 		return nil, err
 	}
 	store := &fileStore{path: path, backend: backend, seal: seal, unseal: unseal}
-	fileMu.Lock()
-	defer fileMu.Unlock()
+	unlock, err := store.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if _, err := store.read(); err != nil {
 		return nil, err
 	}
 	return store, nil
+}
+
+func (s *fileStore) lock() (func(), error) {
+	fileMu.Lock()
+	unlock, err := lockFile(s.path)
+	if err != nil {
+		fileMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		fileMu.Unlock()
+	}, nil
 }
 
 func (s *fileStore) Backend() string { return s.backend }
@@ -119,8 +135,11 @@ func (s *fileStore) Put(ref string, secret []byte) error {
 	if err := ValidateRef(ref); err != nil {
 		return err
 	}
-	fileMu.Lock()
-	defer fileMu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	secrets, err := s.read()
 	if err != nil {
 		return err
@@ -133,13 +152,21 @@ func (s *fileStore) Get(ref string) ([]byte, error) {
 	if err := ValidateRef(ref); err != nil {
 		return nil, err
 	}
-	fileMu.Lock()
-	defer fileMu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	secrets, err := s.read()
 	if err != nil {
 		return nil, err
 	}
 	secret, ok := secrets[ref]
+	for k, v := range secrets {
+		if k != ref {
+			clear(v)
+		}
+	}
 	if !ok {
 		return nil, ErrNotFound
 	}
@@ -150,8 +177,11 @@ func (s *fileStore) Delete(ref string) error {
 	if err := ValidateRef(ref); err != nil {
 		return err
 	}
-	fileMu.Lock()
-	defer fileMu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	secrets, err := s.read()
 	if err != nil {
 		return err

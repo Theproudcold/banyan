@@ -44,6 +44,13 @@ func PresetPlugins(goos string) []PluginConfig {
 		}
 		if plugin.Name == "playwright" && goos != "windows" {
 			plugin.Args = []string{"-y", "@playwright/mcp@latest"}
+		} else if plugin.Name == "chrome-devtools" && goos != "windows" {
+			for _, headless := range linuxServerPlugins() {
+				if headless.Name == "chrome-devtools" {
+					plugin = headless
+					break
+				}
+			}
 		}
 		plugins = append(plugins, plugin)
 	}
