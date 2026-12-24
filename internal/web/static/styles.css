@@ -1,7 +1,7 @@
 /* Embedded copy of assets/brand/design-tokens.css. */
 :root {
   color-scheme: light;
-  --page: #F8F7F2; --surface: #FFFFFF; --inset: #F1EFE6; --raised: #E9E6DA; --sidebar: #F3F1E8; --hover-surface: #FAFBF7;
+  --page: #F8F7F2; --surface: #FFFFFF; --inset: #F1EFE6; --raised: #E9E6DA; --sidebar: #F3F1E8; --hover-surface: #FAF9F5;
   --line: #DDD9CB; --control-line: #7D8373; --ink: #1C241E; --muted: #5C695F;
   --forest: #1F6B48; --forest-hover: #175538; --leaf: #3A9D6B; --sage: #8FD1AE; --trunk: #184E36;
   --action-ink: #FFFFFF; --sage-tint: #E3F2EA; --amber: #9A5B13; --amber-surface: #FDF3E3;
@@ -52,7 +52,6 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .numeric { font-variant-numeric: tabular-nums; }
 .mono { font-family: var(--mono); }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.container { width: min(calc(100% - 64px), var(--content)); margin-inline: auto; }
 .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .field { display: grid; gap: 6px; min-width: 0; font-size: .86rem; font-weight: 600; }
 .field input { width: 100%; font-weight: 400; }
@@ -220,9 +219,6 @@ dialog[open]::backdrop { opacity: 1; }
 .modal-sheet { background: var(--surface); padding: clamp(15px, 4vw, 24px); }
 .dialog-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 .dialog-head h2 { align-self: center; }
-.modal .field, .modal .segments { margin-top: 14px; }
-.modal .segments { width: fit-content; }
-.modal-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .drawer { inset: 0 0 0 auto; margin: 0; width: min(680px, 94vw); max-width: none; height: 100%; max-height: none; overflow: hidden; box-shadow: var(--shadow-float); transform: translateX(100%); transition: transform var(--motion), display var(--motion) allow-discrete, overlay var(--motion) allow-discrete; }
 .drawer[open] { transform: translateX(0); }
 .drawer-sheet { display: flex; flex-direction: column; height: 100%; background: var(--surface); }

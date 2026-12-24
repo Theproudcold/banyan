@@ -37,8 +37,8 @@ func ResolveMirrorURL(templateOrBase, ver, goos, goarch string) (binURL, sumsURL
 	resolved := tokens.Replace(templateOrBase)
 	u, err := url.Parse(resolved)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
-		(u.Scheme != "http" && u.Scheme != "https") || strings.ContainsAny(resolved, "{}") {
-		return "", "", errors.New("binary mirror must be an HTTP(S) URL with optional {version}, {os} and {arch} placeholders")
+		(u.Scheme != "https" && (u.Scheme != "http" || !isLoopbackHost(u.Hostname()))) || strings.ContainsAny(resolved, "{}") {
+		return "", "", errors.New("binary mirror must be an HTTPS URL (or loopback HTTP for testing) with optional {version}, {os} and {arch} placeholders")
 	}
 	if resolved == templateOrBase {
 		u = u.JoinPath(ver, binaryName(goos, goarch))
@@ -48,6 +48,10 @@ func ResolveMirrorURL(templateOrBase, ver, goos, goarch string) (binURL, sumsURL
 	sums.Path = path.Join(path.Dir(u.Path), "SHA256SUMS.txt")
 	sums.RawPath = path.Join(path.Dir(u.EscapedPath()), "SHA256SUMS.txt")
 	return u.String(), sums.String(), nil
+}
+
+func isLoopbackHost(host string) bool {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 func binaryName(goos, goarch string) string { return "banyan-" + goos + "-" + goarch }
@@ -185,8 +189,6 @@ func (m *Manager) localBinary(ctx context.Context, host config.SSHHostConfig, go
 		if err := verifySums(sums, name, data); err != nil {
 			return nil, "", err
 		}
-	case http.StatusNotFound, http.StatusGone:
-		// Some private mirrors do not publish checksums.
 	default:
 		return nil, "", fmt.Errorf("binary checksum mirror returned HTTP %d", status)
 	}

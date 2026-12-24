@@ -26,10 +26,13 @@ func TestResolveMirrorURL(t *testing.T) {
 			t.Fatalf("mirror %s resolved to %s and %s: %v", test.mirror, bin, sums, err)
 		}
 	}
-	for _, mirror := range []string{"file:///tmp/bin", "https:///bin", "https://mirror.example/{wrong}", "https://user:password@mirror.example/bin"} {
+	for _, mirror := range []string{"file:///tmp/bin", "http://mirror.example/bin", "https:///bin", "https://mirror.example/{wrong}", "https://user:password@mirror.example/bin"} {
 		if _, _, err := ResolveMirrorURL(mirror, "v1", "linux", "arm64"); err == nil {
 			t.Errorf("accepted invalid mirror %q", mirror)
 		}
+	}
+	if _, _, err := ResolveMirrorURL("http://127.0.0.1:8080/banyan", "v1", "linux", "amd64"); err != nil {
+		t.Errorf("loopback HTTP mirror should be allowed for local tests: %v", err)
 	}
 }
 
@@ -103,5 +106,30 @@ func TestBinaryMirrorDownloadAndCache(t *testing.T) {
 	}
 	if globalHits.Load() != 2 || overrideHits.Load() != 2 || badHits.Load() != 4 {
 		t.Fatalf("mirror requests: global %d override %d bad %d", globalHits.Load(), overrideHits.Load(), badHits.Load())
+	}
+
+	// Missing SHA256SUMS.txt (404) must fail closed and never cache the binary.
+	missingSums := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "SHA256SUMS.txt") {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("unverified"))
+	}))
+	defer missingSums.Close()
+	if _, _, err := manager.localBinary(t.Context(), config.SSHHostConfig{BinaryMirrorURL: missingSums.URL + "/m"}, "freebsd", "amd64"); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("missing SHA256SUMS.txt should fail closed, got %v", err)
+	}
+
+	// Default httpClient CheckRedirect must refuse HTTPS -> HTTP downgrades.
+	defaultMgr, err := New(config.Config{DataDir: t.TempDir()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer defaultMgr.Close()
+	from, _ := http.NewRequest(http.MethodGet, "https://mirror.example/bin", nil)
+	to, _ := http.NewRequest(http.MethodGet, "http://mirror.example/bin", nil)
+	if err := defaultMgr.httpClient.CheckRedirect(to, []*http.Request{from}); err == nil {
+		t.Fatal("CheckRedirect allowed HTTPS to HTTP downgrade")
 	}
 }

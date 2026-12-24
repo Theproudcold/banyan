@@ -44,8 +44,9 @@ type Conn struct {
 	reader *bufio.Reader
 	client bool
 
-	writeMu   sync.Mutex
-	sentClose bool
+	writeMu       sync.Mutex
+	writeDeadline time.Time
+	sentClose     bool
 	// Keep the fixed write buffer on the connection so each Write can reuse it.
 	writeBuffer [maxFrameHeader + smallFrameLimit]byte
 }
@@ -209,6 +210,9 @@ func (c *Conn) SetReadDeadline(deadline time.Time) error {
 }
 
 func (c *Conn) SetWriteDeadline(deadline time.Time) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.writeDeadline = deadline
 	return c.socket.SetWriteDeadline(deadline)
 }
 
@@ -246,7 +250,22 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	return c.writeFrameLocked(opcode, payload)
+}
 
+func (c *Conn) writeControlFrame(opcode byte, payload []byte, timeout time.Duration) error {
+	if len(payload) > 125 {
+		return errors.New("WebSocket control payload exceeds 125 bytes")
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.socket.SetWriteDeadline(time.Now().Add(timeout))
+	err := c.writeFrameLocked(opcode, payload)
+	_ = c.socket.SetWriteDeadline(c.writeDeadline)
+	return err
+}
+
+func (c *Conn) writeFrameLocked(opcode byte, payload []byte) error {
 	if c.sentClose && opcode != pongFrame {
 		if opcode != closeFrame {
 			return net.ErrClosed
@@ -325,7 +344,7 @@ func maskBytes(dst, src []byte, mask [4]byte, offset int) {
 func (c *Conn) fail(code uint16, message string) error {
 	var payload [2]byte
 	binary.BigEndian.PutUint16(payload[:], code)
-	_ = c.writeFrame(closeFrame, payload[:])
+	_ = c.writeControlFrame(closeFrame, payload[:], time.Second)
 	_ = c.Close()
 	return errors.New(message)
 }
@@ -423,15 +442,14 @@ func (c *Conn) readMessage(isBinary *bool) ([]byte, error) {
 			if len(payload) > 2 && !utf8.Valid(payload[2:]) {
 				return nil, c.fail(1007, "invalid WebSocket close reason")
 			}
-			_ = c.socket.SetWriteDeadline(time.Now().Add(time.Second))
-			_ = c.writeFrame(closeFrame, payload)
+			_ = c.writeControlFrame(closeFrame, payload, time.Second)
 			_ = c.Close()
 			if len(payload) >= 2 {
 				return nil, &CloseError{Code: binary.BigEndian.Uint16(payload), Reason: string(payload[2:])}
 			}
 			return nil, io.EOF
 		case pingFrame:
-			if err := c.writeFrame(pongFrame, payload); err != nil && !errors.Is(err, net.ErrClosed) {
+			if err := c.writeControlFrame(pongFrame, payload, time.Second); err != nil && !errors.Is(err, net.ErrClosed) {
 				return nil, err
 			}
 			continue

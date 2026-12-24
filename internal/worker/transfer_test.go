@@ -290,3 +290,28 @@ func TestTransferRejectsUnsafePatches(t *testing.T) {
 		assertTransferContent(t, outside, "victim", "before\n")
 	}
 }
+
+func TestConfigureTransferRootsResolvesSymlinkedMissingPath(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(realDir, link); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	target := filepath.Join(link, "future", "drop")
+	_, roots, err := configureTransferRoots(base, []string{target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolvedReal, err := filepath.EvalSymlinks(realDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(resolvedReal, "future", "drop")
+	if roots[0].resolved != want {
+		t.Fatalf("resolved = %q, want %q", roots[0].resolved, want)
+	}
+}

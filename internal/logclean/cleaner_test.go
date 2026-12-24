@@ -333,3 +333,18 @@ func TestImageBudgetSpillsRawImage(t *testing.T) {
 		t.Fatalf("image artifact differs, err=%v", err)
 	}
 }
+
+func TestUnterminatedEscapeSequencesDoNotBlindCleaner(t *testing.T) {
+	for _, tc := range []struct{ name, input string }{
+		{"csi", "start\n\x1b[38;5\nERROR: boom after csi\n"},
+		{"csi-long", "start\n\x1b[" + strings.Repeat("1;", 200) + "ERROR: boom after long csi\n"},
+		{"osc", "start\n\x1b]" + strings.Repeat("a", maxOSCLen+16) + "\nERROR: boom after osc\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := CleanAndSummarize("cmd", []byte(tc.input), 4096)
+			if !strings.Contains(res.Summary, "ERROR: boom") {
+				t.Fatalf("cleaner blinded by %s: summary=%q", tc.name, res.Summary)
+			}
+		})
+	}
+}

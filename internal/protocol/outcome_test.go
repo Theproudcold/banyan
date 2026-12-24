@@ -55,3 +55,14 @@ func TestOutcomeFailureKindSync(t *testing.T) {
 		})
 	}
 }
+
+func TestValidShellAcceptsZsh(t *testing.T) {
+	for _, sh := range []string{"", "auto", "pwsh", "powershell", "cmd", "sh", "bash", "zsh"} {
+		if !ValidShell(sh) {
+			t.Errorf("ValidShell(%q) = false, want true", sh)
+		}
+	}
+	if ValidShell("fish") {
+		t.Error("ValidShell(\"fish\") = true, want false")
+	}
+}

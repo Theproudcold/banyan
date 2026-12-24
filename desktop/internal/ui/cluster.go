@@ -91,6 +91,7 @@ func watchdogKind(kind string) string {
 
 func (a *App) watchdogPanel(c *native.Context, snap state.AppSnapshot) {
 	disabled := clusterDisabled(snap)
+	writeDisabled := disabled || !canManageCluster(snap)
 	clusterNotice(c, snap, state.AdminWatchdog)
 	banner(c, snap.WatchdogError, caution)
 	status := snap.Watchdog
@@ -103,7 +104,7 @@ func (a *App) watchdogPanel(c *native.Context, snap state.AppSnapshot) {
 			statusPill(c, label, colors)
 			muted(c, fmt.Sprintf("已扫描 %d 次", status.ScanCount)).Grow(1)
 		}
-		if primary(c, "立即扫描", disabled) {
+		if primary(c, "立即扫描", writeDisabled) {
 			a.store.ScanWatchdog()
 		}
 	})
@@ -175,15 +176,15 @@ func (a *App) watchdogPanel(c *native.Context, snap state.AppSnapshot) {
 				if secondary(c, "查看日志", disabled || !protocol.ValidJobID(alert.JobID)) {
 					a.deviceJobs(snap, alert.NodeID, "", alert.JobID)
 				}
-				if alert.ResolvedAt.IsZero() && !alert.Acknowledged && secondary(c, "确认", disabled) {
+				if alert.ResolvedAt.IsZero() && !alert.Acknowledged && secondary(c, "确认", writeDisabled) {
 					a.store.AckWatchdogAlert(alert.AlertID, "ack")
 				}
-				if active[alert.JobID] && danger(c, "取消任务", disabled) {
+				if active[alert.JobID] && danger(c, "取消任务", writeDisabled) {
 					a.confirm("取消任务", "将向执行设备发送取消请求。", "取消任务", func() {
 						a.store.AckWatchdogAlert(alert.AlertID, protocol.WatchdogActionCancel)
 					})
 				}
-				if alert.ReplacementJobID == "" && secondary(c, "重试任务", disabled) {
+				if alert.ReplacementJobID == "" && secondary(c, "重试任务", writeDisabled) {
 					a.confirm("重试任务", "将停止原任务并尝试重新派发。", "重试任务", func() {
 						a.store.AckWatchdogAlert(alert.AlertID, protocol.WatchdogActionRetry)
 					})

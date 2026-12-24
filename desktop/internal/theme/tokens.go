@@ -1,6 +1,10 @@
 package theme
 
-import native "github.com/egoist/mygo/ui"
+import (
+	"runtime"
+
+	native "github.com/egoist/mygo/ui"
+)
 
 // Values mirror assets/brand/design-tokens.json.
 const (
@@ -10,8 +14,6 @@ const (
 	Body             = 15
 	Small            = 14
 	Leading          = 1.50
-	Sans             = "Microsoft YaHei UI"
-	Mono             = "Cascadia Mono"
 
 	Space1     = 4
 	Space2     = 8
@@ -25,6 +27,33 @@ const (
 	Meter      = 6
 	ContentMax = 1460
 )
+
+var (
+	Sans = defaultSansFont()
+	Mono = defaultMonoFont()
+)
+
+func defaultSansFont() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "Microsoft YaHei UI"
+	case "darwin":
+		return "PingFang SC"
+	default:
+		return "Noto Sans CJK SC"
+	}
+}
+
+func defaultMonoFont() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "Cascadia Mono"
+	case "darwin":
+		return "SF Mono"
+	default:
+		return "DejaVu Sans Mono"
+	}
+}
 
 var (
 	Page         = native.Hex(PageHex)

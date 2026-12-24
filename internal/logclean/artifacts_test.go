@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -330,5 +331,58 @@ func TestReadImage(t *testing.T) {
 	cancel()
 	if _, _, err := store.ReadImage(ctx, "capture-png"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled image read: %v", err)
+	}
+}
+
+type repeatingLineReader struct {
+	remaining int64
+}
+
+func (r *repeatingLineReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := int(min(int64(len(p)), r.remaining))
+	for i := 0; i < n; i++ {
+		if i%2 == 0 {
+			p[i] = 'a'
+		} else {
+			p[i] = '\n'
+		}
+	}
+	r.remaining -= int64(n)
+	return n, nil
+}
+
+func TestArtifactPruneSkipsFutureModTimeAndLineCountCaps(t *testing.T) {
+	store, err := NewArtifactStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	futurePath := filepath.Join(store.dir, "future.log")
+	if err := os.WriteFile(futurePath, make([]byte, 50), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := now.Add(time.Hour)
+	if err := os.Chtimes(futurePath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if removed, _, err := store.Prune(now, time.Second, 10, nil); err != nil || removed != 0 {
+		t.Fatalf("future-mtime artifact pruned: removed=%d err=%v", removed, err)
+	}
+	if _, err := os.Lstat(futurePath); err != nil {
+		t.Fatalf("future-mtime file missing: %v", err)
+	}
+
+	res, err := ReadTextReader(t.Context(), &repeatingLineReader{remaining: maxCountScanBytes + (1 << 20)}, 1, 5, 10, "", false)
+	if err != nil {
+		t.Fatalf("ReadTextReader error: %v", err)
+	}
+	if !res.Truncated {
+		t.Fatalf("expected Truncated=true when exceeding %d scan bytes, got %+v", maxCountScanBytes, res)
+	}
+	if res.TotalLines >= int((maxCountScanBytes+(1<<20))/2) {
+		t.Fatalf("line counter scanned past cap: TotalLines=%d", res.TotalLines)
 	}
 }

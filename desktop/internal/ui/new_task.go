@@ -161,9 +161,24 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 				form.kind = taskKinds[kind]
 			}
 			banner(c, form.error, bad)
-			ready := !snap.Paused
-			if form.kind == taskKindWorkflow && snap.Paused {
-				banner(c, "集群已暂停接单，请先恢复调度", caution)
+			ready := !snap.Paused && !snap.GlobalDrain
+			operatorBlocked := snap.Access.Scope == "operator" && form.kind != protocol.Command
+			switch {
+			case form.kind == taskKindWorkflow:
+				switch {
+				case snap.Paused:
+					ready = false
+					banner(c, "集群已暂停接单，请先恢复调度", caution)
+				case snap.GlobalDrain:
+					ready = false
+					banner(c, "集群处于全局维护中，暂时无法派发", caution)
+				case !canManageCluster(snap):
+					ready = false
+					banner(c, "当前权限仅支持提交单条命令", caution)
+				}
+			case operatorBlocked:
+				ready = false
+				banner(c, "当前权限仅支持提交单条命令", caution)
 			}
 			_, height := c.Size()
 			scrollHeight := min(560, max(220, height-250))
@@ -228,7 +243,7 @@ func (a *App) newTaskDialog(c *native.Context, snap state.AppSnapshot) {
 				})
 			})
 			native.Box(c).FillWidth().Height(1).Background(paletteOf(c).Line)
-			if form.kind != taskKindWorkflow {
+			if form.kind != taskKindWorkflow && !operatorBlocked {
 				var hint string
 				hint, ready = taskAvailability(snap, form)
 				if ready {

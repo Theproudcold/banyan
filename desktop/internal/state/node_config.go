@@ -21,35 +21,6 @@ type RemoteNodeConfigState struct {
 	Revision        uint64
 }
 
-func cloneNodeConfig(snapshot *protocol.NodeConfigSnapshot) *protocol.NodeConfigSnapshot {
-	if snapshot == nil {
-		return nil
-	}
-	result := *snapshot
-	result.CodexArgs = slices.Clone(result.CodexArgs)
-	result.Agents = cloneNodeAgentSettings(result.Agents)
-	result.Plugins = slices.Clone(result.Plugins)
-	for i := range result.Plugins {
-		result.Plugins[i].Tools = slices.Clone(result.Plugins[i].Tools)
-		result.Plugins[i].Capabilities = slices.Clone(result.Plugins[i].Capabilities)
-	}
-	result.Tools = slices.Clone(result.Tools)
-	result.AgentStatuses = cloneAgentStatuses(result.AgentStatuses)
-	return &result
-}
-
-func cloneNodeAgentSettings(agents map[string]protocol.NodeAgentSetting) map[string]protocol.NodeAgentSetting {
-	agents = maps.Clone(agents)
-	for name, agent := range agents {
-		if agent.Enabled != nil {
-			agent.Enabled = new(*agent.Enabled)
-		}
-		agent.Args = slices.Clone(agent.Args)
-		agents[name] = agent
-	}
-	return agents
-}
-
 func (s *AppStore) LoadNodeConfig(nodeID string, includeTools bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -185,7 +156,11 @@ func (s *AppStore) probeNodeToolsLocked(api *client.API, nodeID string, revision
 		case checked.ConfigRevision != current.Snapshot.ConfigRevision:
 			current.ProbeError = "副机配置已变更，请重新检测"
 		default:
-			current.Snapshot.Tools = checked.Tools
+			if current.Snapshot != nil {
+				cloned := *current.Snapshot
+				cloned.Tools = slices.Clone(checked.Tools)
+				current.Snapshot = &cloned
+			}
 		}
 		s.changedLocked()
 	})

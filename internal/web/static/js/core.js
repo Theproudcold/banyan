@@ -35,7 +35,7 @@
   const drawer = by('drawer');
   const watchdogDrawer = by('watchdog-drawer');
   const monitorDialogs = [watchdogDrawer];
-  const dashboardEvents = new Set(['ready', 'node.capabilities_changed', 'node.online', 'node.offline', 'node.group', 'job.updated']);
+  const dashboardEvents = new Set(['ready', 'node.capabilities_changed', 'node.online', 'node.offline', 'node.group', 'node.maintenance', 'node.removed', 'job.updated']);
   const copyTimers = new WeakMap();
   const panelReads = new Map();
   const panelActions = new WeakMap();
@@ -281,7 +281,7 @@
         connectedAt = Date.now();
         await readEvents(reader, event => {
           if (signal.aborted) return false;
-          if (dashboardEvents.has(event)) scheduleEventRefresh(signal);
+          if (dashboardEvents.has(event) || event.startsWith('node.')) scheduleEventRefresh(signal);
           scheduleMonitorRefresh(event, signal);
           return true;
         });
@@ -439,7 +439,7 @@
     const control = button(text, handler, 'quiet text-control mono');
     control.dataset.focusKey = key;
     control.setAttribute('aria-controls', detailID);
-    if (detailID !== 'router-thread') control.setAttribute('aria-haspopup', 'dialog');
+    control.setAttribute('aria-haspopup', 'dialog');
     return control;
   }
 

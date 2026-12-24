@@ -110,6 +110,18 @@ func frame(kind byte, id digest, offset int) []byte {
 	return buf
 }
 
+func nextUnescapedQuote(data []byte, from int) int {
+	for i := from; i < len(data); i++ {
+		switch data[i] {
+		case '\\':
+			i++
+		case '"':
+			return i
+		}
+	}
+	return -1
+}
+
 // JSON cannot contain 0xff. Use it to mark long base64 strings, so the
 // existing job and artifact schemas can travel as binary without a second
 // base64 layer. Keep non-canonical values byte-for-byte unchanged.
@@ -122,11 +134,10 @@ func pack(raw []byte) []byte {
 			break
 		}
 		i += pos + 1
-		j := bytes.IndexByte(raw[i:], '"')
+		j := nextUnescapedQuote(raw, i)
 		if j < 0 {
 			break
 		}
-		j += i
 		pos = j + 1
 		if j-i < 1024 || (j-i)%4 != 0 {
 			continue

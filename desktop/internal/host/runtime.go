@@ -152,7 +152,10 @@ func (r *Runtime) StartAsHub(ctx context.Context, nodeName, listenAddr string, e
 		return fmt.Errorf("无法启动主机，请检查数据目录和配置：%w", err)
 	}
 	r.mesh = mesh
-	r.server = &http.Server{Handler: mesh, ReadHeaderTimeout: 5 * time.Second}
+	r.server = &http.Server{
+		Handler: mesh, ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 15 * time.Second, WriteTimeout: 150 * time.Second, IdleTimeout: 60 * time.Second,
+	}
 	var servingListener net.Listener = listener
 	if tlsConfig != nil {
 		servingListener = tls.NewListener(listener, tlsConfig)

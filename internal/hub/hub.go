@@ -37,6 +37,8 @@ const (
 	writeTimeout       = 60 * time.Second
 	authLimit          = 20
 	authLockout        = 60 * time.Second
+	authAttemptTTL     = 10 * authLockout
+	maxAuthAttempts    = 4096
 	maxJobPayloadBytes = transport.MaxMessageSize - (16 << 10)
 	// JSON may need six bytes to encode each byte of stdin.
 	maxCommandRequestBytes = 1<<20 + 6*protocol.MaxStdinBytes
@@ -67,6 +69,7 @@ type Hub struct {
 	jobTransitions  [64]sync.Mutex
 	nodeTransitions sync.Map // node ID -> *sync.Mutex, for registration and job frames
 	pauseMu         sync.Mutex
+	tokensMu        sync.Mutex
 
 	mu              sync.Mutex
 	pairing         pairState
@@ -114,6 +117,7 @@ type peer struct {
 
 type authAttempt struct {
 	failures    int
+	lastFailure time.Time
 	lockedUntil time.Time
 }
 
@@ -364,7 +368,9 @@ func (hub *Hub) runJobGC(maxAge time.Duration, maxTerminal int) {
 		case now := <-ticker.C:
 			hub.mu.Lock()
 			for ip, attempt := range hub.authAttempts {
-				if !attempt.lockedUntil.IsZero() && !now.Before(attempt.lockedUntil) {
+				lockedExpired := !attempt.lockedUntil.IsZero() && !now.Before(attempt.lockedUntil)
+				idleExpired := attempt.lockedUntil.IsZero() && !attempt.lastFailure.IsZero() && now.Sub(attempt.lastFailure) > authAttemptTTL
+				if lockedExpired || idleExpired {
 					delete(hub.authAttempts, ip)
 				}
 			}
@@ -528,7 +534,7 @@ func (hub *Hub) authenticate(w http.ResponseWriter, r *http.Request, allowWorker
 func (hub *Hub) checkAuth(ip string, digest [sha256.Size]byte, allowWorker bool) (workerCredential, int) {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
-	now := time.Now()
+	now := hub.now()
 	attempt := hub.authAttempts[ip]
 	if now.Before(attempt.lockedUntil) {
 		return workerCredential{}, http.StatusTooManyRequests
@@ -550,6 +556,10 @@ func (hub *Hub) checkAuth(ip string, digest [sha256.Size]byte, allowWorker bool)
 		return credential, http.StatusUnauthorized
 	}
 	attempt.failures++
+	attempt.lastFailure = now
+	if _, exists := hub.authAttempts[ip]; !exists && len(hub.authAttempts) >= maxAuthAttempts {
+		hub.pruneAuthAttemptsLocked(now)
+	}
 	if attempt.failures >= authLimit {
 		attempt.lockedUntil = now.Add(authLockout)
 		hub.authAttempts[ip] = attempt
@@ -557,6 +567,31 @@ func (hub *Hub) checkAuth(ip string, digest [sha256.Size]byte, allowWorker bool)
 	}
 	hub.authAttempts[ip] = attempt
 	return workerCredential{}, http.StatusUnauthorized
+}
+
+func (hub *Hub) pruneAuthAttemptsLocked(now time.Time) {
+	for key, entry := range hub.authAttempts {
+		lockedExpired := !entry.lockedUntil.IsZero() && !now.Before(entry.lockedUntil)
+		idleExpired := !entry.lastFailure.IsZero() && now.Sub(entry.lastFailure) > authAttemptTTL
+		if lockedExpired || idleExpired {
+			delete(hub.authAttempts, key)
+		}
+	}
+	if len(hub.authAttempts) < maxAuthAttempts {
+		return
+	}
+	var victim string
+	var victimLocked bool
+	var victimTime time.Time
+	for key, entry := range hub.authAttempts {
+		locked := now.Before(entry.lockedUntil)
+		if victim == "" || (victimLocked && !locked) || (victimLocked == locked && entry.lastFailure.Before(victimTime)) {
+			victim, victimLocked, victimTime = key, locked, entry.lastFailure
+		}
+	}
+	if victim != "" {
+		delete(hub.authAttempts, victim)
+	}
 }
 
 func (hub *Hub) serveWorker(w http.ResponseWriter, r *http.Request, credential workerCredential) {
@@ -687,6 +722,9 @@ func (hub *Hub) register(conn transport.Conn, node protocol.NodeInfo, credential
 		reconciled, err = hub.reconcileOrphans(node.NodeID, *node.KnownJobs)
 		node.KnownJobs = nil
 	}
+	if err == nil {
+		hub.ensureHardwareFingerprint(node.NodeID, node.HardwareFingerprint, credential)
+	}
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	for _, job := range reconciled {
@@ -695,7 +733,7 @@ func (hub *Hub) register(conn transport.Conn, node protocol.NodeInfo, credential
 	if err != nil || hub.closed || !hub.acceptsNodeLocked(node.NodeID, credential) {
 		return nil
 	}
-	hub.recordIdentityLocked(&node, credential)
+	_ = hub.applyIdentityLocked(&node, credential)
 	resume := hub.store.activeFor(node.NodeID, hub.inflight[node.NodeID])
 	worker := &peer{
 		conn: conn, out: link, done: make(chan struct{}),
@@ -887,6 +925,8 @@ func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) boo
 	var metrics protocol.NodeMetrics
 	var update *protocol.NodeUpdatePayload
 	var chunk protocol.JobLogPayload
+	var rawLogLen uint64
+	var cleanLogChunk string
 	switch envelope.Type {
 	case protocol.Heartbeat:
 		if json.Unmarshal(envelope.Payload, &metrics) != nil {
@@ -915,6 +955,8 @@ func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) boo
 			(chunk.Stream != "" && chunk.Stream != "stdout" && chunk.Stream != "stderr") {
 			return false
 		}
+		rawLogLen = uint64(len(chunk.Chunk))
+		cleanLogChunk = logclean.Limit(logclean.Redact(chunk.Chunk), maxJobLogBytes)
 		transition := hub.nodeTransition(id)
 		transition.Lock()
 		defer transition.Unlock()
@@ -937,9 +979,9 @@ func (hub *Hub) receive(id string, worker *peer, envelope protocol.Envelope) boo
 		if job, ok := hub.store.Get(chunk.JobID); ok && job.NodeID == id && !job.Terminal() && !hub.closed {
 			telemetry := hub.jobTelemetry[chunk.JobID]
 			telemetry.lastOutputAt = hub.now().UTC()
-			telemetry.outputBytes += uint64(len(chunk.Chunk))
+			telemetry.outputBytes += rawLogLen
 			hub.jobTelemetry[chunk.JobID] = telemetry
-			chunk.Chunk = logclean.Limit(logclean.Redact(chunk.Chunk), maxJobLogBytes)
+			chunk.Chunk = cleanLogChunk
 			hub.jobLogLocked(chunk.JobID).append(chunk)
 		}
 	case protocol.SyncResult, protocol.ArtifactResult, protocol.PluginResult, protocol.FetchFilesResult, protocol.RefreshNodeResult, protocol.ProbeReadyResult,
@@ -1176,7 +1218,6 @@ func (hub *Hub) dispatchWithRetry(request protocol.JobRequest, fixedNode string,
 	}
 	nodes := hub.schedulingNodes()
 	selector := request.Selector
-	request.GUIExclusive = request.GUIExclusive || requiresGUI(nodes, selector)
 	if fixedNode != "" {
 		_, ok := hub.nodes[fixedNode]
 		if !ok {
@@ -1194,6 +1235,7 @@ func (hub *Hub) dispatchWithRetry(request protocol.JobRequest, fixedNode string,
 		hub.mu.Unlock()
 		return protocol.JobRecord{}, http.StatusConflict, err
 	}
+	request.GUIExclusive = nodeRequiresGUI(node, selector, request.GUIExclusive)
 	request.JobID = id
 	now := hub.now().UTC()
 	session.ThreadRef = cmp.Or(session.ThreadRef, protocol.CleanSessionText(request.ThreadRef, 128))
@@ -1308,7 +1350,7 @@ func (hub *Hub) pauseJobsLocked(onlyNode string) []string {
 		return (job.Request.GUIExclusive || job.Request.Kind == protocol.PluginJob) && !job.Terminal() && job.Status != protocol.Cancelling &&
 			(onlyNode == "" || job.NodeID == onlyNode) && (hub.globalPaused || hub.nodes[job.NodeID].Paused)
 	}
-	for _, job := range hub.store.List() {
+	for _, job := range hub.store.Active() {
 		if _, pending := hub.pendingDispatch[job.JobID]; !pending && candidate(job) {
 			ids = append(ids, job.JobID)
 		}
@@ -1366,7 +1408,6 @@ func (hub *Hub) serveJobs(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid session_id")
 		return
 	}
-	hub.mu.Lock()
 	var jobs []protocol.JobRecord
 	if filterSession {
 		matches := hub.store.jobsBySession(sessionID)
@@ -1374,16 +1415,10 @@ func (hub *Hub) serveJobs(w http.ResponseWriter, r *http.Request) {
 		for i, job := range matches {
 			jobs[i] = job.JobRecord
 		}
-	} else {
-		jobs = hub.store.List()
-	}
-	for i := range jobs {
-		jobs[i] = hub.withJobTelemetryLocked(jobs[i])
-	}
-	hub.mu.Unlock()
-	if filterSession {
 		// Keep the jobs endpoint's job-ID tie break for identical creation times.
 		slices.SortFunc(jobs, compareJobs)
+	} else {
+		jobs = hub.store.List()
 	}
 	filterNode, filterStatus := query.Has("node_id"), query.Has("status")
 	if filterNode || filterStatus {
@@ -1396,6 +1431,13 @@ func (hub *Hub) serveJobs(w http.ResponseWriter, r *http.Request) {
 	if limit > 0 {
 		jobs = jobs[:min(limit, len(jobs))]
 	}
+	hub.mu.Lock()
+	for i := range jobs {
+		if !jobs[i].Terminal() {
+			jobs[i] = hub.withJobTelemetryLocked(jobs[i])
+		}
+	}
+	hub.mu.Unlock()
 	for i := range jobs {
 		jobs[i] = publicJob(jobs[i])
 	}
@@ -1445,7 +1487,12 @@ func (hub *Hub) serveRun(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 403, "operator target denied")
 			return
 		}
-		hub.acceptJob(w, request, a.Target, session)
+		job, status, err := hub.dispatchWithRetry(request, a.Target, session, retrySpec{pinnedNode: a.Target})
+		if err != nil {
+			writeError(w, status, err.Error())
+			return
+		}
+		writeJSON(w, status, publicJob(job))
 		return
 	}
 	hub.acceptJob(w, request, "", session)

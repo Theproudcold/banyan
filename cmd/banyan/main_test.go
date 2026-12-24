@@ -46,6 +46,29 @@ func TestInitWorkerPairCode(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cfg.DataDir, "device.ed25519")); err != nil {
 		t.Fatal(err)
 	}
+	if !filepath.IsAbs(cfg.DataDir) {
+		t.Fatalf("paired DataDir must be absolute, got %q", cfg.DataDir)
+	}
+	// Pairing with --out in another directory must bind device.ed25519 to that config, not CWD.
+	code2, err := h.CreatePairCode(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subDir := t.TempDir()
+	outPath := filepath.Join(subDir, "worker.json")
+	if err := run(t.Context(), []string{"init", "--preset", "linux-server", "--out", outPath, "--hub-url", server.URL, "--pair-code", code2.Code}); err != nil {
+		t.Fatal(err)
+	}
+	cfg2, err := config.Load(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(cfg2.DataDir) || cfg2.DataDir == cfg.DataDir || cfg2.NodeID == cfg.NodeID {
+		t.Fatalf("second paired worker collided or used relative DataDir: %+v vs %+v", cfg2.DataDir, cfg.DataDir)
+	}
+	if _, err := os.Stat(filepath.Join(cfg2.DataDir, "device.ed25519")); err != nil {
+		t.Fatalf("missing scoped device.ed25519: %v", err)
+	}
 }
 
 func TestInitAcceptsNodeIdentity(t *testing.T) {

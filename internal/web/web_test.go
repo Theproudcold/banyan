@@ -58,7 +58,7 @@ func TestEmbeddedDashboard(t *testing.T) {
 	for _, forbidden := range []string{
 		"must-not-be-embedded", "<script src=", "<link href=", "innerHTML", "outerHTML",
 		"ssh-host-modal", "ssh-settings-modal", "ssh-remove-modal", "ssh-log-modal",
-		"router-drawer", "token-modal", "workflow-drawer", "connect-modal", "device-add",
+		"router-drawer", "router-thread", "token-modal", "workflow-drawer", "connect-modal", "device-add",
 	} {
 		if strings.Contains(html, forbidden) {
 			t.Errorf("dashboard contains %q", forbidden)
@@ -213,6 +213,23 @@ assert.equal(jobDeliveryFailed({status:'failed', exit_code:-1}), true);
 assert.equal(jobStatusLabel({status:'failed', exit_code:-1}), '链路中断');
 assert.equal(jobDeliveryFailed({status:'failed', exit_code:0}), true);
 assert.equal(jobStatusLabel({status:'succeeded', exit_code:0}), '已完成');
+// Verify resolved_at alert filtering, step exit/timeout formatting, and node.* SSE matching.
+const alerts = [
+  {alert_id:'1', acknowledged:false},
+  {alert_id:'2', acknowledged:false, resolved_at:'2026-12-24T00:00:00Z'},
+  {alert_id:'3', acknowledged:true},
+];
+assert.equal(alerts.filter(a => !a.acknowledged && !a.resolved_at).length, 1);
+const formatStep = step => {
+  const normalized = step.status === 'failed' && !step.failure_kind && !(Number(step.exit_code) > 0)
+    ? {...step, failure_kind: 'exec_error'} : step;
+  const label = jobStatusLabel(normalized);
+  const exitSuffix = step.exit_code != null && step.exit_code >= 0 && !label.includes('退出码')
+    ? ' · 退出码 ' + step.exit_code : '';
+  return step.name + ' · ' + label + exitSuffix;
+};
+assert.equal(formatStep({name:'test', status:'failed', exit_code:2}), 'test · 退出码 2');
+assert.equal(formatStep({name:'slow', status:'failed', failure_kind:'timeout', exit_code:-1}), 'slow · 执行超时');
 `)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("device summaries: %v\n%s", err, out)

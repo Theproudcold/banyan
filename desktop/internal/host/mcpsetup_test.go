@@ -621,3 +621,29 @@ func TestMCPStdioConnectionStages(t *testing.T) {
 		t.Errorf("Hub condition: %+v, %v", result, err)
 	}
 }
+
+func TestCodexTOMLMergeHandlesBanyanTLSCA(t *testing.T) {
+	legacy := []byte("[mcp_servers.banyan]\ncommand = \"old\"\nargs = [\"mcp\"]\n\n[mcp_servers.banyan.env]\nBANYAN_HUB_URL = \"https://hub\"\nBANYAN_TOKEN = \"tok\"\nBANYAN_TLS_CA = \"/old/ca.pem\"\n")
+	doc, err := parseTOML(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := doc.merge(mcpEntry{Command: "banyan", Args: []string{"--mcp", "--config", "cfg.json"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"BANYAN_HUB_URL", "BANYAN_TOKEN", "BANYAN_TLS_CA"} {
+		if bytes.Contains(merged, []byte(secret)) {
+			t.Fatalf("merged TOML retained legacy %s:\n%s", secret, merged)
+		}
+	}
+
+	inline := []byte("[mcp_servers.banyan]\ncommand = \"old\"\nenv = { BANYAN_TLS_CA = \"/old/ca.pem\" }\n")
+	doc2, err := parseTOML(inline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := doc2.merge(mcpEntry{Command: "banyan", Args: []string{"--mcp"}}); err == nil {
+		t.Fatal("expected inline BANYAN_TLS_CA to be rejected")
+	}
+}

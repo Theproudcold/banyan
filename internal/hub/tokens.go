@@ -17,14 +17,16 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"banyan/internal/atomicfile"
 	"banyan/internal/bridge"
 	"banyan/internal/config"
 	"banyan/internal/protocol"
 	"banyan/internal/ws"
 )
 
-// TokenStore holds configured and dynamically issued worker credentials. Hub.mu
-// protects access to the store after startup.
+// TokenStore holds configured and dynamically issued worker credentials.
+// Lock hierarchy: Hub.tokensMu -> Hub.mu. Hub.mu guards reads and pointer swaps;
+// Hub.tokensMu serializes atomic token store writes outside Hub.mu.
 type TokenStore struct {
 	path       string
 	configured map[string][sha256.Size]byte
@@ -98,12 +100,14 @@ func openTokenStore(dataDir string, configured map[string]string, adminDigest [s
 	if err := json.Unmarshal(data, &records); err != nil {
 		return nil, fmt.Errorf("decode worker token store: %w", err)
 	}
+	// Serialize with store.issued checks and reject overlap with static worker_tokens.
 	for _, record := range records {
 		if record.MobileUntil != 0 {
 			continue
 		}
 		_, duplicate := store.issued[record.NodeID]
-		if duplicate || !validTokenNodeID(record.NodeID) || record.NodeID != strings.TrimSpace(record.NodeID) || record.CreatedAt.IsZero() {
+		_, staticConflict := store.configured[record.NodeID]
+		if duplicate || staticConflict || !validTokenNodeID(record.NodeID) || record.NodeID != strings.TrimSpace(record.NodeID) || record.CreatedAt.IsZero() {
 			return nil, fmt.Errorf("invalid worker token record for node %q", record.NodeID)
 		}
 		var digest [sha256.Size]byte
@@ -125,27 +129,23 @@ func openTokenStore(dataDir string, configured map[string]string, adminDigest [s
 	return store, nil
 }
 
-// save replaces the in-memory records only after the new file is installed.
-func (store *TokenStore) save(issued map[string]storedToken) error {
+// writeFile atomically writes issued records without mutating store.issued.
+func (store *TokenStore) writeFile(issued map[string]storedToken) error {
 	records := make([]tokenRecord, 0, len(issued))
 	for _, nodeID := range slices.Sorted(maps.Keys(issued)) {
 		token := issued[nodeID]
 		records = append(records, tokenRecord{Access: token.Access, NodeID: nodeID, Hash: hex.EncodeToString(token.digest[:]), CreatedAt: token.createdAt, Hardware: token.hardware, Group: token.group})
 	}
-	file, err := os.CreateTemp(filepath.Dir(store.path), ".tokens-*")
+	data, err := json.Marshal(records)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
-	err = json.NewEncoder(file).Encode(records)
-	if err == nil {
-		err = file.Sync()
-	}
-	closeErr := file.Close()
-	if err != nil || closeErr != nil {
-		return errors.Join(err, closeErr)
-	}
-	if err := os.Rename(file.Name(), store.path); err != nil {
+	return atomicfile.WritePrivate(store.path, append(data, '\n'))
+}
+
+// save replaces the in-memory records only after the new file is installed.
+func (store *TokenStore) save(issued map[string]storedToken) error {
+	if err := store.writeFile(issued); err != nil {
 		return err
 	}
 	store.issued = issued
@@ -154,17 +154,20 @@ func (store *TokenStore) save(issued map[string]storedToken) error {
 
 func (store *TokenStore) match(digest [sha256.Size]byte) (workerCredential, bool) {
 	var nodeID string
+	var access Access
 	for id, hash := range store.configured {
 		if subtle.ConstantTimeCompare(digest[:], hash[:]) == 1 {
 			nodeID = id
+			access = Access{}
 		}
 	}
 	for id, token := range store.issued {
 		if subtle.ConstantTimeCompare(digest[:], token.digest[:]) == 1 {
 			nodeID = id
+			access = token.Access
 		}
 	}
-	return workerCredential{Access: store.issued[nodeID].Access, nodeID: nodeID, digest: digest}, nodeID != ""
+	return workerCredential{Access: access, nodeID: nodeID, digest: digest}, nodeID != ""
 }
 
 func (store *TokenStore) accepts(credential workerCredential) bool {
@@ -241,16 +244,43 @@ func (hub *Hub) issueWorkerToken(nodeID string) (IssuedToken, error) {
 	if !validTokenNodeID(nodeID) || strings.TrimSpace(nodeID) != nodeID {
 		return IssuedToken{}, errors.New("invalid worker node ID")
 	}
+	hub.tokensMu.Lock()
+	defer hub.tokensMu.Unlock()
 	hub.mu.Lock()
-	defer hub.mu.Unlock()
-	return hub.issueWorkerTokenLocked(nodeID)
-}
-
-func (hub *Hub) issueWorkerTokenLocked(nodeID string) (IssuedToken, error) {
 	if previous, ok := hub.tokens.issued[nodeID]; ok && previous.Access != (Access{}) {
+		hub.mu.Unlock()
 		return IssuedToken{}, errConfiguredWorkerToken
 	}
-	return hub.issueDeviceLocked(nodeID, Access{})
+	token, nextIssued, old, replaced, err := hub.prepareIssueDeviceLocked(nodeID, Access{})
+	hub.mu.Unlock()
+	if err != nil {
+		return IssuedToken{}, err
+	}
+	if err := hub.tokens.writeFile(nextIssued); err != nil {
+		return IssuedToken{}, err
+	}
+	hub.mu.Lock()
+	hub.tokens.issued = nextIssued
+	if replaced {
+		hub.closeWorkerWithTokenLocked(nodeID, old.digest)
+	}
+	hub.mu.Unlock()
+	return token, nil
+}
+
+func (hub *Hub) prepareIssueDeviceLocked(nodeID string, access Access) (IssuedToken, map[string]storedToken, storedToken, bool, error) {
+	if !validTokenNodeID(nodeID) || !access.valid() {
+		return IssuedToken{}, nil, storedToken{}, false, errors.New("invalid device identity")
+	}
+	if _, exists := hub.tokens.configured[nodeID]; exists {
+		return IssuedToken{}, nil, storedToken{}, false, errConfiguredWorkerToken
+	}
+	token := IssuedToken{NodeID: nodeID, Token: config.GenerateToken(), CreatedAt: time.Now().UTC()}
+	digest := sha256.Sum256([]byte(token.Token))
+	old, replaced := hub.tokens.issued[nodeID]
+	issued := maps.Clone(hub.tokens.issued)
+	issued[nodeID] = storedToken{Access: access, digest: digest, createdAt: token.CreatedAt, hardware: old.hardware, group: old.group}
+	return token, issued, old, replaced, nil
 }
 
 type Access struct {
@@ -274,18 +304,11 @@ func (a Access) valid() bool {
 	return false
 }
 func (hub *Hub) issueDeviceLocked(nodeID string, access Access) (IssuedToken, error) {
-	if !validTokenNodeID(nodeID) || !access.valid() {
-		return IssuedToken{}, errors.New("invalid device identity")
+	token, issued, old, replaced, err := hub.prepareIssueDeviceLocked(nodeID, access)
+	if err != nil {
+		return IssuedToken{}, err
 	}
-	if _, exists := hub.tokens.configured[nodeID]; exists {
-		return IssuedToken{}, errConfiguredWorkerToken
-	}
-	token := IssuedToken{NodeID: nodeID, Token: config.GenerateToken(), CreatedAt: time.Now().UTC()}
-	digest := sha256.Sum256([]byte(token.Token))
-	old, replaced := hub.tokens.issued[nodeID]
-	issued := maps.Clone(hub.tokens.issued)
-	issued[nodeID] = storedToken{Access: access, digest: digest, createdAt: token.CreatedAt, hardware: old.hardware, group: old.group}
-	err := hub.tokens.save(issued)
+	err = hub.tokens.save(issued)
 	if err == nil && replaced {
 		hub.closeWorkerWithTokenLocked(nodeID, old.digest)
 	}
@@ -319,25 +342,28 @@ func (hub *Hub) RevokeWorkerToken(nodeID string) error {
 }
 
 func (hub *Hub) revokeWorkerToken(nodeID string) error {
+	hub.tokensMu.Lock()
+	defer hub.tokensMu.Unlock()
 	hub.mu.Lock()
-	defer hub.mu.Unlock()
-	return hub.revokeWorkerTokenLocked(nodeID)
-}
-
-func (hub *Hub) revokeWorkerTokenLocked(nodeID string) error {
 	token, exists := hub.tokens.issued[nodeID]
 	if !exists {
-		if _, configured := hub.tokens.configured[nodeID]; configured {
+		_, configured := hub.tokens.configured[nodeID]
+		hub.mu.Unlock()
+		if configured {
 			return errConfiguredWorkerToken
 		}
 		return errWorkerTokenNotFound
 	}
 	issued := maps.Clone(hub.tokens.issued)
 	delete(issued, nodeID)
-	if err := hub.tokens.save(issued); err != nil {
+	hub.mu.Unlock()
+	if err := hub.tokens.writeFile(issued); err != nil {
 		return err
 	}
+	hub.mu.Lock()
+	hub.tokens.issued = issued
 	hub.closeWorkerWithTokenLocked(nodeID, token.digest)
+	hub.mu.Unlock()
 	return nil
 }
 
@@ -349,32 +375,50 @@ func (hub *Hub) removeNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 409, "use host_manage to remove SSH hosts")
 		return
 	}
+	hub.tokensMu.Lock()
+	defer hub.tokensMu.Unlock()
 	hub.mu.Lock()
-	defer hub.mu.Unlock()
 	node, known := hub.nodes[id]
-	_, issued := hub.tokens.issued[id]
+	token, issued := hub.tokens.issued[id]
 	_, configured := hub.tokens.configured[id]
 	worker := hub.workers[id]
 	switch {
 	case configured || worker != nil && (worker.credential.trusted || worker.credential.nodeID != id):
+		hub.mu.Unlock()
 		writeError(w, 409, "cannot remove a configured or shared credential, disconnect it at its source")
 		return
 	case !known && !issued:
+		hub.mu.Unlock()
 		writeError(w, 404, "unknown node")
 		return
 	case len(hub.inflight[id]) != 0 || node.Online && node.Metrics.ActiveJobs > 0 || hub.maintenance.Nodes[id]:
+		hub.mu.Unlock()
 		writeError(w, 409, "finish active jobs and clear node drain before removal")
 		return
 	}
+	var nextIssued map[string]storedToken
 	if issued {
-		if err := hub.revokeWorkerTokenLocked(id); err != nil {
+		nextIssued = maps.Clone(hub.tokens.issued)
+		delete(nextIssued, id)
+	}
+	hub.mu.Unlock()
+	if issued {
+		if err := hub.tokens.writeFile(nextIssued); err != nil {
 			writeError(w, 500, "could not revoke worker token")
 			return
 		}
 	}
+	hub.mu.Lock()
+	if issued {
+		hub.tokens.issued = nextIssued
+		hub.closeWorkerWithTokenLocked(id, token.digest)
+	}
 	delete(hub.nodes, id)
 	delete(hub.nodeOfflineAt, id)
+	delete(hub.links, id)
+	hub.nodeTransitions.Delete(id)
 	hub.publishEventLocked(protocol.ClusterEvent{Type: "node.removed", NodeID: id})
+	hub.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 

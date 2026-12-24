@@ -177,16 +177,19 @@ func resumePrimaryThread(pid uint32) error {
 	ok, _, err := threadFirst.Call(snapshot, uintptr(unsafe.Pointer(&entry)))
 	for ok != 0 {
 		if entry.ownerPID == pid {
-			thread, _, err := openThread.Call(threadSuspendResume, 0, uintptr(entry.id))
+			thread, _, openErr := openThread.Call(threadSuspendResume, 0, uintptr(entry.id))
 			if thread == 0 {
-				return err
+				return openErr
 			}
-			defer syscall.CloseHandle(syscall.Handle(thread))
-			previous, _, err := resumeThread.Call(thread)
+			previous, _, resumeErr := resumeThread.Call(thread)
+			_ = syscall.CloseHandle(syscall.Handle(thread))
 			if uint32(previous) == ^uint32(0) {
-				return err
+				return resumeErr
 			}
-			return nil
+			if uint32(previous) > 0 {
+				return nil
+			}
+			// previous == 0 means an already-running thread (e.g. AV/EDR injected); keep looking.
 		}
 		entry.size = uint32(unsafe.Sizeof(entry))
 		ok, _, err = threadNext.Call(snapshot, uintptr(unsafe.Pointer(&entry)))

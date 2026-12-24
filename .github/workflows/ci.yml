@@ -32,6 +32,8 @@ jobs:
         run: go test -race -count=1 ./...
       - if: runner.os == 'Windows'
         run: go test -count=1 ./...
+      - if: runner.os == 'Linux'
+        run: python3 -m unittest scripts.test_release_assets
       - run: go build ./cmd/banyan
         env:
           CGO_ENABLED: '0'
@@ -58,6 +60,10 @@ jobs:
             desktop/go.sum
       - run: go vet ./...
       - run: go test -count=1 ./...
+      - if: runner.os != 'Windows'
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race -count=1 ./internal/client ./internal/host ./internal/state ./internal/update
 
   cross-compile-core:
     runs-on: ubuntu-latest

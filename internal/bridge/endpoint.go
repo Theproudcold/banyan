@@ -151,7 +151,7 @@ func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
-	e.offer(conn, "direct", "")
+	e.offer(wrapBufferedConn(conn, rw.Reader), "direct", "")
 }
 func (e *Endpoint) Accept() (net.Conn, error) {
 	select {

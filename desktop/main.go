@@ -34,7 +34,7 @@ func run(args []string) error {
 	flags := flag.NewFlagSet("Banyan", flag.ContinueOnError)
 	stdio := flags.Bool("mcp", false, "运行 MCP 标准输入输出服务")
 	configPath := flags.String("config", "", "内核配置文件路径")
-	flags.Bool("login", false, "从登录启动项打开")
+	login := flags.Bool("login", false, "从登录启动项打开")
 	parent := flags.Int("update-parent", 0, "等待更新前的桌面进程退出")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -57,7 +57,22 @@ func run(args []string) error {
 			return err
 		}
 	}
-	return runGUI(paths)
+	return runGUI(paths, *login)
+}
+
+func buildMCPServer(cfg config.Config, getenv func(string) string) (*mcp.Server, error) {
+	if envURL := getenv("BANYAN_HUB_URL"); envURL != "" && envURL != cfg.HubURL {
+		cfg.HubURL = envURL
+		cfg.HubPin, cfg.BridgeAddr, cfg.BridgeRegions = "", "", nil
+	}
+	cfg.Token = cmp.Or(getenv("BANYAN_TOKEN"), cfg.Token)
+	cfg.TLSCA = cmp.Or(getenv("BANYAN_TLS_CA"), cfg.TLSCA)
+	server, err := mcp.NewWithConfig(cfg, os.Stderr)
+	if err != nil {
+		return nil, err
+	}
+	server.SetOffload(cfg.Offload)
+	return server, nil
 }
 
 func runMCP(path string, explicit bool) error {
@@ -65,14 +80,10 @@ func runMCP(path string, explicit bool) error {
 	if err != nil && (explicit || !errors.Is(err, os.ErrNotExist)) {
 		return fmt.Errorf("无法读取内核配置 %s：%w", path, err)
 	}
-	cfg.HubURL = cmp.Or(os.Getenv("BANYAN_HUB_URL"), cfg.HubURL)
-	cfg.Token = cmp.Or(os.Getenv("BANYAN_TOKEN"), cfg.Token)
-	cfg.TLSCA = cmp.Or(os.Getenv("BANYAN_TLS_CA"), cfg.TLSCA)
-	server, err := mcp.NewWithTLS(cfg.HubURL, cfg.Token, cfg.TLSCA, os.Stderr)
+	server, err := buildMCPServer(cfg, os.Getenv)
 	if err != nil {
 		return fmt.Errorf("无法启动 MCP 服务，请检查主机地址与 Token：%w", err)
 	}
-	server.SetOffload(cfg.Offload)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	if err := server.Serve(ctx, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
@@ -81,7 +92,7 @@ func runMCP(path string, explicit bool) error {
 	return nil
 }
 
-func runGUI(paths host.Paths) error {
+func runGUI(paths host.Paths, fromLogin bool) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	mygo.App.SetName("Banyan")
@@ -123,6 +134,7 @@ func runGUI(paths host.Paths) error {
 			}()
 		}
 		app = ui.New(store, exit, loginSetter(paths.Core))
+		app.SetLoginLaunch(fromLogin)
 		prefs, _ := paths.LoadDesktop()
 		mygo.Theme.SetSource(ui.ThemeSource(prefs.Theme))
 		areas := windowWorkAreas()

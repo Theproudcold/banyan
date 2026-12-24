@@ -88,7 +88,10 @@ func TestFetchWithWorker(t *testing.T) {
 	mesh, server, cfg := newFetchHub(t)
 	cfg.HubURL, cfg.NodeID = server.URL, "fetch-worker"
 	cfg.DataDir, cfg.WorkspaceRoot = t.TempDir(), t.TempDir()
-	node, err := worker.New(cfg)
+	node, err := worker.New(cfg, worker.WithCapabilityProbes(
+		func(context.Context, string, []string, map[string]string) (string, error) { return "test", nil },
+		func(context.Context) protocol.DeviceCapabilities { return protocol.DeviceCapabilities{} },
+	))
 	if err != nil {
 		t.Fatal(err)
 	}

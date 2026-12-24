@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/user"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -176,7 +177,14 @@ func Dial(ctx context.Context, opts DialOptions) (*Client, error) {
 				return err
 			}
 		}
-		raw, err := handshake(ctx, transport, conn, target, opts, callback)
+		hopOpts := opts
+		if i < len(route)-1 {
+			hopOpts.Password, hopOpts.Passphrase, hopOpts.KeyPath = "", "", ""
+			if hopOpts.AuthType != "agent" {
+				hopOpts.AuthType = ""
+			}
+		}
+		raw, err := handshake(ctx, transport, conn, target, hopOpts, callback)
 		if err != nil {
 			return nil, fmt.Errorf("SSH handshake with %s: %w", target.addr, err)
 		}
@@ -365,6 +373,11 @@ func dialRoute(opts DialOptions) ([]endpoint, error) {
 	if userName == "" {
 		if current, err := user.Current(); err == nil {
 			userName = current.Username
+			if runtime.GOOS == "windows" {
+				if _, bare, ok := strings.Cut(userName, "\\"); ok && bare != "" {
+					userName = bare
+				}
+			}
 		}
 	}
 	target, err := newEndpoint(host, port, userName, entry, opts.KeyPath)
@@ -396,7 +409,7 @@ func dialRoute(opts DialOptions) ([]endpoint, error) {
 			if jumpUser == "" {
 				jumpUser = userName
 			}
-			jump, err := newEndpoint(entry.HostName, jumpPort, jumpUser, entry, opts.KeyPath)
+			jump, err := newEndpoint(entry.HostName, jumpPort, jumpUser, entry, "")
 			if err != nil {
 				return err
 			}

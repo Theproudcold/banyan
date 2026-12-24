@@ -150,12 +150,14 @@ func (hub *Hub) claimPairCode(remoteAddr, pin string, request pairRequest) (Clai
 		return ClaimResult{}, http.StatusBadRequest, errPairScope
 	}
 	ip := pairClientIP(remoteAddr)
+	hub.tokensMu.Lock()
+	defer hub.tokensMu.Unlock()
 	hub.mu.Lock()
-	defer hub.mu.Unlock()
 	now := time.Now()
 	pair := &hub.pairing
 	attempt := pair.failures[ip]
 	if now.Before(attempt.lockedUntil) {
+		hub.mu.Unlock()
 		return ClaimResult{}, http.StatusTooManyRequests, errPairLocked
 	}
 	if !attempt.lockedUntil.IsZero() {
@@ -166,65 +168,99 @@ func (hub *Hub) claimPairCode(remoteAddr, pin string, request pairRequest) (Clai
 		if pair.active.Code != "" {
 			pair.clear(now)
 		}
+		hub.mu.Unlock()
 		return ClaimResult{}, http.StatusUnauthorized, errInvalidPair
 	}
 	if subtle.ConstantTimeCompare([]byte(pair.active.Code), []byte(code)) == 1 {
 		if pair.active.Scope == PairScopeWorker && scope == PairScopeAdmin {
+			hub.mu.Unlock()
 			return ClaimResult{}, http.StatusForbidden, errors.New("this pairing code only permits worker access")
 		}
 		result := ClaimResult{HubName: hub.hubName, Version: version.Version}
+		var issued IssuedToken
+		var nextIssued map[string]storedToken
+		var old storedToken
+		var replaced bool
+		var err error
 		if pin != "" {
-			issued, err := hub.pairDeviceLocked(pin, request.WorkerPairRequest)
+			issued, nextIssued, old, replaced, err = hub.preparePairDeviceLocked(pin, request.WorkerPairRequest)
 			if errors.Is(err, errDeviceConflict) {
+				hub.mu.Unlock()
 				return ClaimResult{}, http.StatusConflict, err
 			}
 			if err != nil {
+				hub.mu.Unlock()
 				return ClaimResult{}, http.StatusInternalServerError, errors.New("could not save paired device")
 			}
 			result.Token, result.Scope, result.NodeID = issued.Token, PairScopeWorker, issued.NodeID
 		} else if pair.active.Scope == PairScopeWorker || scope == PairScopeWorker {
 			if nodeID != "" && !validTokenNodeID(nodeID) {
+				hub.mu.Unlock()
 				return ClaimResult{}, http.StatusBadRequest, errors.New("invalid worker node ID")
 			}
 			nodeID = strings.TrimSpace(nodeID)
 			if _, exists := hub.tokens.issued[nodeID]; exists {
+				hub.mu.Unlock()
 				return ClaimResult{}, http.StatusConflict, errDeviceConflict
 			}
 			if _, exists := hub.nodes[nodeID]; exists {
+				hub.mu.Unlock()
 				return ClaimResult{}, http.StatusConflict, errDeviceConflict
 			}
 			if nodeID == "" {
 				for {
 					var random [4]byte
 					if _, err := rand.Read(random[:]); err != nil {
+						hub.mu.Unlock()
 						return ClaimResult{}, http.StatusInternalServerError, errors.New("could not generate worker node ID")
 					}
 					nodeID = "node-" + hex.EncodeToString(random[:])
 					_, configured := hub.tokens.configured[nodeID]
-					_, issued := hub.tokens.issued[nodeID]
+					_, issuedExists := hub.tokens.issued[nodeID]
 					_, known := hub.nodes[nodeID]
-					if !configured && !issued && !known {
+					if !configured && !issuedExists && !known {
 						break
 					}
 				}
 			}
-			issued, err := hub.issueWorkerTokenLocked(nodeID)
+			if previous, ok := hub.tokens.issued[nodeID]; ok && previous.Access != (Access{}) {
+				hub.mu.Unlock()
+				return ClaimResult{}, http.StatusConflict, errConfiguredWorkerToken
+			}
+			issued, nextIssued, old, replaced, err = hub.prepareIssueDeviceLocked(nodeID, Access{})
 			if errors.Is(err, errConfiguredWorkerToken) {
+				hub.mu.Unlock()
 				return ClaimResult{}, http.StatusConflict, err
 			}
 			if err != nil {
+				hub.mu.Unlock()
 				hub.logger.Printf("could not save paired worker token: %v", err)
 				return ClaimResult{}, http.StatusInternalServerError, errors.New("could not save worker token")
 			}
 			result.Token, result.Scope, result.NodeID = issued.Token, PairScopeWorker, issued.NodeID
 		} else {
-			issued, err := hub.issueDeviceLocked("admin-"+requestID(), Access{Scope: PairScopeAdmin})
+			issued, nextIssued, old, replaced, err = hub.prepareIssueDeviceLocked("admin-"+requestID(), Access{Scope: PairScopeAdmin})
 			if err != nil {
+				hub.mu.Unlock()
 				return ClaimResult{}, http.StatusInternalServerError, err
 			}
 			result.Token, result.Scope = issued.Token, PairScopeAdmin
 		}
-		pair.clear(now)
+		hub.mu.Unlock()
+		if err := hub.tokens.writeFile(nextIssued); err != nil {
+			if pin != "" {
+				return ClaimResult{}, http.StatusInternalServerError, errors.New("could not save paired device")
+			}
+			hub.logger.Printf("could not save paired worker token: %v", err)
+			return ClaimResult{}, http.StatusInternalServerError, errors.New("could not save worker token")
+		}
+		hub.mu.Lock()
+		hub.tokens.issued = nextIssued
+		if replaced {
+			hub.closeWorkerWithTokenLocked(issued.NodeID, old.digest)
+		}
+		hub.pairing.clear(now)
+		hub.mu.Unlock()
 		return result, http.StatusOK, nil
 	}
 
@@ -240,7 +276,9 @@ func (hub *Hub) claimPairCode(remoteAddr, pin string, request pairRequest) (Clai
 	if pair.totalFailures == pairGlobalLimit {
 		pair.clear(now)
 	}
-	if !attempt.lockedUntil.IsZero() {
+	locked := !attempt.lockedUntil.IsZero()
+	hub.mu.Unlock()
+	if locked {
 		return ClaimResult{}, http.StatusTooManyRequests, errPairLocked
 	}
 	return ClaimResult{}, http.StatusUnauthorized, errInvalidPair

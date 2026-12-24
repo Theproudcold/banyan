@@ -2,12 +2,16 @@ package secretstore
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -112,6 +116,41 @@ func TestEncryptedFileEnvironmentKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertSecret(t, reopened, "ssh-key", []byte("private value"))
+	raw, err := os.ReadFile(filepath.Join(dir, "ssh_secrets.enc"))
+	if err != nil || !bytes.HasPrefix(raw, []byte(secretHeader)) {
+		t.Fatalf("expected versioned salted KDF header, err=%v", err)
+	}
+
+	// Empty or whitespace-only BANYAN_SECRET_KEY must be rejected.
+	for _, blank := range []string{"", "   "} {
+		t.Setenv("BANYAN_SECRET_KEY", blank)
+		if _, err := NewEncryptedFileStore(t.TempDir()); err == nil || !strings.Contains(err.Error(), "BANYAN_SECRET_KEY") {
+			t.Fatalf("blank key %q accepted: %v", blank, err)
+		}
+	}
+
+	// Legacy unsalted SHA-256 ciphertexts must remain readable.
+	legacyDir := t.TempDir()
+	const legacyPass = "legacy-passphrase"
+	sum := sha256.Sum256([]byte(legacyPass))
+	block, err := aes.NewCipher(sum[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := []byte(`{"legacy":"` + base64.StdEncoding.EncodeToString([]byte("old-secret")) + `"}`)
+	if err := os.WriteFile(filepath.Join(legacyDir, "ssh_secrets.enc"), gcm.Seal(nil, nil, plain, nil), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BANYAN_SECRET_KEY", legacyPass)
+	legacyStore, err := NewEncryptedFileStore(legacyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSecret(t, legacyStore, "legacy", []byte("old-secret"))
 }
 
 func TestRefs(t *testing.T) {

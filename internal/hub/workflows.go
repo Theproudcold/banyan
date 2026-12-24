@@ -24,8 +24,11 @@ import (
 	"banyan/internal/protocol"
 )
 
+const maxWorkflowStages = 32
+
 type workflowStore struct {
 	dir     string
+	pruneMu sync.Mutex
 	mu      sync.RWMutex
 	entries map[string]*workflowState
 	ctx     context.Context
@@ -105,33 +108,43 @@ func (store *workflowStore) save(record protocol.WorkflowRecord) error {
 
 // Prune removes terminal workflows past the age or count limit.
 func (store *workflowStore) Prune(now time.Time, maxAge time.Duration, maxTerminal int) (int, error) {
-	store.mu.Lock()
-	defer store.mu.Unlock()
+	store.pruneMu.Lock()
+	defer store.pruneMu.Unlock()
 
+	store.mu.RLock()
 	var terminal []protocol.WorkflowRecord
 	for _, state := range store.entries {
 		if record := state.snapshot(); record.Terminal() {
 			terminal = append(terminal, record)
 		}
 	}
+	store.mu.RUnlock()
 	slices.SortFunc(terminal, func(a, b protocol.WorkflowRecord) int {
 		if order := workflowRetentionTime(b).Compare(workflowRetentionTime(a)); order != 0 {
 			return order
 		}
 		return strings.Compare(a.WorkflowID, b.WorkflowID)
 	})
-	removed := 0
+	var removedIDs []string
+	var removeErr error
 	for i, record := range terminal {
 		if (maxAge <= 0 || now.Sub(workflowRetentionTime(record)) <= maxAge) && (maxTerminal <= 0 || i < maxTerminal) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(store.dir, record.WorkflowID+".json")); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return removed, fmt.Errorf("remove workflow %s: %w", record.WorkflowID, err)
+			removeErr = fmt.Errorf("remove workflow %s: %w", record.WorkflowID, err)
+			break
 		}
-		delete(store.entries, record.WorkflowID)
-		removed++
+		removedIDs = append(removedIDs, record.WorkflowID)
 	}
-	return removed, nil
+	if len(removedIDs) > 0 {
+		store.mu.Lock()
+		for _, id := range removedIDs {
+			delete(store.entries, id)
+		}
+		store.mu.Unlock()
+	}
+	return len(removedIDs), removeErr
 }
 
 func workflowRetentionTime(record protocol.WorkflowRecord) time.Time {
@@ -177,6 +190,18 @@ func (hub *Hub) updateWorkflow(state *workflowState, change func(*protocol.Workf
 	record := state.record
 	record.Stages = slices.Clone(record.Stages)
 	change(&record)
+	record.Error = logclean.Redact(record.Error)
+	for i := range record.Stages {
+		record.Stages[i].Summary = logclean.Redact(record.Stages[i].Summary)
+		record.Stages[i].Error = logclean.Redact(record.Stages[i].Error)
+		if len(record.Stages[i].ErrorHighlights) > 0 {
+			highlights := slices.Clone(record.Stages[i].ErrorHighlights)
+			for j := range highlights {
+				highlights[j] = logclean.Redact(highlights[j])
+			}
+			record.Stages[i].ErrorHighlights = highlights
+		}
+	}
 	record.UpdatedAt = hub.now().UTC()
 	if err := hub.workflows.save(record); err != nil {
 		hub.logger.Printf("could not persist workflow %s: %v", record.WorkflowID, err)
@@ -229,6 +254,9 @@ func validateWorkflowRequest(req protocol.WorkflowRequest) error {
 	if strings.TrimSpace(req.RepoPath) == "" || len(req.Stages) == 0 {
 		return errors.New("workflow requires repo_path and at least one stage")
 	}
+	if len(req.Stages) > maxWorkflowStages {
+		return fmt.Errorf("workflow supports at most %d stages", maxWorkflowStages)
+	}
 	return nil
 }
 
@@ -266,22 +294,30 @@ func (hub *Hub) submitWorkflow(req protocol.WorkflowRequest, session sessionInpu
 
 func (hub *Hub) startWorkflow(record protocol.WorkflowRecord, req protocol.WorkflowRequest, inputs []protocol.RemoteAgentRequest, session sessionInput) (int, error) {
 	store := hub.workflows
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	if store.ctx.Err() != nil {
+	store.mu.RLock()
+	closing := store.ctx.Err() != nil
+	store.mu.RUnlock()
+	if closing {
 		return http.StatusServiceUnavailable, errors.New("hub is closing")
 	}
 	if err := store.save(record); err != nil {
 		return http.StatusInternalServerError, err
 	}
+	store.mu.Lock()
+	if store.ctx.Err() != nil {
+		store.mu.Unlock()
+		_ = os.Remove(filepath.Join(store.dir, record.WorkflowID+".json"))
+		return http.StatusServiceUnavailable, errors.New("hub is closing")
+	}
 	ctx, cancel := context.WithCancel(store.ctx)
 	state := &workflowState{record: record, cancel: cancel, done: make(chan struct{})}
 	store.entries[record.WorkflowID] = state
-	hub.publishWorkflow(record)
 	store.runs.Go(func() {
 		defer cancel()
 		hub.runWorkflow(ctx, state, req, record.Stages, inputs, session)
 	})
+	store.mu.Unlock()
+	hub.publishWorkflow(record)
 	return http.StatusAccepted, nil
 }
 
@@ -417,9 +453,12 @@ func (hub *Hub) runWorkflow(ctx context.Context, state *workflowState, req proto
 					break
 				}
 				if stage.JobID != "" {
+					if stage.Status == protocol.Failed && stage.Branch == "" && stage.DiffPatch == "" && stage.DiffArtifactID == "" {
+						continue
+					}
 					if len(history) > 0 {
 						prev := history[len(history)-1]
-						if prev.NodeID != stage.NodeID || prev.Branch == "" {
+						if (prev.NodeID != stage.NodeID || prev.Branch == "") && stage.Branch != "" {
 							history = history[:0]
 						}
 					}
@@ -665,27 +704,25 @@ func (hub *Hub) workflowDiff(ctx context.Context, stage protocol.WorkflowStageRe
 }
 
 func (hub *Hub) relayDiff(ctx context.Context, repoPath string, base *protocol.SyncPayload, history []protocol.WorkflowStageResult) ([]byte, error) {
-	last := len(history) - 1
-	patch, err := hub.workflowDiff(ctx, history[last])
-	if err != nil || len(patch) == 0 || last == 0 {
-		return patch, err
-	}
-	// Jobs continuing a local branch report incremental diffs. Rebuild the
-	// patch against the workflow's original HEAD before changing nodes.
+	// Jobs continuing a local branch report incremental diffs. Collect every
+	// non-empty patch across history so a no-op review stage never drops prior work.
 	var patches [][]byte
-	for _, stage := range history[:last] {
-		earlier, err := hub.workflowDiff(ctx, stage)
+	for _, stage := range history {
+		patch, err := hub.workflowDiff(ctx, stage)
 		if err != nil {
 			return nil, err
 		}
-		if len(earlier) != 0 {
-			patches = append(patches, earlier)
+		if len(patch) != 0 {
+			patches = append(patches, patch)
 		}
 	}
 	if len(patches) == 0 {
-		return patch, nil
+		return nil, nil
 	}
-	return gitsync.CombineDiffs(ctx, repoPath, base.HEAD, append(patches, patch))
+	if len(patches) == 1 {
+		return patches[0], nil
+	}
+	return gitsync.CombineDiffs(ctx, repoPath, base.HEAD, patches)
 }
 
 func workflowHandoff(stage protocol.WorkflowStageResult) string {

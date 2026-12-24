@@ -268,15 +268,22 @@ func (s *AppStore) SaveOffload(offload config.OffloadConfig) {
 		if err := offload.Validate(); err != nil {
 			return err
 		}
+		snap := s.Snapshot()
+		save := func(core config.Config) error {
+			if snap.Runtime.HubRunning && !snap.Runtime.ExternalHub && !snap.LastSuccess.IsZero() {
+				core.GlobalPaused = snap.Paused
+			}
+			return s.paths.SaveCore(core)
+		}
 		if s.runtime != nil {
-			if err := s.runtime.UpdateOffload(offload, s.paths.SaveCore); err != nil {
+			if err := s.runtime.UpdateOffload(offload, save); err != nil {
 				return err
 			}
 			s.core = s.runtime.Config()
 		} else {
 			core := s.core
 			core.Offload = offload
-			if err := s.paths.SaveCore(core); err != nil {
+			if err := save(core); err != nil {
 				return err
 			}
 			s.core = core

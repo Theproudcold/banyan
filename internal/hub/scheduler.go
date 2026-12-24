@@ -11,19 +11,17 @@ import (
 
 // SelectNode applies placement constraints before comparing load.
 func SelectNode(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector) (protocol.NodeInfo, error) {
-	return selectNode(nodes, selector, requiresGUI(nodes, selector))
+	return selectNode(nodes, selector, false)
 }
 
-func requiresGUI(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector) bool {
-	if protocol.RequiresGUI(selector.RequireCaps) {
+func nodeRequiresGUI(node protocol.NodeInfo, selector protocol.ScheduleSelector, explicit bool) bool {
+	if explicit || protocol.RequiresGUI(selector.RequireCaps) {
 		return true
 	}
 	if selector.RequirePlugin != "" {
-		for _, node := range nodes {
-			for _, plugin := range node.Plugins {
-				if plugin.Name == selector.RequirePlugin && (plugin.GUIExclusive || protocol.RequiresGUI(plugin.Capabilities)) {
-					return true
-				}
+		for _, plugin := range node.Plugins {
+			if plugin.Name == selector.RequirePlugin && (plugin.GUIExclusive || protocol.RequiresGUI(plugin.Capabilities)) {
+				return true
 			}
 		}
 	}
@@ -31,7 +29,27 @@ func requiresGUI(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector) 
 }
 
 func selectNode(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector, gui bool) (protocol.NodeInfo, error) {
-	nodes = deviceLoad(nodes, gui)
+	return selectNodeWithGUI(nodes, selector, gui, true)
+}
+
+func selectNodeWithGUI(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector, gui, checkPluginGUI bool) (protocol.NodeInfo, error) {
+	baseGUI := gui || protocol.RequiresGUI(selector.RequireCaps)
+	nodeGUI := func(n protocol.NodeInfo) bool {
+		if !checkPluginGUI {
+			return baseGUI
+		}
+		return nodeRequiresGUI(n, selector, baseGUI)
+	}
+	anyGUI := baseGUI
+	if !anyGUI && checkPluginGUI && selector.RequirePlugin != "" {
+		for _, node := range nodes {
+			if nodeGUI(node) {
+				anyGUI = true
+				break
+			}
+		}
+	}
+	nodes = deviceLoad(nodes, anyGUI)
 	switch selector.Strategy {
 	case "", protocol.Auto, protocol.LeastLoaded, protocol.PreferNonWorkstation:
 	default:
@@ -51,11 +69,11 @@ func selectNode(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector, g
 		if len(matches) != 1 {
 			return protocol.NodeInfo{}, fmt.Errorf("target node %q is missing or ambiguous", target)
 		}
-		if reason := ineligible(matches[0], selector, gui); reason != "" {
+		if reason := ineligible(matches[0], selector, nodeGUI(matches[0])); reason != "" {
 			var alternatives []string
 			if len(selector.RequireTools) > 0 {
 				for _, n := range nodes {
-					if n.NodeID != matches[0].NodeID && ineligible(n, selector, gui) == "" {
+					if n.NodeID != matches[0].NodeID && ineligible(n, selector, nodeGUI(n)) == "" {
 						alternatives = append(alternatives, n.NodeID)
 					}
 				}
@@ -72,7 +90,7 @@ func selectNode(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector, g
 	var rejected []string
 	hasRunner := false
 	for _, node := range nodes {
-		if reason := ineligible(node, selector, gui); reason != "" {
+		if reason := ineligible(node, selector, nodeGUI(node)); reason != "" {
 			rejected = append(rejected, node.NodeID+": "+reason)
 			continue
 		}
@@ -81,6 +99,7 @@ func selectNode(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector, g
 	}
 	var best protocol.NodeInfo
 	var bestScore float64
+	var bestGUI bool
 	found := false
 	for _, node := range eligible {
 		var penalty float64
@@ -98,26 +117,27 @@ func selectNode(nodes []protocol.NodeInfo, selector protocol.ScheduleSelector, g
 				penalty = 100
 			}
 		}
+		candidateGUI := nodeGUI(node)
 		score := loadScore(node.Metrics) + penalty
 		if selector.Strategy != protocol.LeastLoaded {
-			score += networkPenalty(node, selector, gui)
+			score += networkPenalty(node, selector, candidateGUI)
 		}
 		// Rank idle GUI runners first even when their general-purpose load is high.
-		if found && gui && node.Metrics.GUIBusy != best.Metrics.GUIBusy {
+		if found && candidateGUI && bestGUI && node.Metrics.GUIBusy != best.Metrics.GUIBusy {
 			if !node.Metrics.GUIBusy {
-				best, bestScore = node, score
+				best, bestScore, bestGUI = node, score, candidateGUI
 			}
 			continue
 		}
 		if !found || score < bestScore || (score == bestScore && node.NodeID < best.NodeID) {
-			best, bestScore, found = node, score, true
+			best, bestScore, bestGUI, found = node, score, candidateGUI, true
 		}
 	}
 	if found {
 		return best, nil
 	}
 	message := "no eligible node"
-	if gui {
+	if anyGUI {
 		message = "no eligible GUI node. GUI jobs require an unprotected runner or server with an interactive desktop"
 	}
 	if len(rejected) != 0 {

@@ -42,13 +42,36 @@ func configureTransferRoots(workspace string, allowed []string) (string, []trans
 		}
 		resolved, err := filepath.EvalSymlinks(declared)
 		if errors.Is(err, fs.ErrNotExist) {
-			resolved = declared
+			resolved = resolveMissingSymlinkParent(declared)
 		} else if err != nil {
 			return "", nil, fmt.Errorf("allowed_transfer_roots: %w", err)
 		}
 		roots = append(roots, transferRoot{declared: declared, resolved: resolved})
 	}
 	return workspace, roots, nil
+}
+
+func resolveMissingSymlinkParent(target string) string {
+	var tail []string
+	cur := target
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return target
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return target
+		}
+	}
 }
 
 func (worker *Worker) transferFiles(ctx context.Context, request protocol.JobRequest, result *protocol.JobResult) error {

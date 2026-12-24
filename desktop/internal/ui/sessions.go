@@ -179,7 +179,7 @@ func (a *App) sessionDetail(c *native.Context, snap state.AppSnapshot) {
 		native.Row(c).Gap(theme.Space2).Wrap().AlignItems(native.Center).Children(func() {
 			subheading(c, sessionTitle(session.SessionSummary)).Grow(1).MinWidth(0)
 			statusPill(c, label, colors)
-			if slices.ContainsFunc(session.Jobs, canStopCall) &&
+			if slices.ContainsFunc(session.Jobs, canStopCall) && canManageCluster(snap) &&
 				danger(c, "停止会话", snap.Busy || snap.Connection != state.Connected) {
 				a.confirm("停止会话", "将取消会话中仍在进行的调用。", "停止会话", func() { a.store.CancelSession(session.SessionID) })
 			}
@@ -475,7 +475,7 @@ func (a *App) sessionExecution(c *native.Context, snap state.AppSnapshot, jobs [
 				native.Column(c.Key("call-detail")).Gap(theme.Space2).FillWidth().MinWidth(0).
 					Padding(0, 0, theme.Space2, theme.Space3).Children(func() {
 					a.jobSummary(c, job)
-					if canStopCall(job) && danger(c, "取消调用", snap.Busy || snap.Connection != state.Connected) {
+					if canStopCall(job) && canCancelJob(snap, job.NodeID) && danger(c, "取消调用", snap.Busy || snap.Connection != state.Connected) {
 						a.confirm("取消调用", "将向执行设备发送取消请求。", "取消调用", func() { a.store.CancelJob(job.JobID) })
 					}
 					if job.Terminal() && job.ArtifactID != "" {

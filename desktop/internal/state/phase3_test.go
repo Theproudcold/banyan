@@ -418,3 +418,28 @@ func TestMCPRefreshBatchUpdateAndUninstall(t *testing.T) {
 		t.Fatalf("protected path changed client state: %+v", entry)
 	}
 }
+
+func TestDiagnosticLogBoundsAndFiltersSecrets(t *testing.T) {
+	var logs diagnosticLog
+	tooShort := "12345"
+	tooLong := strings.Repeat("L", maxDiagnosticSecretLen+10)
+	logs.remember(tooShort, "  abc  ", tooLong)
+	if len(logs.rawOrder) != 0 || len(logs.secrets) != 0 {
+		t.Fatalf("short or oversized values were stored: order=%d secrets=%d", len(logs.rawOrder), len(logs.secrets))
+	}
+	if got := logs.redact("keep " + tooShort + " and " + tooLong[:10]); !strings.Contains(got, tooShort) {
+		t.Fatalf("short value should not be redacted: %q", got)
+	}
+	first := "secret-value-000"
+	logs.remember(first)
+	for i := 1; i <= maxDiagnosticSecrets; i++ {
+		logs.remember(fmt.Sprintf("secret-value-%03d", i))
+	}
+	if len(logs.rawOrder) != maxDiagnosticSecrets {
+		t.Fatalf("rawOrder length = %d, want %d", len(logs.rawOrder), maxDiagnosticSecrets)
+	}
+	newest := fmt.Sprintf("secret-value-%03d", maxDiagnosticSecrets)
+	if got := logs.redact(first + " " + newest); !strings.Contains(got, first) || strings.Contains(got, newest) {
+		t.Fatalf("expected FIFO eviction of oldest secret: %q", got)
+	}
+}

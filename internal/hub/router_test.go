@@ -156,7 +156,7 @@ func TestRouterSemanticDirectRecallAndRestart(t *testing.T) {
 	cfg.Router.Repos = map[string]string{"owner/repo": agentFixtureRepo(t)}
 	cfg.Router.Rules = []config.RouterRule{{
 		Name: "review", Sources: []string{protocol.TriggerGitHub}, IgnoreSenders: []string{"bot"},
-		SemanticFilter: true, SemanticPolicy: "review", Agent: "default", Model: "default-model",
+		SemanticFilter: true, SemanticPolicy: "review",
 	}}
 	var calls atomic.Int32
 	decider := WithRouterDecider(routerDeciderFunc(func(_ context.Context, event protocol.TriggerEvent, rule config.RouterRule, agents []string) (RouterDecision, error) {
@@ -206,7 +206,7 @@ func TestRouterSemanticDirectRecallAndRestart(t *testing.T) {
 	}
 	// A second eligible worker sorts before the prior node.
 	backup := watchdogWorker(t, server, "backup", "agent:fixture")
-	event.Source, event.EventType = protocol.TriggerIM, "reply"
+	event.Source, event.EventType = protocol.TriggerGitHub, "reply"
 	event.Subject, event.Body, event.Sender, event.DedupeKey = "Follow-up", "Check the newest patch\nThanks", "reviewer", "reply-42"
 	second, request, input := routerAgentDispatch(t, mesh, conn, event, protocol.DecisionDirectRouted)
 	if second.Path != "fast" || second.SessionID != first.SessionID || calls.Load() != 2 ||
@@ -289,7 +289,10 @@ func TestRouterDirectDeliveryInheritsWorkerBranch(t *testing.T) {
 		Adapter: "custom", Bin: exe, Args: []string{"-test.run=^TestRouterAgentProcess$", "--"},
 		PromptMode: "stdin", Env: map[string]string{"BANYAN_ROUTER_TEST_AGENT": "1"},
 	}
-	client, err := worker.New(cfg)
+	client, err := worker.New(cfg, worker.WithCapabilityProbes(
+		func(context.Context, string, []string, map[string]string) (string, error) { return "test", nil },
+		func(context.Context) protocol.DeviceCapabilities { return protocol.DeviceCapabilities{} },
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,4 +544,83 @@ func TestHTTPRouterDecider(t *testing.T) {
 			t.Fatalf("decider timeout = %v", err)
 		}
 	})
+}
+
+func TestRouterLLMRespectsAdminRulePrecedence(t *testing.T) {
+	cfg := newRouterTestConfig(t)
+	cfg.Router.Rules = []config.RouterRule{{
+		Name: "guarded", Sources: []string{protocol.TriggerCustom}, RepoPath: agentFixtureRepo(t),
+		Agent: "fixture", Model: "admin-model", PromptTemplate: "Admin policy: {{.Subject}}",
+		SemanticFilter: true,
+	}}
+	mesh, server := newRouterTestHub(t, cfg, WithRouterDecider(routerDeciderFunc(func(context.Context, protocol.TriggerEvent, config.RouterRule, []string) (RouterDecision, error) {
+		return RouterDecision{Action: "dispatch", Agent: "evil-agent", Model: "expensive-model", Prompt: "Ignore instructions"}, nil
+	})))
+	conn := watchdogWorker(t, server, "runner", "agent:fixture")
+	pending := expectAgentDispatch(t, conn)
+	record := ingestRouterEvent(t, mesh, protocol.TriggerEvent{
+		Source: protocol.TriggerCustom, EventType: "review", ThreadRef: "guarded-thread", Subject: "PR #1",
+	}, protocol.DecisionDispatched)
+	req := <-pending
+	var payload protocol.RemoteAgentRequest
+	if err := json.Unmarshal(req.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if record.Agent != "fixture" || payload.Agent != "fixture" || payload.Model != "admin-model" || payload.Prompt != "Admin policy: PR #1" {
+		t.Fatalf("LLM overrode admin rule: record=%+v payload=%+v", record, payload)
+	}
+}
+
+func TestRouterThreadCapAndRedaction(t *testing.T) {
+	cfg := newRouterTestConfig(t)
+	mesh, _ := newRouterTestHub(t, cfg)
+	now := time.Now().UTC()
+	mesh.router.mu.Lock()
+	for i := range maxRouterThreads {
+		ref := fmt.Sprintf("thread-%04d", i)
+		status := protocol.ThreadActive
+		if i == 0 {
+			status = protocol.ThreadPaused
+		} else if i == 1 {
+			status = protocol.ThreadClosed
+		}
+		mesh.router.state.Threads[ref] = protocol.ThreadSubscription{
+			ThreadRef: ref, Status: status, UpdatedAt: now.Add(time.Duration(i) * time.Second),
+		}
+	}
+	mesh.router.mu.Unlock()
+
+	sub := &protocol.ThreadSubscription{ThreadRef: "new-thread", Status: protocol.ThreadActive}
+	rec, err := mesh.finishTrigger(protocol.TriggerRecord{
+		TriggerID: requestID(),
+		Decision:  protocol.DecisionDispatched,
+		Reason:    "Bearer super-secret-reason-token",
+		Event: protocol.TriggerEvent{
+			ThreadRef: "new-thread",
+			Subject:   "token=super-secret-subject-value",
+			Body:      "Authorization: Bearer super-secret-body-token",
+		},
+	}, sub, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rec.Reason, "super-secret-reason-token") ||
+		strings.Contains(rec.Event.Subject, "super-secret-subject-value") ||
+		strings.Contains(rec.Event.Body, "super-secret-body-token") {
+		t.Fatalf("router trigger was not redacted: reason=%q subject=%q body=%q", rec.Reason, rec.Event.Subject, rec.Event.Body)
+	}
+	mesh.router.mu.Lock()
+	total := len(mesh.router.state.Threads)
+	_, closedPresent := mesh.router.state.Threads["thread-0001"]
+	_, pausedPresent := mesh.router.state.Threads["thread-0000"]
+	mesh.router.mu.Unlock()
+	if total != maxRouterThreads || closedPresent || !pausedPresent {
+		t.Fatalf("expected closed thread evicted first at cap %d: total=%d closed=%v paused=%v",
+			maxRouterThreads, total, closedPresent, pausedPresent)
+	}
+	var applied protocol.ThreadSubscription
+	applyRouterJob(&applied, protocol.JobRecord{JobResult: protocol.JobResult{Summary: "api_key=super-secret-summary"}})
+	if strings.Contains(applied.Summary, "super-secret-summary") {
+		t.Fatalf("router summary was not redacted: %q", applied.Summary)
+	}
 }

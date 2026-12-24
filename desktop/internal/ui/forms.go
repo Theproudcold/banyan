@@ -9,6 +9,7 @@ import (
 
 	"banyan/desktop/internal/state"
 	"banyan/desktop/internal/theme"
+	"banyan/internal/hub"
 	"github.com/egoist/mygo"
 	native "github.com/egoist/mygo/ui"
 )
@@ -39,6 +40,18 @@ func selectValue(c *native.Context, title, current string, choices []choice, dis
 
 func acceptingTasks(node state.Node) bool {
 	return node.Online && !node.Paused && !node.Draining && (node.MaxConcurrentJobs <= 0 || node.Metrics.ActiveJobs < node.MaxConcurrentJobs)
+}
+
+func canDispatch(snap state.AppSnapshot) bool {
+	return !snap.GlobalDrain && !snap.Paused && snap.Access.Scope != "viewer"
+}
+
+func canManageCluster(snap state.AppSnapshot) bool {
+	return snap.Access.Scope == "" || snap.Access.Scope == hub.PairScopeAdmin
+}
+
+func canCancelJob(snap state.AppSnapshot, nodeID string) bool {
+	return snap.Access.Scope != "viewer" && (snap.Access.Scope != "operator" || snap.Access.Target == "*" || snap.Access.Target == nodeID)
 }
 
 func canDispatchTo(snap state.AppSnapshot, id string) bool {

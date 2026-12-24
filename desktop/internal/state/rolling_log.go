@@ -15,7 +15,22 @@ import (
 // keep a log file open across writes, so the desktop updater can move it.
 func RuntimeLogger(configPath string) *log.Logger {
 	sink := &rollingLog{path: filepath.Join(filepath.Dir(configPath), "logs", "runtime.log"), limit: 2 << 20}
-	return log.New(io.MultiWriter(os.Stderr, sink), "Banyan: ", log.LstdFlags)
+	return log.New(runtimeLogWriter{primary: sink, mirror: os.Stderr}, "Banyan: ", log.LstdFlags)
+}
+
+// Always persist to the rolling log even when stderr is unavailable (such as
+// Windows GUI builds without an attached console handle).
+type runtimeLogWriter struct {
+	primary io.Writer
+	mirror  io.Writer
+}
+
+func (w runtimeLogWriter) Write(p []byte) (int, error) {
+	n, err := w.primary.Write(p)
+	if w.mirror != nil {
+		_, _ = w.mirror.Write(p)
+	}
+	return n, err
 }
 
 type rollingLog struct {

@@ -50,3 +50,70 @@ func TestRegionRaceReturnsFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDialWithFallbackStaggersAndCancelsLoser(t *testing.T) {
+	regions := []config.BridgeRegion{{Name: "r1", Addr: "relay-1"}}
+
+	t.Run("staggered relay beats slow direct", func(t *testing.T) {
+		relayConn, relayPeer := net.Pipe()
+		defer relayConn.Close()
+		defer relayPeer.Close()
+		directCancelled := make(chan struct{})
+		start := time.Now()
+		got, err := dialWithFallback(t.Context(), regions, func(ctx context.Context, addr string) (net.Conn, error) {
+			if addr == "" {
+				<-ctx.Done()
+				close(directCancelled)
+				return nil, ctx.Err()
+			}
+			return relayConn, nil
+		})
+		if err != nil || got != relayConn {
+			t.Fatalf("got (%v, %v), want relay conn", got, err)
+		}
+		if elapsed := time.Since(start); elapsed < 200*time.Millisecond || elapsed > 1200*time.Millisecond {
+			t.Fatalf("expected staggered relay win around 250ms, got %v", elapsed)
+		}
+		select {
+		case <-directCancelled:
+		case <-time.After(time.Second):
+			t.Fatal("losing direct dial was not cancelled")
+		}
+	})
+
+	t.Run("fast direct skips relay", func(t *testing.T) {
+		directConn, directPeer := net.Pipe()
+		defer directConn.Close()
+		defer directPeer.Close()
+		relayCalled := false
+		got, err := dialWithFallback(t.Context(), regions, func(_ context.Context, addr string) (net.Conn, error) {
+			if addr != "" {
+				relayCalled = true
+				return nil, errors.New("should not dial relay")
+			}
+			return directConn, nil
+		})
+		if err != nil || got != directConn || relayCalled {
+			t.Fatalf("got (%v, %v), relayCalled=%v", got, err, relayCalled)
+		}
+	})
+
+	t.Run("early direct failure triggers relay immediately", func(t *testing.T) {
+		relayConn, relayPeer := net.Pipe()
+		defer relayConn.Close()
+		defer relayPeer.Close()
+		start := time.Now()
+		got, err := dialWithFallback(t.Context(), regions, func(_ context.Context, addr string) (net.Conn, error) {
+			if addr == "" {
+				return nil, errors.New("connection refused")
+			}
+			return relayConn, nil
+		})
+		if err != nil || got != relayConn {
+			t.Fatalf("got (%v, %v)", got, err)
+		}
+		if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+			t.Fatalf("expected immediate relay fallback, took %v", elapsed)
+		}
+	})
+}

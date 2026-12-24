@@ -22,6 +22,7 @@ import (
 	"banyan/internal/atomicfile"
 	"banyan/internal/config"
 	"banyan/internal/gitsync"
+	"banyan/internal/logclean"
 	"banyan/internal/protocol"
 )
 
@@ -30,6 +31,7 @@ const (
 	routerDedupeLimit  = 512
 	routerSummaryLimit = 2000
 	routerTextLimit    = 16 << 10
+	maxRouterThreads   = 500
 )
 
 type routerState struct {
@@ -40,8 +42,11 @@ type routerState struct {
 }
 
 type residentRouter struct {
+	persistMu sync.Mutex
 	mu        sync.Mutex
 	state     routerState
+	dirty     bool
+	persistCh chan struct{}
 	path      string
 	keys      map[string]struct{}
 	pending   map[string]struct{}      // in-flight dedupe keys
@@ -119,8 +124,9 @@ func compileRouterRule(spec config.RouterRule) (compiledRouterRule, error) {
 func openRouter(dataDir string, cfg config.RouterConfig) (*residentRouter, error) {
 	router := &residentRouter{
 		enabled: routerEnabled(cfg.Enabled), repos: maps.Clone(cfg.Repos),
-		path: filepath.Join(dataDir, "router", "threads.json"),
-		keys: make(map[string]struct{}), pending: make(map[string]struct{}), busy: make(map[string]chan struct{}),
+		persistCh: make(chan struct{}, 1),
+		path:      filepath.Join(dataDir, "router", "threads.json"),
+		keys:      make(map[string]struct{}), pending: make(map[string]struct{}), busy: make(map[string]chan struct{}),
 	}
 	names := make(map[string]bool)
 	for i, spec := range cfg.Rules {
@@ -172,20 +178,51 @@ func openRouter(dataDir string, cfg config.RouterConfig) (*residentRouter, error
 		}
 	}
 	router.ctx, router.cancel = context.WithCancel(context.Background())
+	router.runs.Go(router.persistLoop)
 	return router, nil
 }
 
-// Router methods release mu before calling Hub methods. Terminal job handling
-// can acquire mu while holding Hub.mu.
-func (router *residentRouter) saveLocked() error {
+// Lock hierarchy: hub.mu -> router.mu, and router.persistMu -> router.mu.
+// Disk writes always execute under persistMu with router.mu released.
+func (router *residentRouter) persist() error {
+	router.persistMu.Lock()
+	defer router.persistMu.Unlock()
+	router.mu.Lock()
+	if !router.dirty {
+		router.mu.Unlock()
+		return nil
+	}
 	raw, err := json.Marshal(router.state)
 	if err != nil {
+		router.mu.Unlock()
 		return err
 	}
+	router.dirty = false
+	router.mu.Unlock()
 	if err := os.MkdirAll(filepath.Dir(router.path), 0o700); err != nil {
+		router.mu.Lock()
+		router.dirty = true
+		router.mu.Unlock()
 		return err
 	}
-	return atomicfile.WritePrivate(router.path, append(raw, '\n'))
+	if err := atomicfile.WritePrivate(router.path, append(raw, '\n')); err != nil {
+		router.mu.Lock()
+		router.dirty = true
+		router.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+func (router *residentRouter) persistLoop() {
+	for {
+		select {
+		case <-router.ctx.Done():
+			return
+		case <-router.persistCh:
+			_ = router.persist()
+		}
+	}
 }
 
 func (router *residentRouter) close() {
@@ -193,6 +230,7 @@ func (router *residentRouter) close() {
 	router.cancel()
 	router.mu.Unlock()
 	router.runs.Wait()
+	_ = router.persist()
 	if decider, ok := router.decider.(*httpRouterDecider); ok {
 		decider.client.CloseIdleConnections()
 	}
@@ -380,6 +418,10 @@ func (hub *Hub) IngestTrigger(ctx context.Context, event protocol.TriggerEvent) 
 		if sub.Status == protocol.ThreadPaused || sub.Status == protocol.ThreadClosed {
 			return finish(protocol.DecisionPaused, "thread is paused/closed", nil, nil)
 		}
+		if !event.BypassFilter && ((sub.Source != "" && sub.Source != event.Source) ||
+			(bound.Name != "" && len(bound.Sources) > 0 && !slices.Contains(bound.Sources, event.Source))) {
+			return finish(protocol.DecisionDroppedFast, "thread source mismatch", nil, nil)
+		}
 		if reason := bound.noise(event, sub, hub.now()); reason != "" {
 			return finish(protocol.DecisionDroppedFast, reason, nil, nil)
 		}
@@ -413,10 +455,12 @@ func (hub *Hub) IngestTrigger(ctx context.Context, event protocol.TriggerEvent) 
 	}
 	record.Rule = rule.Name
 	decision := RouterDecision{}
+	var availableAgents []string
 	if rule.SemanticFilter && router.decider != nil {
 		record.Path = "slow"
+		availableAgents = hub.routerAgents(rule.Selector)
 		filterCtx, stop := context.WithTimeout(ctx, router.timeout)
-		decision, err = router.decider.Decide(filterCtx, event, rule.RouterRule, hub.routerAgents(rule.Selector))
+		decision, err = router.decider.Decide(filterCtx, event, rule.RouterRule, availableAgents)
 		if err == nil {
 			err = filterCtx.Err()
 		}
@@ -441,13 +485,22 @@ func (hub *Hub) IngestTrigger(ctx context.Context, event protocol.TriggerEvent) 
 	}
 	if !exists {
 		sub = protocol.ThreadSubscription{
-			ThreadRef: event.ThreadRef, Status: protocol.ThreadActive, SessionID: "th-" + id[:16],
+			ThreadRef: event.ThreadRef, Source: event.Source, Status: protocol.ThreadActive, SessionID: "th-" + id[:16],
 			CreatedAt: record.ReceivedAt,
 		}
 	}
+	sub.Source = cmp.Or(sub.Source, event.Source)
 	sub.Rule, sub.Repo, sub.RepoPath = rule.Name, event.Repo, repoPath
-	sub.Agent = cmp.Or(event.Agent, decision.Agent, rule.Agent)
-	sub.Model = cmp.Or(event.Model, decision.Model, rule.Model)
+	validAgent := ""
+	if rule.Agent == "" && slices.Contains(availableAgents, decision.Agent) {
+		validAgent = decision.Agent
+	}
+	validModel := ""
+	if rule.Model == "" && validRouterModel(decision.Model) {
+		validModel = decision.Model
+	}
+	sub.Agent = cmp.Or(event.Agent, rule.Agent, validAgent)
+	sub.Model = cmp.Or(event.Model, rule.Model, validModel)
 	sub.Sandbox = cmp.Or(event.Sandbox, rule.Sandbox)
 	record.SessionID = sub.SessionID
 	if rule.WorkflowMode != "" && len(rule.Stages) > 0 {
@@ -497,18 +550,30 @@ func directRouterPrompt(event protocol.TriggerEvent, sub protocol.ThreadSubscrip
 	return prompt
 }
 
+func validRouterModel(model string) bool {
+	if model == "" || len(model) > 128 || strings.HasPrefix(model, "-") {
+		return false
+	}
+	for _, r := range model {
+		if unicode.IsSpace(r) || !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func routerPrompt(event protocol.TriggerEvent, rule compiledRouterRule, override string) (string, error) {
+	if rule.prompt != nil {
+		var out strings.Builder
+		if err := rule.prompt.Execute(&out, event); err != nil {
+			return "", fmt.Errorf("render router prompt: %w", err)
+		}
+		return cmp.Or(cleanTriggerText(out.String(), routerTextLimit), triggerPrompt(event)), nil
+	}
 	if override = cleanTriggerText(override, routerTextLimit); override != "" {
 		return override, nil
 	}
-	if rule.prompt == nil {
-		return triggerPrompt(event), nil
-	}
-	var out strings.Builder
-	if err := rule.prompt.Execute(&out, event); err != nil {
-		return "", fmt.Errorf("render router prompt: %w", err)
-	}
-	return cmp.Or(cleanTriggerText(out.String(), routerTextLimit), triggerPrompt(event)), nil
+	return triggerPrompt(event), nil
 }
 
 func routerSession(sub protocol.ThreadSubscription, title string) sessionInput {
@@ -534,7 +599,7 @@ func (hub *Hub) routerAgents(selector protocol.ScheduleSelector) []string {
 	agents := make([]string, 0, len(names))
 	for _, name := range slices.Sorted(maps.Keys(names)) {
 		withAgent := agentSelector(name, selector)
-		if _, err := selectNode(nodes, withAgent, requiresGUI(nodes, withAgent)); err == nil {
+		if _, err := selectNode(nodes, withAgent, false); err == nil {
 			agents = append(agents, name)
 		}
 	}
@@ -604,10 +669,16 @@ func (hub *Hub) dispatchRouterAgent(ctx context.Context, sub protocol.ThreadSubs
 }
 
 func (hub *Hub) finishTrigger(record protocol.TriggerRecord, sub *protocol.ThreadSubscription, key string, routeErr error) (protocol.TriggerRecord, error) {
+	// Redact stored event and reason fields after matching and prompting finish.
+	record.Reason = protocol.CleanSessionText(logclean.Redact(record.Reason), 512)
+	record.Event.Subject = cleanTriggerText(logclean.Redact(record.Event.Subject), 512)
+	record.Event.Body = cleanTriggerText(logclean.Redact(record.Event.Body), routerTextLimit)
 	router := hub.router
 	router.mu.Lock()
 	record.ProcessedAt = hub.now().UTC()
+	keepRef := ""
 	if sub != nil {
+		keepRef = sub.ThreadRef
 		current := router.state.Threads[sub.ThreadRef]
 		hub.refreshRouterJob(&current)
 		sub.Summary = cmp.Or(current.Summary, sub.Summary)
@@ -616,6 +687,7 @@ func (hub *Hub) finishTrigger(record protocol.TriggerRecord, sub *protocol.Threa
 		hub.refreshRouterJob(sub)
 		router.state.Threads[sub.ThreadRef] = *sub
 	}
+	router.evictThreadsLocked(keepRef)
 	if key != "" {
 		if len(router.state.Keys) == routerDedupeLimit {
 			delete(router.keys, router.state.Keys[0])
@@ -646,8 +718,9 @@ func (hub *Hub) finishTrigger(record protocol.TriggerRecord, sub *protocol.Threa
 	case protocol.DecisionError:
 		stats.Errors++
 	}
-	saveErr := router.saveLocked()
+	router.dirty = true
 	router.mu.Unlock()
+	saveErr := router.persist()
 
 	hub.mu.Lock()
 	hub.publishEventLocked(protocol.ClusterEvent{
@@ -671,12 +744,40 @@ func (hub *Hub) finishTrigger(record protocol.TriggerRecord, sub *protocol.Threa
 	return record, routeErr
 }
 
+func (router *residentRouter) evictThreadsLocked(keepRef string) {
+	for len(router.state.Threads) > maxRouterThreads {
+		var victim string
+		var victimRank int
+		var victimTime time.Time
+		for ref, sub := range router.state.Threads {
+			if ref == keepRef {
+				continue
+			}
+			rank := 2
+			switch sub.Status {
+			case protocol.ThreadClosed:
+				rank = 0
+			case protocol.ThreadPaused:
+				rank = 1
+			}
+			if victim == "" || rank < victimRank ||
+				(rank == victimRank && (sub.UpdatedAt.Before(victimTime) || (sub.UpdatedAt.Equal(victimTime) && ref < victim))) {
+				victim, victimRank, victimTime = ref, rank, sub.UpdatedAt
+			}
+		}
+		if victim == "" {
+			return
+		}
+		delete(router.state.Threads, victim)
+	}
+}
+
 func applyRouterJob(sub *protocol.ThreadSubscription, job protocol.JobRecord) {
 	sub.LastJobID, sub.NodeID, sub.LastBranch = job.JobID, job.NodeID, ""
 	if job.Sync != nil {
 		sub.LastBranch = job.Sync.Branch
 	}
-	sub.Summary = cmp.Or(cleanTriggerText(job.Summary, routerSummaryLimit), sub.Summary)
+	sub.Summary = cmp.Or(cleanTriggerText(logclean.Redact(job.Summary), routerSummaryLimit), sub.Summary)
 	if job.UpdatedAt.After(sub.UpdatedAt) {
 		sub.UpdatedAt = job.UpdatedAt
 	}
@@ -725,10 +826,11 @@ func (hub *Hub) onJobTerminalLocked(job protocol.JobRecord) {
 		return
 	}
 	router.state.Threads[ref] = sub
-	err := router.saveLocked()
+	router.dirty = true
 	router.mu.Unlock()
-	if err != nil {
-		hub.logger.Printf("could not persist thread %q: %v", ref, err)
+	select {
+	case router.persistCh <- struct{}{}:
+	default:
 	}
 	hub.publishThreadLocked(sub, "")
 }
@@ -867,12 +969,15 @@ func (hub *Hub) serveRouterThreadState(w http.ResponseWriter, r *http.Request) {
 	previous := sub
 	sub.Status, sub.UpdatedAt = input.Status, hub.now().UTC()
 	router.state.Threads[ref] = sub
-	err = router.saveLocked()
-	if err != nil {
-		router.state.Threads[ref] = previous
-	}
+	router.dirty = true
 	router.mu.Unlock()
+	err = router.persist()
 	if err != nil {
+		router.mu.Lock()
+		if router.state.Threads[ref] == sub {
+			router.state.Threads[ref] = previous
+		}
+		router.mu.Unlock()
 		hub.logger.Printf("could not persist thread %q: %v", ref, err)
 		writeError(w, http.StatusInternalServerError, "could not persist thread state")
 		return

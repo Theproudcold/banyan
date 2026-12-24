@@ -10,6 +10,10 @@ if (( $# > 1 )); then
     printf '用法：bash scripts/build-desktop.sh [目标]\n' >&2
     exit 2
 fi
+if [[ -n "${VERSION:-}" && ! "$VERSION" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]; then
+    printf '无效版本号：%s\n' "$VERSION" >&2
+    exit 2
+fi
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 mkdir -p -- "$root/bin"
@@ -21,8 +25,11 @@ build() {
     if [[ $target != all && $target != "$os_name" && $target != "$platform" ]]; then
         return
     fi
+    if [[ -n "${VERSION:-}" ]]; then
+        flags+=" -X banyan/internal/version.Version=$VERSION"
+    fi
     printf '正在构建 %s\n' "$platform"
-    CGO_ENABLED=0 GOOS=$os_name GOARCH=$architecture go build -ldflags "$flags" -o "$root/bin/$output" .
+    CGO_ENABLED=0 GOOS=$os_name GOARCH=$architecture go build -trimpath -ldflags "$flags" -o "$root/bin/$output" .
     printf '已生成 %s\n' "$root/bin/$output"
 }
 

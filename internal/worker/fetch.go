@@ -111,7 +111,7 @@ func walkFetchEntries(ctx context.Context, root *os.Root, prefix string, depth i
 				continue
 			}
 			info, err := root.Lstat(name)
-			if errors.Is(err, fs.ErrNotExist) {
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
 				continue
 			}
 			if err != nil {
@@ -124,7 +124,7 @@ func walkFetchEntries(ctx context.Context, root *os.Root, prefix string, depth i
 			visit(relative, info)
 			if info.IsDir() && depth > 1 {
 				child, err := transfer.OpenDirectory(root, name, false)
-				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, transfer.ErrNotRegular) {
+				if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) || errors.Is(err, transfer.ErrNotRegular) {
 					continue
 				}
 				if err != nil {
@@ -137,7 +137,7 @@ func walkFetchEntries(ctx context.Context, root *os.Root, prefix string, depth i
 				}
 			}
 		}
-		if readErr == io.EOF {
+		if readErr == io.EOF || errors.Is(readErr, fs.ErrPermission) {
 			return ctx.Err()
 		}
 		if readErr != nil {
@@ -186,7 +186,10 @@ func readFetchFile(ctx context.Context, root *os.Root, input protocol.FetchFiles
 	result.Lines, result.TotalLines = slice.Lines, slice.TotalLines
 	result.StartOffset, result.NextOffset = slice.StartOffset, slice.NextOffset
 	result.LinesClipped, result.Truncated = slice.LinesClipped, slice.Truncated
-	result.SizeBytes, result.SHA256 = reader.size, hex.EncodeToString(hash.Sum(nil))
+	result.SizeBytes = reader.size
+	if reader.size == info.Size() {
+		result.SHA256 = hex.EncodeToString(hash.Sum(nil))
+	}
 	return nil
 }
 

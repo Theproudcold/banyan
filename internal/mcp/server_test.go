@@ -1322,7 +1322,7 @@ func TestGatewayShellCommands(t *testing.T) {
 		step protocol.PipelineStep
 		want string
 	}{
-		{protocol.PipelineStep{Command: "echo", Shell: "zsh"}, "invalid shell"},
+		{protocol.PipelineStep{Command: "echo", Shell: "fish"}, "invalid shell"},
 		{protocol.PipelineStep{Command: "echo", Shell: "auto", Args: []string{"hello"}}, "args cannot be combined with shell mode"},
 		{protocol.PipelineStep{Command: "echo", Stdin: strings.Repeat("x", protocol.MaxStdinBytes+1)}, "stdin exceeds"},
 	} {
@@ -2070,4 +2070,59 @@ func gatewayRepo(t *testing.T) string {
 		}
 	}
 	return dir
+}
+
+func TestNodeSummaryIncludesAliasesAndWorkflowIsErrorAndDeliveryFields(t *testing.T) {
+	const wfID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/status":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"nodes": []protocol.NodeInfo{{NodeID: "primary", Name: "Primary", Role: protocol.Runner, Online: true, Capabilities: []string{"docker"}}},
+				"device_groups": map[string]any{
+					"primary": map[string]any{
+						"aliases": []protocol.NodeInfo{{NodeID: "alias-1", Name: "Alias", Role: protocol.Runner, Online: true, Capabilities: []string{"gpu"}}},
+					},
+				},
+			})
+		case "POST /api/workflows":
+			_ = json.NewEncoder(w).Encode(protocol.WorkflowRecord{WorkflowID: wfID, Status: protocol.Failed})
+		case "GET /api/workflows/" + wfID + "/wait":
+			_ = json.NewEncoder(w).Encode(protocol.WorkflowRecord{WorkflowID: wfID, Status: protocol.Failed})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(endpoint.Close)
+	gateway, err := New(endpoint.URL, "token", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := gateway.nodeSummary(t.Context())
+	if !strings.Contains(summary, "primary") || !strings.Contains(summary, "alias-1") || !strings.Contains(summary, "gpu") {
+		t.Fatalf("nodeSummary omitted online alias capabilities:\n%s", summary)
+	}
+	syncRes := gateway.call(t.Context(), toolInvocation{
+		Name:      "run_agent_workflow",
+		Arguments: json.RawMessage(`{"mode":"relay","repo_path":"repo","async":false,"stages":[{"agent":"codex","prompt":"hi"}]}`),
+	})
+	if !syncRes.IsError {
+		t.Fatalf("expected IsError=true for failed synchronous workflow, got %+v", syncRes)
+	}
+	asyncRes := gateway.call(t.Context(), toolInvocation{
+		Name:      "run_agent_workflow",
+		Arguments: json.RawMessage(`{"mode":"relay","repo_path":"repo","async":true,"stages":[{"agent":"codex","prompt":"hi"}]}`),
+	})
+	if asyncRes.IsError {
+		t.Fatalf("expected IsError=false for async workflow submission, got %+v", asyncRes)
+	}
+	rendered := renderJob(protocol.JobRecord{
+		JobResult:      protocol.JobResult{JobID: wfID, Status: protocol.Succeeded},
+		DeliveryPath:   "bridge",
+		DeliveryRegion: "ap-east",
+	})
+	if len(rendered.Content) != 1 || !strings.Contains(rendered.Content[0].Text, `"delivery_path":"bridge"`) ||
+		!strings.Contains(rendered.Content[0].Text, `"delivery_region":"ap-east"`) {
+		t.Fatalf("renderJob missing delivery fields: %+v", rendered)
+	}
 }

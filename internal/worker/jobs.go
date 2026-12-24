@@ -239,8 +239,12 @@ func (worker *Worker) runLogged(ctx context.Context, request protocol.JobRequest
 			commandName = filepath.Base(request.Command) + " " + strings.Join(request.Args, " ")
 		}
 	}
+	fileLimit := int64(64 << 20)
+	if cfg.ArtifactMaxBytes > 0 && cfg.ArtifactMaxBytes < fileLimit {
+		fileLimit = cfg.ArtifactMaxBytes
+	}
 	output := &jobOutput{
-		file: file, jobID: request.JobID, offerLog: worker.offerLog,
+		file: file, fileLimit: fileLimit, jobID: request.JobID, offerLog: worker.offerLog,
 		commandName: commandName,
 		cleaner:     logclean.NewStreamCleaner(commandName, cfg.MaxOutputBytes),
 	}
@@ -803,7 +807,7 @@ func shellCommand(shell, source string) (*exec.Cmd, string, error) {
 		shell, ext = "cmd.exe", ".cmd"
 		source = "@echo off\r\nchcp 65001 >nul\r\n" + source + "\r\n"
 		args = []string{"/d", "/s", "/c"}
-	case "bash", "sh":
+	case "bash", "sh", "zsh":
 		if len(source) <= 32<<10 {
 			cmd, err := procutil.Command(shell, "-c", source)
 			return cmd, "", err
@@ -828,10 +832,13 @@ func shellCommand(shell, source string) (*exec.Cmd, string, error) {
 }
 
 type jobOutput struct {
-	mu     sync.Mutex
-	file   *os.File
-	stderr bytes.Buffer
-	err    error
+	mu            sync.Mutex
+	file          *os.File
+	fileBytes     int64
+	fileLimit     int64
+	fileTruncated bool
+	stderr        bytes.Buffer
+	err           error
 
 	commandName string
 	cleaner     *logclean.StreamCleaner
@@ -919,7 +926,32 @@ func (output *jobOutput) Write(data []byte) (int, error) {
 func (output *jobOutput) write(data []byte, stderr bool) (int, error) {
 	output.mu.Lock()
 	defer output.mu.Unlock()
-	n, err := output.file.Write(data)
+	n := len(data)
+	var err error
+	if output.fileLimit <= 0 || output.fileBytes < output.fileLimit {
+		toWrite := data
+		overflow := false
+		if output.fileLimit > 0 && output.fileBytes+int64(len(data)) > output.fileLimit {
+			keep := max(int64(0), output.fileLimit-output.fileBytes)
+			toWrite = data[:keep]
+			overflow = true
+		}
+		if len(toWrite) > 0 {
+			written, writeErr := output.file.Write(toWrite)
+			output.fileBytes += int64(written)
+			if writeErr != nil {
+				err = writeErr
+				n = written
+			}
+		}
+		if overflow && err == nil && !output.fileTruncated {
+			output.fileTruncated = true
+			_, _ = output.file.Write([]byte("\n[banyan: artifact log truncated at limit]\n"))
+		}
+	} else if !output.fileTruncated {
+		output.fileTruncated = true
+		_, _ = output.file.Write([]byte("\n[banyan: artifact log truncated at limit]\n"))
+	}
 	if output.cleaner != nil && n > 0 {
 		_, _ = output.cleaner.Write(data[:n])
 	}
@@ -980,6 +1012,17 @@ func (worker *Worker) reply(ctx context.Context, envelope protocol.Envelope, rep
 	}
 	operation, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	switch envelope.Type {
+	case protocol.FetchFiles, protocol.ReadArtifact, protocol.SyncRepo:
+		if worker.heavyRPC != nil {
+			select {
+			case worker.heavyRPC <- struct{}{}:
+				defer func() { <-worker.heavyRPC }()
+			case <-operation.Done():
+				return
+			}
+		}
+	}
 	switch envelope.Type {
 	case protocol.GetNodeConfig:
 		var request *protocol.GetNodeConfigRequest

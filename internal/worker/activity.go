@@ -50,10 +50,7 @@ func (w *Worker) observeProcessWithCPU(id string, pid int, cpu func() uint64) fu
 	}
 	go func() {
 		defer close(done)
-		tick := time.NewTicker(10 * time.Second)
-		defer tick.Stop()
-		for {
-			a := protocol.ProcessActivity{Running: true, Progress: sampleCPU(), PortReady: localReady(ctx, job.port)}
+		update := func(a protocol.ProcessActivity) {
 			w.mu.Lock()
 			current, exists := w.active[id]
 			if exists {
@@ -61,6 +58,21 @@ func (w *Worker) observeProcessWithCPU(id string, pid int, cpu func() uint64) fu
 				w.active[id] = current
 			}
 			w.mu.Unlock()
+		}
+		if job.port > 0 {
+			update(protocol.ProcessActivity{Running: true, PortReady: localReady(ctx, job.port)})
+		}
+		delay := time.NewTimer(500 * time.Millisecond)
+		select {
+		case <-delay.C:
+		case <-ctx.Done():
+			delay.Stop()
+			return
+		}
+		tick := time.NewTicker(10 * time.Second)
+		defer tick.Stop()
+		for {
+			update(protocol.ProcessActivity{Running: true, Progress: sampleCPU(), PortReady: localReady(ctx, job.port)})
 			select {
 			case <-tick.C:
 			case <-ctx.Done():

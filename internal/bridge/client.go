@@ -120,9 +120,10 @@ func direct(ctx context.Context, cfg config.Config) (net.Conn, error) {
 	req := &http.Request{Method: "GET", Host: u.Host, URL: &url.URL{Path: UpgradePath}, Header: http.Header{"Connection": {"Upgrade"}, "Upgrade": {"banyan/1"}}}
 	if err = req.Write(socket); err == nil {
 		var response *http.Response
-		response, err = http.ReadResponse(bufio.NewReader(socket), req)
+		br := bufio.NewReader(socket)
+		response, err = http.ReadResponse(br, req)
 		if err == nil && response.StatusCode == 101 && response.Header.Get("Upgrade") == "banyan/1" {
-			return socket, nil
+			return wrapBufferedConn(socket, br), nil
 		}
 	}
 	socket.Close()
@@ -166,13 +167,74 @@ func Dial(ctx context.Context, cfg config.Config) (net.Conn, error) {
 	if len(regions) == 0 {
 		return connect(ctx, "")
 	}
-	probe, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	c, err := connect(probe, "")
-	cancel()
-	if err == nil {
-		return c, nil
+	return dialWithFallback(ctx, regions, connect)
+}
+
+func dialWithFallback(ctx context.Context, regions []config.BridgeRegion, connect func(context.Context, string) (net.Conn, error)) (net.Conn, error) {
+	dialCtx, cancelAll := context.WithCancel(ctx)
+	defer cancelAll()
+	type dialResult struct {
+		conn   net.Conn
+		direct bool
+		err    error
 	}
-	return raceRegions(ctx, regions, connect)
+	results := make(chan dialResult, 2)
+	go func() {
+		probe, cancel := context.WithTimeout(dialCtx, 1500*time.Millisecond)
+		c, err := connect(probe, "")
+		cancel()
+		select {
+		case results <- dialResult{conn: c, direct: true, err: err}:
+		case <-dialCtx.Done():
+			if c != nil {
+				c.Close()
+			}
+		}
+	}()
+	relayStarted := false
+	startRelay := func() {
+		if relayStarted {
+			return
+		}
+		relayStarted = true
+		go func() {
+			c, err := raceRegions(dialCtx, regions, connect)
+			select {
+			case results <- dialResult{conn: c, err: err}:
+			case <-dialCtx.Done():
+				if c != nil {
+					c.Close()
+				}
+			}
+		}()
+	}
+	stagger := time.NewTimer(250 * time.Millisecond)
+	defer stagger.Stop()
+	var directErr, relayErr error
+	finished := 0
+	for finished < 2 {
+		select {
+		case <-stagger.C:
+			startRelay()
+		case res := <-results:
+			finished++
+			if res.err == nil {
+				cancelAll()
+				return res.conn, nil
+			}
+			if res.direct {
+				directErr = res.err
+				stagger.Stop()
+				startRelay()
+			} else {
+				relayErr = res.err
+			}
+		}
+	}
+	if relayErr != nil {
+		return nil, relayErr
+	}
+	return nil, directErr
 }
 
 // Only race the transport handshake. A request, including an invitation

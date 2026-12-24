@@ -55,6 +55,7 @@ type retrySpec struct {
 	session               sessionInput
 	workflowCtx           context.Context
 	relayHistory          []protocol.WorkflowStageResult
+	pinnedNode            string
 	lineageRetries        int
 	attempt               *retryAttempt
 	createdAt, terminalAt time.Time
@@ -433,7 +434,7 @@ func (hub *Hub) scanWatchdog(ctx context.Context) (scanErr error) {
 	hub.mu.Unlock()
 
 	detected := make(map[watchdogKey]struct{})
-	for _, job := range hub.store.List() {
+	for _, job := range hub.store.Active() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -617,7 +618,7 @@ func (hub *Hub) interveneWatchdog(ctx context.Context, jobID, action string, man
 	if !canRetry {
 		return taken, "", errors.New("retry limit reached")
 	}
-	replacement, err := hub.retryWatchdogJob(ctx, job, spec)
+	replacement, err := hub.retryWatchdogJob(ctx, job, spec, !manual)
 	if err != nil {
 		return taken, "", fmt.Errorf("retry failed: %w", err)
 	}
@@ -625,24 +626,34 @@ func (hub *Hub) interveneWatchdog(ctx context.Context, jobID, action string, man
 	if spec.workflowCtx != nil && spec.workflowCtx.Err() != nil {
 		_, _, _ = hub.cancel(replacement.JobID)
 	}
+	if !manual {
+		if current, ok := hub.store.Get(job.JobID); ok && current.Terminal() && current.Status != protocol.Cancelled {
+			_, _, _ = hub.cancel(replacement.JobID)
+		}
+	}
 	return protocol.WatchdogActionRetry, replacement.JobID, nil
 }
 
-func (hub *Hub) retryWatchdogJob(ctx context.Context, original protocol.JobRecord, spec retrySpec) (protocol.JobRecord, error) {
+func (hub *Hub) retryWatchdogJob(ctx context.Context, original protocol.JobRecord, spec retrySpec, automatic bool) (protocol.JobRecord, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 
 	request := spec.request
 	request.ParentJobID = original.JobID
 	selector := request.Selector
-	if (selector.TargetNode != "" && selector.TargetNode != protocol.Auto) || (spec.agent != nil && spec.agent.BaseBranch != "") {
+	if spec.pinnedNode != "" {
+		selector.TargetNode = spec.pinnedNode
+		if _, err := hub.selectJobNode(selector, request.GUIExclusive); err != nil {
+			return protocol.JobRecord{}, fmt.Errorf("pinned node %q unavailable for retry: %w", spec.pinnedNode, err)
+		}
+	} else if (selector.TargetNode != "" && selector.TargetNode != protocol.Auto) || (spec.agent != nil && spec.agent.BaseBranch != "") {
 		selector.TargetNode = original.NodeID
 		if _, err := hub.selectJobNode(selector, request.GUIExclusive); err != nil {
 			selector.TargetNode = ""
 		}
 	}
 	request.Selector = selector
-	next := retrySpec{lineageRetries: spec.lineageRetries + 1, workflowCtx: spec.workflowCtx, relayHistory: spec.relayHistory}
+	next := retrySpec{lineageRetries: spec.lineageRetries + 1, workflowCtx: spec.workflowCtx, relayHistory: spec.relayHistory, pinnedNode: spec.pinnedNode}
 	var nodeID string
 	if spec.agent != nil {
 		input := *spec.agent
@@ -691,6 +702,10 @@ func (hub *Hub) retryWatchdogJob(ctx context.Context, original protocol.JobRecor
 	}
 	if err := ctx.Err(); err != nil {
 		return protocol.JobRecord{}, err
+	}
+	if current, ok := hub.store.Get(original.JobID); ok && current.Terminal() &&
+		(current.Status == protocol.Succeeded || (automatic && current.Status != protocol.Cancelled)) {
+		return protocol.JobRecord{}, fmt.Errorf("original job already completed with status %s", current.Status)
 	}
 	job, _, err := hub.dispatchWithRetry(request, nodeID, spec.session, next)
 	return job, err

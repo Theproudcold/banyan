@@ -441,3 +441,48 @@ func TestWatchdogAlertCapacityAndValidation(t *testing.T) {
 		t.Fatalf("bounded alert retention kept %d alerts with an incorrect cutoff", len(status.Alerts))
 	}
 }
+
+func TestWatchdogRetryPinsOperatorACLAndSkipsSucceeded(t *testing.T) {
+	hub, server, advance := watchdogTestHub(t, config.WatchdogConfig{
+		Action: "retry", OfflineGraceSec: 10, StallTimeoutSec: 20, MaxRetries: 1,
+	})
+	primary := watchdogWorker(t, server, "node-a")
+	_ = watchdogWorker(t, server, "node-b")
+	spec := retrySpec{pinnedNode: "node-a"}
+	job, _, err := hub.dispatchWithRetry(protocol.JobRequest{
+		Command: "fixture", Selector: protocol.ScheduleSelector{TargetNode: "node-a"},
+	}, "node-a", sessionInput{}, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watchdogFrame(t, primary, protocol.DispatchJob, job.JobID)
+	sendTestWorker(t, primary, protocol.JobAckMessage, job.JobID, "node-a", protocol.JobAck{JobID: job.JobID})
+	workerHeartbeatBarrier(t, primary, "node-a")
+	_ = primary.Close()
+	waitUntil(t, "node-a disconnect", func() bool { return !hub.IsNodeOnline("node-a") })
+	advance(10 * time.Second)
+	status := watchdogScan(t, hub)
+	alert := watchdogAlertFor(t, status, job.JobID, protocol.WatchdogNodeOffline)
+	if alert.ReplacementJobID != "" || !strings.Contains(alert.Detail, "pinned node") {
+		t.Fatalf("operator-pinned retry escaped to another node: %+v", alert)
+	}
+	if len(hub.store.List()) != 1 {
+		t.Fatalf("unexpected replacement job dispatched: %d", len(hub.store.List()))
+	}
+
+	// Verify automatic retry refuses to dispatch when original already succeeded.
+	backup := watchdogWorker(t, server, "node-c")
+	job2 := watchdogCommand(t, server, "node-c", backup, true)
+	sendTestWorker(t, backup, protocol.JobResultMessage, job2.JobID, "node-c", protocol.JobResult{JobID: job2.JobID, Status: protocol.Succeeded})
+	watchdogFrame(t, backup, protocol.JobAckMessage, job2.JobID)
+	waitUntil(t, "job2 succeeded", func() bool {
+		rec, ok := hub.store.Get(job2.JobID)
+		return ok && rec.Status == protocol.Succeeded
+	})
+	hub.mu.Lock()
+	saved := hub.watchdog.retries[job2.JobID]
+	hub.mu.Unlock()
+	if _, err := hub.retryWatchdogJob(t.Context(), job2, saved, true); err == nil {
+		t.Fatal("automatic retry dispatched after original job succeeded")
+	}
+}

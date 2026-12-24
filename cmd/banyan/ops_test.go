@@ -18,8 +18,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"banyan/internal/config"
+	"banyan/internal/hub"
 	"banyan/internal/protocol"
 	"banyan/internal/version"
 )
@@ -339,4 +341,36 @@ func opsChecks(t *testing.T, data []byte, tokens ...string) map[string]doctorChe
 		}
 	}
 	return byName
+}
+
+func TestPrintWatchdogAndTokenListColumns(t *testing.T) {
+	var wdBuf bytes.Buffer
+	resolvedAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	if err := printWatchdogStatus(&wdBuf, protocol.WatchdogStatus{
+		Enabled: true,
+		Alerts: []protocol.WatchdogAlert{
+			{AlertID: "a1", JobID: "j1", Kind: protocol.WatchdogStalled, Detail: "active"},
+			{AlertID: "a2", JobID: "j2", Kind: protocol.WatchdogNodeOffline, Detail: "recovered", ResolvedAt: resolvedAt},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wdOut := wdBuf.String()
+	if !strings.Contains(wdOut, "Alerts: 2 (1 unacknowledged)") || !strings.Contains(wdOut, "Resolved") {
+		t.Fatalf("unexpected watchdog output:\n%s", wdOut)
+	}
+
+	var tokBuf bytes.Buffer
+	if err := printTokenList(&tokBuf, []hub.TokenInfo{
+		{NodeID: "static-1", Source: "config"},
+		{NodeID: "op-1", Source: "store", Access: hub.Access{Scope: "operator", Target: "runner-a"}, CreatedAt: resolvedAt},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tokOut := tokBuf.String()
+	for _, want := range []string{"Scope", "Target", "operator", "runner-a", "-"} {
+		if !strings.Contains(tokOut, want) {
+			t.Fatalf("token list missing %q:\n%s", want, tokOut)
+		}
+	}
 }

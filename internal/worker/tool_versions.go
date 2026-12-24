@@ -38,7 +38,7 @@ func (w *capabilityWatcher) updateToolVersions(ctx context.Context, env *protoco
 		}
 	}
 	if deep && time.Since(w.toolProbeAt) >= 30*time.Second {
-		env.ToolVersions = probeVersions(ctx, env.Tools)
+		env.ToolVersions = w.probeTools(ctx, env.Tools)
 		if ctx.Err() == nil {
 			w.toolProbeAt = time.Now()
 		}

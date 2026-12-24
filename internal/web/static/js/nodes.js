@@ -7,15 +7,14 @@
 
   async function setPause(paused, nodeID, action) {
     if (!status || pausePending) return;
-    if (action === 'stop' && !window.confirm('暂停' + (nodeID || '整个集群') + '并取消所有未完成的任务？')) return;
+    if (action === 'stop' && !window.confirm('暂停' + (nodeID ? nodeName(nodeID) : '整个集群') + '并取消所有未完成的任务？')) return;
     const scope = session;
     const source = document.activeElement;
     pausePending = true;
     stopPoll();
-    const note = by('node-detail').open ? by('node-message') : by('error');
+    const note = by('node-detail').open ? by('node-message') : by('cluster-menu').open ? by('cluster-error') : by('error');
     note.textContent = '';
-    by('pause-all').disabled = true;
-    for (const control of document.querySelectorAll('[data-pause-node], #resume-all')) control.disabled = true;
+    for (const control of document.querySelectorAll('[data-pause-node], #pause-all, #drain-all, #stop-all, #resume-all')) control.disabled = true;
     try {
       const nextStatus = await api(action ? '/api/maintenance' : '/api/kill-switch', {
         method: 'POST', body: JSON.stringify({...(action ? {action} : {paused}), ...(nodeID ? {node_id: nodeID} : {})})
@@ -117,7 +116,7 @@
     const toggle = by('pause-all');
     toggle.textContent = paused ? '恢复分派' : '全部暂停';
     toggle.className = paused ? 'primary' : 'danger';
-    toggle.disabled = by('resume-all').disabled = pausePending;
+    toggle.disabled = by('drain-all').disabled = by('stop-all').disabled = by('resume-all').disabled = pausePending;
     by('paused-note').hidden = !paused;
     renderDeviceGrid(nodes);
   }
@@ -386,8 +385,13 @@
       actions.append(refresh);
     }
     actions.append(toggle);
-    actions.append(button(node.node_drain ? '退出维护' : '进入维护', () => void setPause(null, id, node.node_drain ? 'resume' : 'drain'), 'quiet'));
-    actions.append(button('紧急停止', () => void setPause(null, id, 'stop'), 'danger'));
+    const drainButton = button(node.node_drain ? '退出维护' : '进入维护', () => void setPause(null, id, node.node_drain ? 'resume' : 'drain'), 'quiet');
+    drainButton.dataset.pauseNode = id;
+    drainButton.disabled = pausePending;
+    const stopButton = button('紧急停止', () => void setPause(null, id, 'stop'), 'danger');
+    stopButton.dataset.pauseNode = id;
+    stopButton.disabled = pausePending;
+    actions.append(drainButton, stopButton);
     const active = make('small', (metrics.active_jobs || 0) + ' 个任务运行中', 'numeric');
     foot.append(active, actions);
     card.append(head, meters, deviceInfo);

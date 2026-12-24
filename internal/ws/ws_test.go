@@ -335,3 +335,19 @@ func TestRFC6455AcceptKey(t *testing.T) {
 		t.Fatalf("accept key = %q", got)
 	}
 }
+
+func TestControlFrameWriteTimesOutOnBlockedSocket(t *testing.T) {
+	socket, remote := net.Pipe()
+	defer socket.Close()
+	defer remote.Close()
+	conn := &Conn{socket: socket, reader: bufio.NewReader(socket)}
+	start := time.Now()
+	// Peer never reads; writeControlFrame must time out instead of hanging forever.
+	err := conn.writeControlFrame(pongFrame, []byte("hi"), 100*time.Millisecond)
+	if err == nil {
+		t.Fatal("expected write timeout on blocked socket")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("control frame write took too long: %s", elapsed)
+	}
+}

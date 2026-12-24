@@ -20,9 +20,12 @@ import (
 )
 
 const (
-	diagnosticLogLimit = 100
-	diagnosticLogBytes = 2048
-	redacted           = "［凭据已隐藏］"
+	diagnosticLogLimit     = 100
+	diagnosticLogBytes     = 2048
+	maxDiagnosticSecrets   = 256
+	minDiagnosticSecretLen = 6
+	maxDiagnosticSecretLen = 4096
+	redacted               = "［凭据已隐藏］"
 )
 
 var (
@@ -42,6 +45,8 @@ type diagnosticLog struct {
 	mu          sync.Mutex
 	entries     [diagnosticLogLimit]diagnosticEntry
 	next, count int
+	rawOrder    []string
+	rawSet      map[string]struct{}
 	secrets     map[string]struct{}
 	replacer    *strings.Replacer
 }
@@ -55,27 +60,54 @@ func (l *diagnosticLog) rememberConfig(cfg config.Config) {
 	l.remember(tokens...)
 }
 
+func (l *diagnosticLog) addVariantsLocked(value string) {
+	quoted := strconv.Quote(value)
+	ascii := strconv.QuoteToASCII(value)
+	jsonValue, _ := json.Marshal(value)
+	for _, variant := range []string{value, strings.TrimSpace(value), quoted[1 : len(quoted)-1],
+		ascii[1 : len(ascii)-1], string(jsonValue[1 : len(jsonValue)-1]), url.QueryEscape(value), url.PathEscape(value)} {
+		if variant == "" {
+			continue
+		}
+		if l.secrets == nil {
+			l.secrets = make(map[string]struct{})
+		}
+		l.secrets[variant] = struct{}{}
+	}
+}
+
 func (l *diagnosticLog) remember(values ...string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, value := range values {
-		if value == "" {
+		trimmedLen := len(strings.TrimSpace(value))
+		if trimmedLen < minDiagnosticSecretLen || len(value) > maxDiagnosticSecretLen {
 			continue
 		}
-		quoted := strconv.Quote(value)
-		ascii := strconv.QuoteToASCII(value)
-		jsonValue, _ := json.Marshal(value)
-		for _, variant := range []string{value, strings.TrimSpace(value), quoted[1 : len(quoted)-1],
-			ascii[1 : len(ascii)-1], string(jsonValue[1 : len(jsonValue)-1]), url.QueryEscape(value), url.PathEscape(value)} {
-			if _, known := l.secrets[variant]; known || variant == "" {
-				continue
-			}
-			if l.secrets == nil {
-				l.secrets = make(map[string]struct{})
-			}
-			l.secrets[variant] = struct{}{}
-			l.replacer = nil
+		if _, exists := l.rawSet[value]; exists {
+			continue
 		}
+		if l.rawSet == nil {
+			l.rawSet = make(map[string]struct{})
+		}
+		evicted := false
+		for len(l.rawOrder) >= maxDiagnosticSecrets {
+			oldest := l.rawOrder[0]
+			l.rawOrder = l.rawOrder[1:]
+			delete(l.rawSet, oldest)
+			evicted = true
+		}
+		l.rawOrder = append(l.rawOrder, value)
+		l.rawSet[value] = struct{}{}
+		if evicted {
+			l.secrets = make(map[string]struct{}, len(l.rawOrder)*3)
+			for _, raw := range l.rawOrder {
+				l.addVariantsLocked(raw)
+			}
+		} else {
+			l.addVariantsLocked(value)
+		}
+		l.replacer = nil
 	}
 }
 

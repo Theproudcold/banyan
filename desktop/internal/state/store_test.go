@@ -963,3 +963,145 @@ func waitSnapshot(t *testing.T, s *AppStore, matches func(AppSnapshot) bool) App
 		}
 	}
 }
+
+func TestPollRespectsWindowVisibilityAndViewInterest(t *testing.T) {
+	var statusCalls, sshCalls, sessionsCalls, jobsCalls, workflowsCalls, routerCalls, watchdogCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		statusCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(hub.Status{HubName: "test"})
+	})
+	mux.HandleFunc("GET /api/ssh-hosts", func(w http.ResponseWriter, r *http.Request) {
+		sshCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(client.SSHHostsResponse{})
+	})
+	mux.HandleFunc("GET /api/sessions", func(w http.ResponseWriter, r *http.Request) {
+		sessionsCalls.Add(1)
+		_, _ = w.Write([]byte("[]"))
+	})
+	mux.HandleFunc("GET /api/jobs", func(w http.ResponseWriter, r *http.Request) {
+		jobsCalls.Add(1)
+		_, _ = w.Write([]byte("[]"))
+	})
+	mux.HandleFunc("GET /api/workflows", func(w http.ResponseWriter, r *http.Request) {
+		workflowsCalls.Add(1)
+		_, _ = w.Write([]byte("[]"))
+	})
+	mux.HandleFunc("GET /api/watchdog", func(w http.ResponseWriter, r *http.Request) {
+		watchdogCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(protocol.WatchdogStatus{})
+	})
+	mux.HandleFunc("GET /api/router", func(w http.ResponseWriter, r *http.Request) {
+		routerCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(protocol.RouterStatus{})
+	})
+	mux.HandleFunc("GET /api/router/threads", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("[]")) })
+	mux.HandleFunc("GET /api/triggers", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("[]")) })
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	api, err := client.New(server.URL, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := &AppStore{
+		api: api, ctx: ctx, cancel: cancel, windowVisible: true,
+		changes: make(chan struct{}, 1), wake: make(chan struct{}, 1), visibilityChanged: make(chan struct{}, 1),
+		snap: AppSnapshot{Prefs: host.DesktopConfig{Mode: host.Control}, Connection: Connected, TaskViewMode: TaskViewSessions},
+	}
+	t.Cleanup(func() { cancel(); s.wg.Wait() })
+
+	s.SetWindowVisible(false)
+	s.poll()
+	if statusCalls.Load() != 1 || watchdogCalls.Load() != 1 || sshCalls.Load() != 0 || sessionsCalls.Load() != 0 || jobsCalls.Load() != 0 || routerCalls.Load() != 0 {
+		t.Fatalf("hidden poll fetched unexpected endpoints: status=%d watchdog=%d ssh=%d sessions=%d jobs=%d router=%d",
+			statusCalls.Load(), watchdogCalls.Load(), sshCalls.Load(), sessionsCalls.Load(), jobsCalls.Load(), routerCalls.Load())
+	}
+
+	s.SetWindowVisible(true)
+	s.SetViewInterest(ViewInterest{OnDevices: true})
+	s.poll()
+	if sshCalls.Load() != 1 || sessionsCalls.Load() != 0 || jobsCalls.Load() != 0 || routerCalls.Load() != 0 {
+		t.Fatalf("devices poll fetched unexpected endpoints: ssh=%d sessions=%d jobs=%d router=%d",
+			sshCalls.Load(), sessionsCalls.Load(), jobsCalls.Load(), routerCalls.Load())
+	}
+
+	// Opening the router modal triggers an immediate router refresh.
+	s.SetViewInterest(ViewInterest{OnDevices: true, RouterOpen: true})
+	deadline := time.Now().Add(2 * time.Second)
+	for routerCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if routerCalls.Load() != 1 {
+		t.Fatalf("opening router dialog did not refresh router: calls=%d", routerCalls.Load())
+	}
+	s.poll()
+	if routerCalls.Load() != 2 || workflowsCalls.Load() != 0 {
+		t.Fatalf("router-open devices poll unexpected calls: router=%d workflows=%d", routerCalls.Load(), workflowsCalls.Load())
+	}
+	s.SetViewInterest(ViewInterest{OnJobs: true})
+	s.poll()
+	if sessionsCalls.Load() != 1 || sshCalls.Load() != 2 || routerCalls.Load() != 2 {
+		t.Fatalf("jobs poll unexpected calls: sessions=%d ssh=%d router=%d", sessionsCalls.Load(), sshCalls.Load(), routerCalls.Load())
+	}
+}
+
+func TestClusterActionsUseSessionContextAndSaveOffloadPreservesPaused(t *testing.T) {
+	var wfCalls, scanCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/workflows", func(w http.ResponseWriter, r *http.Request) {
+		wfCalls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"workflow_id":"wf1","status":"dispatched","mode":"relay"}`))
+	})
+	mux.HandleFunc("POST /api/watchdog/scan", func(w http.ResponseWriter, r *http.Request) {
+		scanCalls.Add(1)
+		_, _ = w.Write([]byte(`{"enabled":true,"scan_count":1}`))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	api, err := client.New(server.URL, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s := &AppStore{
+		api: api, ctx: ctx, cancel: cancel, windowVisible: true,
+		changes: make(chan struct{}, 1), wake: make(chan struct{}, 1), visibilityChanged: make(chan struct{}, 1),
+		streams: liveStreams{events: make(chan struct{}, 1), cadence: make(chan struct{}, 1)},
+		snap:    AppSnapshot{Prefs: host.DesktopConfig{Mode: host.Control}, Connection: Connected},
+	}
+	t.Cleanup(func() { cancel(); s.wg.Wait() })
+
+	// No SSE stream context exists (s.streams.ctx == nil); both actions must still run and finish.
+	s.SubmitWorkflow(protocol.WorkflowRequest{Mode: protocol.WorkflowRelay, RepoPath: "repo", Stages: []protocol.WorkflowStageSpec{{Agent: "codex"}}})
+	waitSnapshot(t, s, func(snap AppSnapshot) bool { return !snap.Submitting && snap.SelectedWorkflowID == "wf1" })
+	s.ScanWatchdog()
+	waitSnapshot(t, s, func(snap AppSnapshot) bool { return snap.AdminBusy == "" && snap.Watchdog != nil })
+	if wfCalls.Load() != 1 || scanCalls.Load() != 1 {
+		t.Fatalf("expected workflow and scan calls without SSE ctx: wf=%d scan=%d", wfCalls.Load(), scanCalls.Load())
+	}
+
+	// SaveOffload must preserve live GlobalPaused on a locally hosted Hub.
+	paths := testConfigPaths(t)
+	core := config.Defaults()
+	core.DataDir, core.WorkspaceRoot = t.TempDir(), t.TempDir()
+	core.GlobalPaused = false
+	if err := paths.SaveCore(core); err != nil {
+		t.Fatal(err)
+	}
+	s2 := &AppStore{
+		paths: paths, core: core, ctx: ctx, cancel: cancel,
+		changes: make(chan struct{}, 1), wake: make(chan struct{}, 1), visibilityChanged: make(chan struct{}, 1),
+		snap: AppSnapshot{Runtime: host.LocalRuntimeStatus{HubRunning: true}, LastSuccess: time.Now(), Paused: true},
+	}
+	t.Cleanup(func() { s2.wg.Wait() })
+	s2.SaveOffload(config.OffloadConfig{Mode: config.OffloadAuto})
+	waitSnapshot(t, s2, func(snap AppSnapshot) bool { return !snap.Busy && snap.Notice.Message != "" })
+	saved, err := config.Load(paths.Core)
+	if err != nil || !saved.GlobalPaused {
+		t.Fatalf("SaveOffload cleared GlobalPaused: paused=%v err=%v", saved.GlobalPaused, err)
+	}
+}

@@ -177,3 +177,26 @@ func TestDeviceGroupsLegacyLANIsTemporary(t *testing.T) {
 		t.Fatal("offline worker with unfinished jobs hidden")
 	}
 }
+
+func TestRestrictedRolePermitsSessionDotsAndWorkflowWait(t *testing.T) {
+	h, _ := startTokenTestHub(t, config.Config{DataDir: t.TempDir(), Token: "admin"})
+	h.mu.Lock()
+	viewer, err := h.issueDeviceLocked("viewer-rbac", Access{Scope: "viewer"})
+	if err != nil {
+		h.mu.Unlock()
+		t.Fatal(err)
+	}
+	operator, err := h.issueDeviceLocked("operator-rbac", Access{Scope: "operator", Target: "n1"})
+	h.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wfID := requestID()
+	for _, tok := range []string{viewer.Token, operator.Token} {
+		tokenRequest(t, h, "GET", "/api/sessions/team.v1", tok, "", http.StatusNotFound)
+		tokenRequest(t, h, "GET", "/api/workflows/"+wfID+"/wait", tok, "", http.StatusNotFound)
+		tokenRequest(t, h, "GET", "/api/sessions/team..v1", tok, "", http.StatusForbidden)
+		tokenRequest(t, h, "GET", "/api/workflows/not-a-job-id/wait", tok, "", http.StatusForbidden)
+		tokenRequest(t, h, "POST", "/api/workflows/"+wfID+"/cancel", tok, "", http.StatusForbidden)
+	}
+}

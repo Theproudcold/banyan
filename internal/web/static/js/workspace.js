@@ -49,6 +49,7 @@
     inspectedNode = pauseTarget = undefined;
     by('node-info').replaceChildren();
     by('node-message').textContent = '';
+    by('cluster-error').textContent = '';
     clearDeviceFilters();
     showSection(false, false);
   }
@@ -57,7 +58,9 @@
     by('node-info').replaceChildren();
     by('node-message').textContent = '';
   });
-  bindPanelClose(by('cluster-menu'), by('cluster-more'));
+  bindPanelClose(by('cluster-menu'), by('cluster-more'), () => {
+    by('cluster-error').textContent = '';
+  });
   bindPanelClose(by('confirm-pause'), () => by('node-detail').open
     ? findFocus(by('node-info'), 'pause:' + pauseTarget) : by('pause-all'));
   by('nav-devices').addEventListener('click', () => showSection(false));

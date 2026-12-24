@@ -228,3 +228,70 @@ func assertWorkerUnauthorized(t *testing.T, server *httptest.Server, token strin
 		t.Fatalf("worker handshake should be unauthorized, got %v", err)
 	}
 }
+
+func TestStaticAndIssuedTokenIDConflictRejected(t *testing.T) {
+	dir := t.TempDir()
+	adminDigest := sha256.Sum256([]byte("admin-secret"))
+	issuedDigest := sha256.Sum256([]byte("issued-secret"))
+	staticDigest := sha256.Sum256([]byte("static-secret"))
+	records := []tokenRecord{{
+		Access: Access{Scope: PairScopeAdmin}, NodeID: "shared-id",
+		Hash: hex.EncodeToString(issuedDigest[:]), CreatedAt: time.Now().UTC(),
+	}}
+	raw, err := json.Marshal(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tokens.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openTokenStore(dir, map[string]string{"shared-id": "static-secret"}, adminDigest); err == nil {
+		t.Fatal("openTokenStore accepted overlapping static and issued node_id")
+	}
+	// Verify match never leaks issued Access onto a static token even if constructed directly.
+	store := &TokenStore{
+		configured: map[string][sha256.Size]byte{"shared-id": staticDigest},
+		issued:     map[string]storedToken{"shared-id": {Access: Access{Scope: PairScopeAdmin}, digest: issuedDigest}},
+	}
+	cred, ok := store.match(staticDigest)
+	if !ok || cred.nodeID != "shared-id" || cred.Access != (Access{}) {
+		t.Fatalf("static match inherited issued access: %+v ok=%v", cred, ok)
+	}
+}
+
+func TestRemoveNodeCleansLinksAndTransitions(t *testing.T) {
+	mesh, server := startTokenTestHub(t, config.Config{Token: "admin-secret", DataDir: t.TempDir()})
+	const id = "paired-node-cleanup"
+	if _, err := mesh.IssueWorkerToken(id); err != nil {
+		t.Fatal(err)
+	}
+	mesh.mu.Lock()
+	mesh.nodes[id] = protocol.NodeInfo{NodeID: id}
+	mesh.links[id] = &linkHistory{}
+	mesh.nodeOfflineAt[id] = time.Now().UTC()
+	mesh.mu.Unlock()
+	_ = mesh.nodeTransition(id)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, server.URL+"/api/nodes/"+id, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer admin-secret")
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE /api/nodes/%s = %d, want 204", id, resp.StatusCode)
+	}
+	mesh.mu.Lock()
+	_, hasNode := mesh.nodes[id]
+	_, hasLink := mesh.links[id]
+	_, hasOffline := mesh.nodeOfflineAt[id]
+	mesh.mu.Unlock()
+	_, hasTransition := mesh.nodeTransitions.Load(id)
+	if hasNode || hasLink || hasOffline || hasTransition {
+		t.Fatalf("node state leaked after removal: node=%v link=%v offline=%v transition=%v", hasNode, hasLink, hasOffline, hasTransition)
+	}
+}

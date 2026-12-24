@@ -55,64 +55,6 @@ type WorkflowSummary struct {
 	StageCount, ConflictCount          int
 }
 
-func cloneWorkflow(record protocol.WorkflowRecord) protocol.WorkflowRecord {
-	record.Stages = copySlice(record.Stages)
-	for i := range record.Stages {
-		stage := &record.Stages[i]
-		stage.ChangedFiles = copySlice(stage.ChangedFiles)
-		stage.ErrorHighlights = copySlice(stage.ErrorHighlights)
-	}
-	record.FileOverlaps = copySlice(record.FileOverlaps)
-	for i := range record.FileOverlaps {
-		record.FileOverlaps[i].Stages = copySlice(record.FileOverlaps[i].Stages)
-	}
-	return record
-}
-
-func cloneTrigger(record protocol.TriggerRecord) protocol.TriggerRecord {
-	record.Event.Labels = copySlice(record.Event.Labels)
-	record.Event.Metadata = maps.Clone(record.Event.Metadata)
-	return record
-}
-
-func (features ClusterFeatures) clone() ClusterFeatures {
-	if features.Watchdog != nil {
-		watchdog := *features.Watchdog
-		watchdog.Health = copySlice(watchdog.Health)
-		watchdog.ActiveJobs = copySlice(watchdog.ActiveJobs)
-		for i := range watchdog.ActiveJobs {
-			watchdog.ActiveJobs[i].Anomalies = copySlice(watchdog.ActiveJobs[i].Anomalies)
-		}
-		watchdog.Alerts = copySlice(watchdog.Alerts)
-		features.Watchdog = &watchdog
-	}
-	features.Workflows = copySlice(features.Workflows)
-	if features.SelectedWorkflow != nil {
-		record := cloneWorkflow(*features.SelectedWorkflow)
-		features.SelectedWorkflow = &record
-	}
-	if features.Router != nil {
-		status := *features.Router
-		features.Router = &status
-	}
-	features.Threads = copySlice(features.Threads)
-	features.Triggers = copySlice(features.Triggers)
-	for i := range features.Triggers {
-		features.Triggers[i] = cloneTrigger(features.Triggers[i])
-	}
-	if features.TriggerReply != nil {
-		record := cloneTrigger(*features.TriggerReply)
-		features.TriggerReply = &record
-	}
-	features.Tokens = copySlice(features.Tokens)
-	if features.IssuedToken != nil {
-		token := *features.IssuedToken
-		features.IssuedToken = &token
-	}
-	features.AdminNotice = maps.Clone(features.AdminNotice)
-	return features
-}
-
 func (s *AppStore) setWatchdogLocked(status protocol.WatchdogStatus) {
 	count := 0
 	for _, alert := range status.Alerts {
@@ -309,7 +251,7 @@ func (s *AppStore) OpenWorkflowJob(id string) {
 func (s *AppStore) SubmitWorkflow(req protocol.WorkflowRequest) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing || s.snap.WorkerOnly || s.snap.Submitting || s.streams.ctx == nil || s.snap.Busy {
+	if s.closing || s.snap.WorkerOnly || s.snap.Submitting || s.api == nil || s.snap.Connection != Connected || s.snap.Busy {
 		return
 	}
 	req.Stages = copySlice(req.Stages)
@@ -325,7 +267,7 @@ func (s *AppStore) SubmitWorkflow(req protocol.WorkflowRequest) {
 		value := *req.PassSummary
 		req.PassSummary = &value
 	}
-	api, ctx, session := s.api, s.streams.ctx, s.sessionRevision
+	api, ctx, session := s.api, s.ctx, s.sessionRevision
 	s.snap.Submitting, s.snap.Submission = true, Submission{}
 	s.changedLocked()
 	s.wg.Go(func() {
@@ -362,10 +304,10 @@ type clusterAction func(context.Context, *client.API) (func() Notice, error)
 func (s *AppStore) actOnCluster(area string, topics refreshTopics, run clusterAction) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing || s.snap.WorkerOnly || s.snap.Busy || s.snap.AdminBusy != "" || s.streams.ctx == nil {
+	if s.closing || s.snap.WorkerOnly || s.snap.Busy || s.snap.AdminBusy != "" || s.api == nil || s.snap.Connection != Connected {
 		return
 	}
-	api, ctx := s.api, s.streams.ctx
+	api, ctx, session := s.api, s.ctx, s.sessionRevision
 	s.snap.AdminBusy = area
 	s.setAdminNoticeLocked(area, Notice{})
 	s.changedLocked()
@@ -373,7 +315,7 @@ func (s *AppStore) actOnCluster(area string, topics refreshTopics, run clusterAc
 		apply, err := run(ctx, api)
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if ctx.Err() != nil || s.closing || s.snap.WorkerOnly || s.api != api {
+		if s.closing || s.snap.WorkerOnly || s.api != api || s.sessionRevision != session {
 			return
 		}
 		s.snap.AdminBusy = ""
