@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -154,6 +155,11 @@ func run(ctx context.Context, args []string) error {
 				}
 				return fmt.Errorf("%s: %w", *out, os.ErrExist)
 			}
+			dataDir, err := filepath.Abs(*out + ".data")
+			if err != nil {
+				return err
+			}
+			cfg.DataDir = dataDir
 			if _, err := bridge.PairWorker(ctx, &cfg, *pairCode, "", ""); err != nil {
 				return err
 			}

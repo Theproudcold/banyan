@@ -72,16 +72,16 @@ func printWatchdogStatus(out io.Writer, status protocol.WatchdogStatus) error {
 	}
 	unacknowledged := 0
 	for _, alert := range status.Alerts {
-		if !alert.Acknowledged {
+		if !alert.Acknowledged && alert.ResolvedAt.IsZero() {
 			unacknowledged++
 		}
 	}
 	fmt.Fprintf(table, "Alerts: %d (%d unacknowledged)\n", len(status.Alerts), unacknowledged)
 	if len(status.Alerts) > 0 {
-		fmt.Fprintln(table, "Alert ID\tJob ID\tKind\tSeverity\tAction\tAcknowledged\tDetail")
+		fmt.Fprintln(table, "Alert ID\tJob ID\tKind\tSeverity\tAction\tAcknowledged\tResolved\tDetail")
 		for _, alert := range status.Alerts {
-			fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%t\t%s\n", alert.AlertID, alert.JobID, alert.Kind,
-				alert.Severity, alert.ActionTaken, alert.Acknowledged, cliTableCell(alert.Detail))
+			fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%t\t%t\t%s\n", alert.AlertID, alert.JobID, alert.Kind,
+				alert.Severity, alert.ActionTaken, alert.Acknowledged, !alert.ResolvedAt.IsZero(), cliTableCell(alert.Detail))
 		}
 	}
 	return table.Flush()

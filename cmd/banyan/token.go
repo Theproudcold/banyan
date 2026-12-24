@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -68,9 +69,10 @@ func runToken(ctx context.Context, args []string, stdout, stderr io.Writer) erro
 
 func printTokenList(out io.Writer, tokens []hub.TokenInfo) error {
 	table := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(table, "Node ID\tSource\tCreated at (UTC)")
+	fmt.Fprintln(table, "Node ID\tSource\tScope\tTarget\tCreated at (UTC)")
 	for _, token := range tokens {
-		fmt.Fprintf(table, "%s\t%s\t%s\n", cliTableCell(token.NodeID), token.Source, adminTime(token.CreatedAt))
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", cliTableCell(token.NodeID), token.Source,
+			cliTableCell(cmp.Or(token.Scope, "-")), cliTableCell(cmp.Or(token.Target, "-")), adminTime(token.CreatedAt))
 	}
 	return table.Flush()
 }

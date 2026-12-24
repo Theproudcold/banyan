@@ -218,6 +218,9 @@ func (server *Server) nodeSummary(ctx context.Context) string {
 		Version      string              `json:"version"`
 		GlobalPaused bool                `json:"global_paused"`
 		Nodes        []protocol.NodeInfo `json:"nodes"`
+		DeviceGroups map[string]struct {
+			Aliases []protocol.NodeInfo `json:"aliases"`
+		} `json:"device_groups"`
 	}
 	if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&status) != nil {
 		return ""
@@ -227,15 +230,28 @@ func (server *Server) nodeSummary(ctx context.Context) string {
 	if status.Version != "" && status.Version != version.Version {
 		fmt.Fprintf(server.diag, "Banyan MCP %s 与 Hub %s 版本不一致，请检查客户端配置的可执行文件路径\n", version.Version, protocol.CleanSessionText(status.Version, 32))
 	}
-	for _, node := range status.Nodes {
+	seen := make(map[string]struct{}, len(status.Nodes))
+	appendNode := func(node protocol.NodeInfo) {
 		if !node.Online || node.NodeID == "" {
-			continue
+			return
 		}
+		if _, dup := seen[node.NodeID]; dup {
+			return
+		}
+		seen[node.NodeID] = struct{}{}
 		switch node.Role {
 		case protocol.Runner, protocol.Server:
 			workers = append(workers, "- 副机 "+nodeSummaryLine(node, status.GlobalPaused))
 		case protocol.Workstation:
 			workstations = append(workstations, "- 工作站 "+nodeSummaryLine(node, status.GlobalPaused))
+		}
+	}
+	for _, node := range status.Nodes {
+		appendNode(node)
+	}
+	for _, group := range status.DeviceGroups {
+		for _, alias := range group.Aliases {
+			appendNode(alias)
 		}
 	}
 	if len(workers) == 0 {
@@ -711,7 +727,10 @@ func (server *Server) call(ctx context.Context, in toolInvocation) toolResult {
 		if err != nil {
 			return fail(err)
 		}
-		return toolResult{Content: []protocol.MCPContent{{Type: "text", Text: string(data)}}}
+		return toolResult{
+			Content: []protocol.MCPContent{{Type: "text", Text: string(data)}},
+			IsError: !args.Async && (workflow.Status == protocol.Failed || workflow.Status == protocol.Cancelled),
+		}
 	case "watchdog_inspect":
 		var args struct {
 			Scan    bool   `json:"scan"`
@@ -1183,12 +1202,14 @@ func renderJob(job protocol.JobRecord) toolResult {
 	}
 	view := struct {
 		protocol.JobResult
-		NodeID      string               `json:"node_id"`
-		Kind        string               `json:"kind"`
-		Session     *protocol.JobSession `json:"session,omitempty"`
-		ParentJobID string               `json:"parent_job_id,omitempty"`
-		ThreadRef   string               `json:"thread_ref,omitempty"`
-	}{job.JobResult, job.NodeID, job.Request.Kind, job.Session, job.Request.ParentJobID, job.Request.ThreadRef}
+		NodeID         string               `json:"node_id"`
+		Kind           string               `json:"kind"`
+		Session        *protocol.JobSession `json:"session,omitempty"`
+		ParentJobID    string               `json:"parent_job_id,omitempty"`
+		ThreadRef      string               `json:"thread_ref,omitempty"`
+		DeliveryPath   string               `json:"delivery_path,omitempty"`
+		DeliveryRegion string               `json:"delivery_region,omitempty"`
+	}{job.JobResult, job.NodeID, job.Request.Kind, job.Session, job.Request.ParentJobID, job.Request.ThreadRef, job.DeliveryPath, job.DeliveryRegion}
 	raw, _ := json.Marshal(view)
 	content := append([]protocol.MCPContent{{Type: "text", Text: string(raw)}}, images...)
 	return toolResult{Content: content, IsError: job.Status == protocol.Failed || job.Status == protocol.Cancelled}
