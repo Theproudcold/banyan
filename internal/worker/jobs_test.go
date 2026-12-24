@@ -22,6 +22,7 @@ import (
 	"banyan/internal/config"
 	"banyan/internal/gitsync"
 	"banyan/internal/hub"
+	"banyan/internal/logclean"
 	"banyan/internal/protocol"
 )
 
@@ -790,5 +791,39 @@ func writeFixture(t *testing.T, root, name, content string) {
 	}
 	if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestJobOutputEnforcesArtifactFileLimit(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "artifact-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	output := &jobOutput{
+		file:      file,
+		fileLimit: 100,
+		cleaner:   logclean.NewStreamCleaner("cmd", 4096),
+	}
+	chunk := bytes.Repeat([]byte("a"), 80)
+	if n, err := output.write(chunk, false); err != nil || n != len(chunk) {
+		t.Fatalf("first write: %d, %v", n, err)
+	}
+	if n, err := output.write(chunk, false); err != nil || n != len(chunk) {
+		t.Fatalf("second write: %d, %v", n, err)
+	}
+	if n, err := output.write(chunk, false); err != nil || n != len(chunk) {
+		t.Fatalf("third write: %d, %v", n, err)
+	}
+	data, err := os.ReadFile(file.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMarker := "\n[banyan: artifact log truncated at limit]\n"
+	if !strings.HasSuffix(string(data), wantMarker) || len(data) != 100+len(wantMarker) {
+		t.Fatalf("artifact size=%d content=%q", len(data), string(data))
+	}
+	if summary := output.cleaner.Finish(); summary.RawBytes != 240 {
+		t.Fatalf("cleaner RawBytes=%d, want 240", summary.RawBytes)
 	}
 }

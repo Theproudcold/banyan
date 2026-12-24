@@ -29,6 +29,7 @@ type capabilityWatcher struct {
 	resolveBin                  func(string) (string, bool)
 	probeVersion                func(context.Context, string, []string, map[string]string) (string, error)
 	probeDevices                func(context.Context) protocol.DeviceCapabilities
+	probeTools                  func(context.Context, []string) map[string]string
 	toolProbeAt                 time.Time // Guarded by gate.
 	toolFingerprint             string
 
@@ -58,6 +59,7 @@ func newCapabilityWatcher(worker *Worker) *capabilityWatcher {
 		resolveBin:    agent.ResolveBin,
 		probeVersion:  agent.ProbeVersionWithEnv,
 		probeDevices:  probeDevices,
+		probeTools:    probeVersions,
 		gate:          make(chan struct{}, 1),
 		scanNow:       make(chan struct{}, 1),
 		probeNow:      make(chan struct{}, 1),
@@ -93,6 +95,17 @@ func WithCapabilityProbes(
 		}
 		if devices != nil {
 			worker.discovery.probeDevices = devices
+		}
+		if version != nil || devices != nil {
+			worker.discovery.probeTools = func(context.Context, []string) map[string]string { return nil }
+		}
+	}
+}
+
+func WithToolVersionProbe(fn func(context.Context, []string) map[string]string) Option {
+	return func(worker *Worker) {
+		if fn != nil {
+			worker.discovery.probeTools = fn
 		}
 	}
 }

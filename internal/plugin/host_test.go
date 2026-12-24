@@ -566,3 +566,32 @@ func TestPluginStartupNoiseAndDiagnostics(t *testing.T) {
 		})
 	}
 }
+
+func TestPluginReadDiscardsUnsolicitedNotifications(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc := &process{
+		out:      r,
+		frames:   make(chan protocol.RPCMessage, 4),
+		stopped:  make(chan struct{}),
+		readDone: make(chan struct{}),
+		kill:     func() {},
+	}
+	go proc.read()
+	for i := range 20 {
+		fmt.Fprintf(w, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"n\":%d}}\n", i)
+	}
+	fmt.Fprintln(w, `{"jsonrpc":"2.0","id":1,"result":{"ok":true}}`)
+	_ = w.Close()
+	select {
+	case frame := <-proc.frames:
+		if string(frame.ID) != "1" {
+			t.Fatalf("unexpected frame: %+v", frame)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("unsolicited notifications filled channel and blocked response")
+	}
+	<-proc.readDone
+}

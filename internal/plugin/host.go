@@ -44,6 +44,7 @@ type Host struct {
 	closed    atomic.Bool
 	idleWG    sync.WaitGroup
 	retiredWG sync.WaitGroup
+	stopWG    sync.WaitGroup
 }
 
 type instance struct {
@@ -131,6 +132,7 @@ func (host *Host) Close() {
 	host.closed.Store(true)
 	host.mu.Unlock()
 	host.stopProcesses(true)
+	host.stopWG.Wait()
 	host.retiredWG.Wait()
 	host.idleWG.Wait()
 }
@@ -153,6 +155,10 @@ func (host *Host) stopInstance(item *instance, wait bool) {
 	proc := item.proc
 	item.mu.Unlock()
 	if proc != nil {
+		if !wait && proc.self {
+			host.stopWG.Go(proc.stop)
+			return
+		}
 		proc.stop()
 		if wait {
 			<-proc.done
@@ -717,6 +723,10 @@ func (proc *process) read() {
 			continue
 		}
 		skipped = 0
+		if frame.Method != "" && len(frame.ID) == 0 {
+			// Discard unsolicited notifications so idle pipes cannot fill and deadlock.
+			continue
+		}
 		select {
 		case proc.frames <- frame:
 		case <-proc.stopped:

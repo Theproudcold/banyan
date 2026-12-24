@@ -133,8 +133,13 @@ func TestPruneBranches(t *testing.T) {
 	tree := testGit(t, dir, "rev-parse", "HEAD^{tree}")
 	commitAt := func(stamp time.Time) string {
 		t.Helper()
-		t.Setenv("GIT_COMMITTER_DATE", stamp.Format(time.RFC3339))
-		return testGit(t, dir, "commit-tree", tree, "-m", stamp.String())
+		data, err := gitWithEnv(t.Context(), dir, nil, "", []string{"GIT_COMMITTER_DATE=" + stamp.Format(time.RFC3339)},
+			"-c", "user.name=Banyan Test", "-c", "user.email=banyan@example.invalid", "-c", "commit.gpgsign=false",
+			"commit-tree", tree, "-m", stamp.String())
+		if err != nil {
+			t.Fatalf("git commit-tree: %v", err)
+		}
+		return strings.TrimSpace(string(data))
 	}
 	stale := commitAt(now.Add(-30 * 24 * time.Hour))
 	recent := commitAt(now.Add(-time.Hour))
@@ -584,6 +589,38 @@ func TestAcquireWriteBranchOverlayAndContinuation(t *testing.T) {
 	}
 }
 
+func TestEnsureWorktreeRecoversFromOrphanSlotDir(t *testing.T) {
+	repo := initRepository(t)
+	payload, err := PrepareSnapshotContext(t.Context(), repo, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := AddBundle(t.Context(), repo, payload); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	manager, err := NewManagerWithWorktrees(root, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary, err := manager.Acquire(t.Context(), payload, WriteBranch, "primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Plant an empty orphaned worktree directory without a valid .git file.
+	slotDir := filepath.Join(root, ".banyan", "worktrees", payload.RepoID, "slot-1")
+	if err := os.MkdirAll(slotDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	second, err := manager.Acquire(t.Context(), payload, WriteBranch, "second")
+	if err != nil {
+		primary.Release()
+		t.Fatalf("failed to recover orphaned worktree slot: %v", err)
+	}
+	second.Release()
+	primary.Release()
+}
+
 func initRepository(t *testing.T) string {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -626,5 +663,17 @@ func expectFile(t *testing.T, dir, name string, want []byte) {
 	got, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("%s = %q, wanted %q (%v)", name, got, want, err)
+	}
+}
+
+func TestGitWithEnvStripsInheritedGitVars(t *testing.T) {
+	dir := initRepository(t)
+	// Invalid GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT would cause git to fail if inherited.
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'bad syntax")
+	t.Setenv("GIT_CONFIG_COUNT", "not-a-number")
+	t.Setenv("GIT_SSH_COMMAND", "false")
+	out, err := gitWithEnv(t.Context(), dir, nil, "", nil, "rev-parse", "--short", "HEAD")
+	if err != nil || len(strings.TrimSpace(string(out))) == 0 {
+		t.Fatalf("gitWithEnv failed with poisoned GIT_* env vars: out=%q err=%v", out, err)
 	}
 }

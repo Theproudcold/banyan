@@ -466,6 +466,13 @@ func (manager *Manager) ensureWorktree(ctx context.Context, primary, dir, head s
 	if gitDir, err := resolveLinkedGitDir(gitFile, worktrees); err == nil {
 		return gitDir, nil
 	}
+	if _, statErr := os.Lstat(dir); statErr == nil {
+		worktreesRoot := filepath.Join(manager.root, ".banyan", "worktrees")
+		if rel, relErr := filepath.Rel(worktreesRoot, dir); relErr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			// Only remove an empty orphaned slot; never destroy local data in a nonempty checkout.
+			_ = os.Remove(dir)
+		}
+	}
 	if _, err := git(ctx, primary, nil, "", "worktree", "prune", "--expire", "now"); err != nil {
 		return "", err
 	}
@@ -1397,9 +1404,7 @@ func gitWithEnv(ctx context.Context, dir string, input []byte, index string, env
 	cmd.Dir = dir
 	for _, pair := range cmd.Environ() {
 		key, _, _ := strings.Cut(pair, "=")
-		switch strings.ToUpper(key) {
-		case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-			"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_GRAFT_FILE":
+		if strings.HasPrefix(strings.ToUpper(key), "GIT_") {
 			continue
 		}
 		cmd.Env = append(cmd.Env, pair)

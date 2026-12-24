@@ -74,6 +74,8 @@ type Worker struct {
 	logDrops     atomic.Uint64
 	connection   atomic.Pointer[ConnectionStatus]
 	jobs         sync.WaitGroup
+	rpcs         sync.WaitGroup
+	heavyRPC     chan struct{}
 }
 
 type activeJob struct {
@@ -191,9 +193,10 @@ func newWorker(cfg config.Config, stdio bool, options ...Option) (*Worker, error
 		transferWorkspace: workspace, transferRoots: roots, transferSlot: make(chan struct{}, 1),
 		interval: time.Duration(cfg.HeartbeatIntervalMS) * time.Millisecond,
 		active:   make(map[string]activeJob), pending: make(map[string]protocol.JobResult),
-		wake:   make(chan struct{}, 1),
-		logCh:  make(chan protocol.JobLogPayload, 128),
-		logger: log.New(io.Discard, "", 0),
+		wake:     make(chan struct{}, 1),
+		logCh:    make(chan protocol.JobLogPayload, 128),
+		heavyRPC: make(chan struct{}, 8),
+		logger:   log.New(io.Discard, "", 0),
 	}
 	worker.discovery = newCapabilityWatcher(worker)
 	for _, option := range options {
@@ -269,6 +272,7 @@ func (worker *Worker) Run(ctx context.Context) error {
 	}
 	defer worker.jobs.Wait()
 	defer worker.plugins.Close()
+	defer worker.rpcs.Wait()
 	waitMaintenance := worker.startMaintenance(ctx)
 	defer waitMaintenance()
 	backoff := initialBackoff
@@ -319,6 +323,7 @@ func (worker *Worker) RunStdio(ctx context.Context, in io.Reader, out io.Writer)
 	sessionCtx, cancel := context.WithCancel(ctx)
 	defer worker.jobs.Wait()
 	defer worker.plugins.Close()
+	defer worker.rpcs.Wait()
 	defer cancel()
 
 	conn, err := transport.DialStdio(sessionCtx, in, out, func() error {
@@ -378,9 +383,9 @@ func (worker *Worker) runMaintenance(ctx context.Context) {
 	for id := range worker.pending {
 		protected[id] = struct{}{}
 	}
-	// Hold off new jobs until the artifact scan has finished.
-	removed, freed, err := worker.artifacts.Prune(now, artifactAge, artifactBytes, protected)
 	worker.mu.Unlock()
+	// Snapshot protected jobs and prune artifacts outside worker.mu.
+	removed, freed, err := worker.artifacts.Prune(now, artifactAge, artifactBytes, protected)
 	if removed > 0 {
 		worker.logf("pruned %d artifacts (%d bytes)", removed, freed)
 	}
@@ -647,7 +652,7 @@ func (worker *Worker) sampleRegistration() protocol.NodeInfo {
 }
 
 func (worker *Worker) send(conn *transport.Link, kind protocol.MessageType, id string, payload any) error {
-	envelope, err := protocol.NewEnvelope(kind, id, worker.runtimeConfig().cfg.NodeID, payload)
+	envelope, err := protocol.NewEnvelope(kind, id, worker.info.NodeID, payload)
 	if err != nil {
 		return err
 	}
@@ -711,7 +716,7 @@ func (worker *Worker) receive(ctx, rpcCtx context.Context, conn *transport.Link,
 		worker.applyPause(state)
 	case protocol.ReadArtifact, protocol.SyncRepo, protocol.PluginDiscover, protocol.FetchFiles, protocol.RefreshNode, protocol.ProbeReady,
 		protocol.GetNodeConfig, protocol.UpdateNodeConfig:
-		go worker.reply(rpcCtx, envelope, replies)
+		worker.rpcs.Go(func() { worker.reply(rpcCtx, envelope, replies) })
 	}
 	return nil
 }

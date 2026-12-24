@@ -218,3 +218,15 @@ func TestFetchPullAndByteLimits(t *testing.T) {
 		t.Fatalf("cancelled fetch: %v", err)
 	}
 }
+
+func TestFetchReadOmitsSHA256WhenIncomplete(t *testing.T) {
+	node, workspace := newTransferWorker(t, nil)
+	big := strings.Repeat("a\n", (64<<20)/2+512)
+	writeFixture(t, workspace, "big.log", big)
+	res := fetchFromWorker(t, node, protocol.FetchFilesRequest{
+		Mode: "read", SourceDir: ".", Path: "big.log", Offset: 1, Limit: 5,
+	})
+	if res.Error != "" || !res.Truncated || res.SHA256 != "" {
+		t.Fatalf("expected truncated read without SHA256, got truncated=%v sha256=%q err=%q", res.Truncated, res.SHA256, res.Error)
+	}
+}
