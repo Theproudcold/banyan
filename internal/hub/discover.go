@@ -53,9 +53,10 @@ type DiscoveredHub struct {
 }
 
 type DiscoveryResponder struct {
-	conn *net.UDPConn
-	done chan struct{}
-	name atomic.Pointer[string]
+	conn   *net.UDPConn
+	done   chan struct{}
+	closed atomic.Bool
+	name   atomic.Pointer[string]
 }
 
 // StartDiscoveryResponder listens for IPv4 probes and replies to each sender.
@@ -76,6 +77,7 @@ func StartDiscoveryResponderWithTLS(listenAddr, hubName string, httpPort int, us
 	if err != nil {
 		return nil, err
 	}
+	disableUDPConnReset(conn)
 	responder := &DiscoveryResponder{conn: conn, done: make(chan struct{})}
 	responder.SetHubName(hubName)
 	go responder.serve(httpPort, useTLS, onlineCount, logger)
@@ -87,6 +89,7 @@ func (responder *DiscoveryResponder) Addr() net.Addr { return responder.conn.Loc
 
 // Close stops the responder and waits for its receive loop to exit.
 func (responder *DiscoveryResponder) Close() error {
+	responder.closed.Store(true)
 	err := responder.conn.Close()
 	<-responder.done
 	if errors.Is(err, net.ErrClosed) {
@@ -102,13 +105,19 @@ func (responder *DiscoveryResponder) serve(httpPort int, useTLS bool, onlineCoun
 	// A full-size receive buffer lets us ignore oversized datagrams on Windows too.
 	var buffer [1 << 16]byte
 	response := DiscoverResponse{Magic: DiscoverMagic, HTTPPort: httpPort, Version: version.Version, TLS: useTLS}
+	var lastWarn time.Time
 	for {
 		n, sender, err := responder.conn.ReadFromUDPAddrPort(buffer[:])
 		if err != nil {
-			if logger != nil && !errors.Is(err, net.ErrClosed) {
+			if responder.closed.Load() || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if logger != nil && time.Since(lastWarn) >= 10*time.Second {
+				lastWarn = time.Now()
 				logger.Printf("warning: discovery receive failed: %v", err)
 			}
-			return
+			time.Sleep(50 * time.Millisecond)
+			continue
 		}
 		var request DiscoverRequest
 		if n > 1024 || json.Unmarshal(buffer[:n], &request) != nil || request.Magic != DiscoverMagic {

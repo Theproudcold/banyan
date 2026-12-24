@@ -247,7 +247,7 @@ func TestWorkflowCrossNodeRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, variant := range []string{"inline", "encoded", "artifact", "chain", "empty"} {
+	for _, variant := range []string{"inline", "encoded", "artifact", "chain", "noop-middle", "empty"} {
 		t.Run(variant, func(t *testing.T) {
 			stages := []protocol.WorkflowStageSpec{
 				{Name: "Draft", Agent: "claude", ExtraArgs: []string{"draft", variant}},
@@ -255,6 +255,10 @@ func TestWorkflowCrossNodeRelay(t *testing.T) {
 			if variant == "chain" {
 				stages = append(stages, protocol.WorkflowStageSpec{
 					Name: "Refine", Agent: "claude", ExtraArgs: []string{"review", "inline"},
+				})
+			} else if variant == "noop-middle" {
+				stages = append(stages, protocol.WorkflowStageSpec{
+					Name: "Verify", Agent: "claude", ExtraArgs: []string{"noop"},
 				})
 			}
 			stages = append(stages, protocol.WorkflowStageSpec{
@@ -288,8 +292,15 @@ func TestWorkflowCrossNodeRelay(t *testing.T) {
 				}
 				return
 			}
+			diffSource := prev
+			if variant == "noop-middle" {
+				diffSource = final.Stages[0]
+				if prev.DiffBytes != 0 {
+					t.Fatalf("expected noop middle stage to have no diff, got %d", prev.DiffBytes)
+				}
+			}
 			if !input.IncludeOverlay || len(input.Snapshot.DiffPatch) == 0 ||
-				input.Snapshot.SnapshotHash == base.SnapshotHash || prev.DiffBytes == 0 {
+				input.Snapshot.SnapshotHash == base.SnapshotHash || diffSource.DiffBytes == 0 {
 				t.Fatal("cross-node patch or its metadata is missing")
 			}
 			if variant == "artifact" && (prev.DiffArtifactID == "" || prev.DiffPatch != "") {
@@ -613,6 +624,8 @@ func TestWorkflowAgentProcess(t *testing.T) {
 		write("reviewed.txt", "cross-node review\n")
 	case "fail":
 		t.Fatal("fixture stage failed")
+	case "noop":
+		fmt.Println("review finished without edits")
 	case "no-handoff":
 		if string(prompt) != "Implement change" {
 			t.Fatalf("unexpected handoff: %q", prompt)
@@ -631,5 +644,48 @@ func TestWorkflowAgentProcess(t *testing.T) {
 		gate, marker := os.Getenv("BANYAN_WORKFLOW_TEST_GATE"), os.Args[5]
 		write(filepath.Join(gate, marker), "started")
 		waitForWorkflowAgent(t, gate, "release-"+marker)
+	}
+}
+
+func TestWorkflowStageCapAndRedaction(t *testing.T) {
+	stages := make([]protocol.WorkflowStageSpec, maxWorkflowStages+1)
+	for i := range stages {
+		stages[i] = protocol.WorkflowStageSpec{Agent: "claude"}
+	}
+	if err := validateWorkflowRequest(protocol.WorkflowRequest{
+		Mode: protocol.WorkflowRelay, RepoPath: "repo", Stages: stages,
+	}); err == nil || !strings.Contains(err.Error(), "at most") {
+		t.Fatalf("expected max stage error, got %v", err)
+	}
+
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir = sessionToken, t.TempDir()
+	mesh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mesh.Close)
+	done := make(chan struct{})
+	state := &workflowState{
+		record: protocol.WorkflowRecord{
+			WorkflowID: requestID(), Mode: protocol.WorkflowRelay, Status: protocol.Running,
+			Stages: []protocol.WorkflowStageResult{{Index: 0, Name: "s1", Status: protocol.Running}},
+		},
+		done: done,
+	}
+	mesh.updateWorkflow(state, func(record *protocol.WorkflowRecord) {
+		record.Error = "Bearer top-secret-workflow-error"
+		record.Stages[0].Summary = "token=top-secret-summary"
+		record.Stages[0].Error = "api_key=top-secret-stage-error"
+		record.Stages[0].ErrorHighlights = []string{"password=top-secret-highlight"}
+	})
+	snap := state.snapshot()
+	for _, secret := range []string{"top-secret-workflow-error", "top-secret-summary", "top-secret-stage-error", "top-secret-highlight"} {
+		if strings.Contains(snap.Error, secret) ||
+			strings.Contains(snap.Stages[0].Summary, secret) ||
+			strings.Contains(snap.Stages[0].Error, secret) ||
+			strings.Contains(strings.Join(snap.Stages[0].ErrorHighlights, " "), secret) {
+			t.Fatalf("workflow persisted unredacted secret %q: %+v", secret, snap)
+		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -124,7 +125,7 @@ func (stream *jobLogStream) append(chunk protocol.JobLogPayload) {
 	if stream.chunks == nil {
 		stream.chunks = make([]protocol.JobLogPayload, maxJobLogChunks)
 	}
-	for stream.count == len(stream.chunks) || stream.bytes+len(chunk.Chunk) > maxJobLogBytes {
+	for stream.count > 0 && (stream.count == len(stream.chunks) || stream.bytes+len(chunk.Chunk) > maxJobLogBytes) {
 		stream.bytes -= len(stream.chunks[stream.start].Chunk)
 		stream.chunks[stream.start] = protocol.JobLogPayload{}
 		stream.start = (stream.start + 1) % len(stream.chunks)
@@ -387,24 +388,39 @@ func (hub *Hub) waitForJobLog(ctx context.Context, id, pattern string) (protocol
 		defer hub.unsubscribeJobLog(id, subscriber)
 	}
 
-	var fragment strings.Builder
+	fragments := make(map[string]*strings.Builder)
+	appendFragment := func(stream, text string) {
+		frag := fragments[stream]
+		if frag == nil {
+			frag = &strings.Builder{}
+			fragments[stream] = frag
+		}
+		remaining := maxJobLogBytes - frag.Len()
+		if remaining <= 0 {
+			return
+		}
+		if len(text) > remaining {
+			text = text[:remaining]
+		}
+		frag.WriteString(text)
+	}
 	var lastSeq uint64
 	scan := func(chunk protocol.JobLogPayload) (string, bool) {
 		if lastSeq != 0 && chunk.Seq != 0 && chunk.Seq != lastSeq+1 {
-			fragment.Reset()
+			clear(fragments)
 		}
 		lastSeq = chunk.Seq
 		for text := chunk.Chunk; text != ""; {
 			head, rest, complete := strings.Cut(text, "\n")
 			if !complete {
-				fragment.WriteString(head)
+				appendFragment(chunk.Stream, head)
 				break
 			}
 			line := head
-			if fragment.Len() > 0 {
-				fragment.WriteString(head)
-				line = fragment.String()
-				fragment.Reset()
+			if frag := fragments[chunk.Stream]; frag != nil && frag.Len() > 0 {
+				appendFragment(chunk.Stream, head)
+				line = frag.String()
+				frag.Reset()
 			}
 			line = strings.TrimSuffix(line, "\r")
 			if matches(line) {
@@ -447,8 +463,17 @@ func (hub *Hub) waitForJobLog(ctx context.Context, id, pattern string) (protocol
 			}
 		}
 	}
-	if line := strings.TrimSuffix(fragment.String(), "\r"); job.Terminal() && fragment.Len() > 0 && matches(line) {
-		job.Ready, job.MatchedLine = new(true), line
+	if job.Terminal() {
+		for _, stream := range slices.Sorted(maps.Keys(fragments)) {
+			frag := fragments[stream]
+			if frag == nil || frag.Len() == 0 {
+				continue
+			}
+			if line := strings.TrimSuffix(frag.String(), "\r"); matches(line) {
+				job.Ready, job.MatchedLine = new(true), line
+				break
+			}
+		}
 	}
 	return job, ok
 }
@@ -871,7 +896,7 @@ func (hub *Hub) selectJobNode(selector protocol.ScheduleSelector, gui bool) (pro
 		return protocol.NodeInfo{}, errPaused
 	}
 	nodes := hub.schedulingNodes()
-	return selectNode(nodes, selector, gui || requiresGUI(nodes, selector))
+	return selectNode(nodes, selector, gui)
 }
 
 func (hub *Hub) snapshotFor(w http.ResponseWriter, r *http.Request, path string, overlay bool, selector protocol.ScheduleSelector, gui bool, kind string) (*protocol.SyncPayload, string, bool) {

@@ -235,3 +235,29 @@ func TestWatchdogActivityAndRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestPerNodePluginGUIScheduling(t *testing.T) {
+	nodes := []protocol.NodeInfo{
+		{
+			NodeID: "win-gui", OS: "windows", Role: protocol.Runner, Online: true,
+			Plugins: []protocol.PluginSummary{{Name: "chrome-devtools", GUIExclusive: true, Capabilities: []string{"browser", "chrome-devtools"}}},
+			Metrics: protocol.NodeMetrics{InteractiveDesktopOK: false},
+		},
+		{
+			NodeID: "linux-headless", OS: "linux", Role: protocol.Server, Online: true,
+			Plugins: []protocol.PluginSummary{{Name: "chrome-devtools", GUIExclusive: false, Capabilities: []string{"chrome-devtools"}}},
+			Metrics: protocol.NodeMetrics{InteractiveDesktopOK: false},
+		},
+	}
+	got, err := SelectNode(nodes, protocol.ScheduleSelector{RequirePlugin: "chrome-devtools"})
+	if err != nil || got.NodeID != "linux-headless" {
+		t.Fatalf("auto chrome-devtools = %q, %v; want linux-headless", got.NodeID, err)
+	}
+	got, err = SelectNode(nodes, protocol.ScheduleSelector{RequirePlugin: "chrome-devtools", TargetNode: "linux-headless"})
+	if err != nil || got.NodeID != "linux-headless" {
+		t.Fatalf("targeted linux chrome-devtools = %q, %v", got.NodeID, err)
+	}
+	if _, err := SelectNode(nodes, protocol.ScheduleSelector{RequirePlugin: "chrome-devtools", TargetNode: "win-gui"}); err == nil {
+		t.Fatal("windows GUI chrome-devtools should require an interactive desktop")
+	}
+}

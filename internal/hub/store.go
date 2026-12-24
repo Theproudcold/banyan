@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"banyan/internal/atomicfile"
 	"banyan/internal/protocol"
 	"banyan/internal/secretstore"
 )
@@ -25,6 +26,8 @@ type JobStats struct {
 	TotalSavedBytes    uint64 `json:"total_saved_bytes"`
 }
 
+const maxPruneBatch = 32
+
 type JobStore struct {
 	recordCipher func() (cipher.AEAD, error)
 	// Writers take a job stripe before mu and release mu for disk I/O.
@@ -33,6 +36,7 @@ type JobStore struct {
 	mu             sync.RWMutex
 	dir            string
 	jobs           map[string]storedJob
+	active         map[string]struct{}
 	bySession      map[string]map[string]struct{}
 	byAutoOwner    map[autoOwnerKey]map[string]struct{}
 	sessionOrder   uint64
@@ -61,11 +65,45 @@ func OpenJobStore(dataDir string) (*JobStore, error) {
 	if err != nil {
 		return nil, err
 	}
+	var cipherMu sync.Mutex
+	var cachedCipher cipher.AEAD
 	store := &JobStore{
-		recordCipher: sync.OnceValues(func() (cipher.AEAD, error) {
-			return secretstore.NewRecordCipher(filepath.Join(dataDir, "jobs", "private"))
-		}),
-		dir: dir, jobs: make(map[string]storedJob),
+		recordCipher: func() (cipher.AEAD, error) {
+			cipherMu.Lock()
+			defer cipherMu.Unlock()
+			if cachedCipher != nil {
+				return cachedCipher, nil
+			}
+			aead, err := secretstore.NewRecordCipherWithState(filepath.Join(dataDir, "jobs", "private"), func() (bool, error) {
+				entries, err := os.ReadDir(dir)
+				if err != nil {
+					return false, err
+				}
+				for _, entry := range entries {
+					id := strings.TrimSuffix(entry.Name(), ".json")
+					if entry.IsDir() || id == entry.Name() || !protocol.ValidJobID(id) {
+						continue
+					}
+					data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+					if err != nil {
+						return false, err
+					}
+					var probe struct {
+						ProtectedRequest []byte `json:"protected_request"`
+					}
+					if json.Unmarshal(data, &probe) == nil && len(probe.ProtectedRequest) > 0 {
+						return true, nil
+					}
+				}
+				return false, nil
+			})
+			if err != nil {
+				return nil, err
+			}
+			cachedCipher = aead
+			return aead, nil
+		},
+		dir: dir, jobs: make(map[string]storedJob), active: make(map[string]struct{}),
 		bySession: make(map[string]map[string]struct{}), byAutoOwner: make(map[autoOwnerKey]map[string]struct{}),
 	}
 	raw, err := os.ReadFile(filepath.Join(dir, "stats.json"))
@@ -108,8 +146,10 @@ func OpenJobStore(dataDir string) (*JobStore, error) {
 			}
 			var request protocol.JobRequest
 			if err := json.Unmarshal(plain, &request); err != nil {
+				clear(plain)
 				return nil, err
 			}
+			clear(plain)
 			job.Request = request
 			job.ProtectedRequest = nil
 		}
@@ -117,6 +157,8 @@ func OpenJobStore(dataDir string) (*JobStore, error) {
 		store.indexLocked(job)
 		if job.Terminal() {
 			store.liveStats.add(job.JobRecord)
+		} else {
+			store.active[id] = struct{}{}
 		}
 		store.sessionOrder = max(store.sessionOrder, job.SessionOrder)
 	}
@@ -208,6 +250,7 @@ func (store *JobStore) persist(record, existing storedJob, exists bool) error {
 			return err
 		}
 		safe.ProtectedRequest = aead.Seal(nil, nil, plain, []byte("job:"+record.JobID))
+		clear(plain)
 	}
 	if err := store.writeJSON(record.JobID+".json", safe); err != nil {
 		return err
@@ -238,6 +281,9 @@ func (store *JobStore) persist(record, existing storedJob, exists bool) error {
 	}
 	if record.Terminal() {
 		store.liveStats.add(record.JobRecord)
+		delete(store.active, record.JobID)
+	} else {
+		store.active[record.JobID] = struct{}{}
 	}
 	store.jobs[record.JobID] = record
 	if reindex {
@@ -258,23 +304,7 @@ func (store *JobStore) writeJSON(name string, value any) error {
 	if err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(store.dir, ".job-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	_, err = file.Write(append(raw, '\n'))
-	if err == nil {
-		err = file.Sync()
-	}
-	closeErr := file.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(file.Name(), filepath.Join(store.dir, name))
+	return atomicfile.WritePrivate(filepath.Join(store.dir, name), append(raw, '\n'))
 }
 
 func (store *JobStore) Get(id string) (protocol.JobRecord, bool) {
@@ -296,6 +326,20 @@ func (store *JobStore) activeFor(nodeID string, ids map[string]bool) []protocol.
 			jobs = append(jobs, job.JobRecord)
 		}
 	}
+	return jobs
+}
+
+// Active returns all non-terminal jobs sorted by newest creation time.
+func (store *JobStore) Active() []protocol.JobRecord {
+	store.mu.RLock()
+	jobs := make([]protocol.JobRecord, 0, len(store.active))
+	for id := range store.active {
+		if job, ok := store.jobs[id]; ok && !job.Terminal() {
+			jobs = append(jobs, job.JobRecord)
+		}
+	}
+	store.mu.RUnlock()
+	slices.SortFunc(jobs, compareJobs)
 	return jobs
 }
 
@@ -457,7 +501,7 @@ func (store *JobStore) Prune(now time.Time, maxAge time.Duration, maxTerminal in
 			terminal = append(terminal, job)
 		}
 	}
-	archived, archiveDirty := store.archived, store.archiveDirty
+	archiveDirty := store.archiveDirty
 	store.mu.RUnlock()
 	slices.SortFunc(terminal, func(a, b storedJob) int {
 		if order := b.UpdatedAt.Compare(a.UpdatedAt); order != 0 {
@@ -468,10 +512,39 @@ func (store *JobStore) Prune(now time.Time, maxAge time.Duration, maxTerminal in
 		}
 		return strings.Compare(a.JobID, b.JobID)
 	})
+	var candidates []storedJob
+	for i, job := range terminal {
+		if (maxAge <= 0 || now.Sub(job.UpdatedAt) <= maxAge) && (maxTerminal <= 0 || i < maxTerminal) {
+			continue
+		}
+		candidates = append(candidates, job)
+	}
+	if len(candidates) == 0 && !archiveDirty {
+		return 0, nil
+	}
+	totalRemoved := 0
+	for len(candidates) > 0 || archiveDirty {
+		limit := min(len(candidates), maxPruneBatch)
+		batch := candidates[:limit]
+		candidates = candidates[limit:]
+		removedCount, stop, err := store.pruneBatch(batch, archiveDirty)
+		totalRemoved += removedCount
+		archiveDirty = false
+		if err != nil || stop {
+			return totalRemoved, err
+		}
+	}
+	return totalRemoved, nil
+}
+
+// pruneBatch holds at most maxPruneBatch job stripes for one stats.json commit
+// and releases them before returning so callers never pin stripes across batches.
+func (store *JobStore) pruneBatch(batch []storedJob, forceCommit bool) (int, bool, error) {
+	store.mu.RLock()
+	archived := store.archived
+	store.mu.RUnlock()
 	var removed []storedJob
 	var removeErr error
-	// Keep each affected stripe until the archive commit or file restoration.
-	// Prune is the only operation that acquires more than one store stripe.
 	var held [len(store.jobLocks)]bool
 	defer func() {
 		for i, locked := range held {
@@ -480,10 +553,7 @@ func (store *JobStore) Prune(now time.Time, maxAge time.Duration, maxTerminal in
 			}
 		}
 	}()
-	for i, job := range terminal {
-		if (maxAge <= 0 || now.Sub(job.UpdatedAt) <= maxAge) && (maxTerminal <= 0 || i < maxTerminal) {
-			continue
-		}
+	for _, job := range batch {
 		stripe := jobStripe(job.JobID)
 		if !held[stripe] {
 			store.jobLocks[stripe].Lock()
@@ -505,8 +575,8 @@ func (store *JobStore) Prune(now time.Time, maxAge time.Duration, maxTerminal in
 		removed = append(removed, current)
 		archived.add(current.JobRecord)
 	}
-	if len(removed) == 0 && !archiveDirty {
-		return 0, removeErr
+	if len(removed) == 0 && !forceCommit {
+		return 0, removeErr != nil, removeErr
 	}
 	if err := store.writeJSON("stats.json", archived); err != nil {
 		// Restore the job files if their totals could not be committed.
@@ -525,7 +595,7 @@ func (store *JobStore) Prune(now time.Time, maxAge time.Duration, maxTerminal in
 			store.archiveDirty = true
 		}
 		store.mu.Unlock()
-		return len(lost), pruneErr
+		return len(lost), true, pruneErr
 	}
 	store.mu.Lock()
 	store.archived, store.archiveDirty = archived, false
@@ -533,12 +603,13 @@ func (store *JobStore) Prune(now time.Time, maxAge time.Duration, maxTerminal in
 		store.removeTerminalLocked(job)
 	}
 	store.mu.Unlock()
-	return len(removed), removeErr
+	return len(removed), removeErr != nil, removeErr
 }
 
 func (store *JobStore) removeTerminalLocked(job storedJob) {
 	store.healthRevision++
 	store.healthCache = nil
+	delete(store.active, job.JobID)
 	delete(store.jobs, job.JobID)
 	store.unindexLocked(job)
 	store.liveStats.subtract(job.JobRecord)

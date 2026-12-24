@@ -64,13 +64,13 @@ func (h *Hub) SetDrain(id string, enable bool) error {
 	h.pauseMu.Lock()
 	defer h.pauseMu.Unlock()
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	next := h.maintenance
 	next.Nodes = maps.Clone(next.Nodes)
 	if id == "" {
 		next.Global = enable
 	} else {
 		if _, exists := h.nodes[id]; !exists && !next.Nodes[id] {
+			h.mu.Unlock()
 			return errUnknownNode
 		}
 		if enable {
@@ -79,6 +79,7 @@ func (h *Hub) SetDrain(id string, enable bool) error {
 			delete(next.Nodes, id)
 		}
 	}
+	h.mu.Unlock()
 	data, err := json.Marshal(next)
 	if err != nil {
 		return err
@@ -86,8 +87,10 @@ func (h *Hub) SetDrain(id string, enable bool) error {
 	if err = atomicfile.WritePrivate(next.path, data); err != nil {
 		return err
 	}
+	h.mu.Lock()
 	h.maintenance = next
 	h.publishEventLocked(protocol.ClusterEvent{Type: "node.maintenance", NodeID: id})
+	h.mu.Unlock()
 	return nil
 }
 

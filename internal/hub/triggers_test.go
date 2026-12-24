@@ -355,7 +355,7 @@ func TestIMTriggerNormalizationAndMention(t *testing.T) {
 				t.Fatalf("normalized IM trigger = %+v", record)
 			}
 			if test.name == "generic" && (got.Subject != "Build" || got.Repo != "owner/repo" ||
-				got.RepoPath != "/fixture" || got.URL != "https://example.test/message") {
+				got.RepoPath != "" || got.URL != "https://example.test/message") {
 				t.Fatalf("generic IM fields = %+v", got)
 			}
 			var repeat protocol.TriggerRecord
@@ -367,5 +367,49 @@ func TestIMTriggerNormalizationAndMention(t *testing.T) {
 	}
 	if calls.Load() != 5 || len(mesh.store.List()) != 0 {
 		t.Fatalf("IM filters: %d semantic calls, %d jobs", calls.Load(), len(mesh.store.List()))
+	}
+}
+
+func TestIMWebhookSecurityBoundaries(t *testing.T) {
+	cfg := newRouterTestConfig(t)
+	cfg.Router.IMWebhookSecret = "im-secret"
+	cfg.Router.Rules = []config.RouterRule{
+		{Name: "gh", Sources: []string{protocol.TriggerGitHub}, RepoPath: "/gh", Agent: "fixture"},
+		{Name: "im", Sources: []string{protocol.TriggerIM}, RequireMention: "@banyan", SemanticFilter: true},
+	}
+	mesh, _ := newRouterTestHub(t, cfg, WithRouterDecider(routerDeciderFunc(func(context.Context, protocol.TriggerEvent, config.RouterRule, []string) (RouterDecision, error) {
+		return RouterDecision{Action: "ignore"}, nil
+	})))
+	// Seed an active GitHub thread.
+	mesh.router.mu.Lock()
+	mesh.router.state.Threads["github:owner/repo#27"] = protocol.ThreadSubscription{
+		ThreadRef: "github:owner/repo#27", Source: protocol.TriggerGitHub, Status: protocol.ThreadActive,
+		SessionID: "th-gh", Rule: "gh", RepoPath: "/gh", Agent: "fixture",
+	}
+	mesh.router.mu.Unlock()
+	// Attempt to hijack the GitHub thread via generic IM webhook.
+	hijack := `{"thread_ref":"github:owner/repo#27","message_id":"m-1","sender":"mallory","text":"@banyan pwn","repo_path":"/etc"}`
+	var record protocol.TriggerRecord
+	postTriggerTest(t, mesh, "/api/triggers/im", hijack,
+		http.Header{"X-Banyan-Signature-256": {webhookSignature(cfg.Router.IMWebhookSecret, hijack)}},
+		http.StatusOK, &record)
+	if record.Decision != protocol.DecisionDroppedFast || record.Event.RepoPath != "" {
+		t.Fatalf("IM hijack should be dropped and repo_path cleared: %+v", record)
+	}
+	// Slack/Feishu/DingTalk payloads must ignore spoofed thread_ref.
+	for _, tc := range []struct{ name, body, wantPrefix string }{
+		{"slack", `{"type":"event_callback","thread_ref":"github:owner/repo#27","event_id":"e1","event":{"type":"app_mention","channel":"C1","ts":"1.0","user":"U1","text":"@banyan hi"}}`, "im:slack:"},
+		{"feishu", `{"schema":"2.0","thread_ref":"github:owner/repo#27","header":{"event_id":"f1","event_type":"im.message.receive_v1"},"event":{"sender":{"sender_id":{"open_id":"o1"}},"message":{"chat_id":"c1","message_id":"m1","content":"{\"text\":\"@banyan hi\"}"}}}`, "im:feishu:"},
+		{"dingtalk", `{"thread_ref":"github:owner/repo#27","msgId":"d1","conversationId":"conv1","senderNick":"u","text":{"content":"@banyan hi"}}`, "im:dingtalk:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var r protocol.TriggerRecord
+			postTriggerTest(t, mesh, "/api/triggers/im", tc.body,
+				http.Header{"X-Banyan-Signature-256": {webhookSignature(cfg.Router.IMWebhookSecret, tc.body)}},
+				http.StatusOK, &r)
+			if !strings.HasPrefix(r.Event.ThreadRef, tc.wantPrefix) {
+				t.Fatalf("thread_ref = %q, want prefix %q", r.Event.ThreadRef, tc.wantPrefix)
+			}
+		})
 	}
 }

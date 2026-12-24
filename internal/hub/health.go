@@ -23,11 +23,19 @@ func (s *JobStore) healthSnapshot(nodeAliases map[string]string) ([]protocol.Job
 	rev, rows, cachedAlias := s.healthRevision, slices.Clone(s.healthCache), s.healthAliasKey
 	stale := rows == nil || cachedAlias != aliasKey
 	var active, terminal []protocol.JobRecord
-	for _, j := range s.jobs {
-		if !j.Terminal() {
-			active = append(active, j.JobRecord)
-		} else if stale {
-			terminal = append(terminal, j.JobRecord)
+	if stale {
+		for _, j := range s.jobs {
+			if !j.Terminal() {
+				active = append(active, j.JobRecord)
+			} else {
+				terminal = append(terminal, j.JobRecord)
+			}
+		}
+	} else {
+		for id := range s.active {
+			if j, ok := s.jobs[id]; ok && !j.Terminal() {
+				active = append(active, j.JobRecord)
+			}
 		}
 	}
 	s.mu.RUnlock()

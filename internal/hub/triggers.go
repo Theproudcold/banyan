@@ -382,7 +382,7 @@ func (hub *Hub) serveIMTrigger(w http.ResponseWriter, r *http.Request, body []by
 }
 
 func (p imDelivery) trigger() (protocol.TriggerEvent, error) {
-	event := protocol.TriggerEvent{Source: protocol.TriggerIM, ThreadRef: p.ThreadRef}
+	event := protocol.TriggerEvent{Source: protocol.TriggerIM}
 	var platform, channel, thread, messageID string
 	switch {
 	case p.Type == "event_callback":
@@ -416,8 +416,9 @@ func (p imDelivery) trigger() (protocol.TriggerEvent, error) {
 		event.Body = text.Content
 	default:
 		platform, channel, thread, messageID = p.Platform, p.Channel, p.ThreadID, p.MessageID
+		event.ThreadRef = p.ThreadRef
 		event.Sender, event.Subject = p.Sender, p.Subject
-		event.Repo, event.RepoPath, event.URL = p.Repo, p.RepoPath, p.URL
+		event.Repo, event.URL = p.Repo, p.URL
 		event.EventType = cmp.Or(strings.TrimSpace(p.EventType), "message")
 		if len(p.Text) > 0 && json.Unmarshal(p.Text, &event.Body) != nil {
 			return event, errors.New("invalid IM text")

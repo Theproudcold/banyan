@@ -63,7 +63,7 @@ func (h *Hub) predictLocked(nodes []protocol.NodeInfo, s protocol.ScheduleSelect
 	now := h.now()
 	for i, n := range nodes {
 		history := h.links[n.NodeID]
-		if history == nil || ineligible(n, s, gui) != "" {
+		if history == nil || ineligible(n, s, nodeRequiresGUI(n, s, gui)) != "" {
 			continue
 		}
 		v := history.costs[kind]
@@ -219,7 +219,6 @@ func (h *Hub) selectSnapshotNode(s protocol.ScheduleSelector, gui bool, base *pr
 		}
 		nodes[i].Network.EstimatedInput = cost
 	}
-	gui = gui || requiresGUI(nodes, s)
 	h.predictLocked(nodes, s, kind, gui)
 	return selectNode(nodes, s, gui)
 }

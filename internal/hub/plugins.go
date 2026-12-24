@@ -56,7 +56,7 @@ func (hub *Hub) discoveryNode(input protocol.PluginDiscoverRequest) (protocol.No
 		// Tool descriptions are available for inspection on any online worker.
 		nodes[i].Paused = false
 	}
-	return selectNode(nodes, protocol.ScheduleSelector{TargetNode: input.TargetNode, RequirePlugin: input.Plugin}, false)
+	return selectNodeWithGUI(nodes, protocol.ScheduleSelector{TargetNode: input.TargetNode, RequirePlugin: input.Plugin}, false, false)
 }
 
 func (hub *Hub) servePluginCall(w http.ResponseWriter, r *http.Request) {

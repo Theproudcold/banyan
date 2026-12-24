@@ -96,6 +96,8 @@ func (h *Hub) claimInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(i.Secret)))
 	i.Secret = ""
+	h.tokensMu.Lock()
+	defer h.tokensMu.Unlock()
 	h.mu.Lock()
 	entry, ok := h.invites[key]
 	// Legacy clients only echo the first address and the immutable invitation.
@@ -109,21 +111,32 @@ func (h *Hub) claimInvite(w http.ResponseWriter, r *http.Request) {
 	}
 	id := i.Scope + "-" + requestID()
 	var issued IssuedToken
+	var nextIssued map[string]storedToken
+	var old storedToken
+	var replaced bool
 	var err error
 	if i.Scope == PairScopeWorker {
-		issued, err = h.pairDeviceLocked(pin, bridge.WorkerPairRequest{})
+		issued, nextIssued, old, replaced, err = h.preparePairDeviceLocked(pin, bridge.WorkerPairRequest{})
 		id = issued.NodeID
 	} else {
-		issued, err = h.issueDeviceLocked(id, Access{Scope: i.Scope, Target: i.Target, DevicePin: pin})
-	}
-	if err == nil {
-		delete(h.invites, key)
+		issued, nextIssued, old, replaced, err = h.prepareIssueDeviceLocked(id, Access{Scope: i.Scope, Target: i.Target, DevicePin: pin})
 	}
 	h.mu.Unlock()
 	if err != nil {
 		writeError(w, 500, "could not save device")
 		return
 	}
+	if err := h.tokens.writeFile(nextIssued); err != nil {
+		writeError(w, 500, "could not save device")
+		return
+	}
+	h.mu.Lock()
+	h.tokens.issued = nextIssued
+	if replaced {
+		h.closeWorkerWithTokenLocked(id, old.digest)
+	}
+	delete(h.invites, key)
+	h.mu.Unlock()
 	writeJSON(w, 200, ClaimResult{Scope: i.Scope, Token: issued.Token, NodeID: id, HubName: h.hubName})
 }
 
@@ -175,10 +188,12 @@ func (h *Hub) permitted(r *http.Request, a Access) bool {
 			id = strings.TrimSuffix(strings.TrimSuffix(id, "/wait"), "/stream")
 			return protocol.ValidJobID(id)
 		}
-		for _, prefix := range []string{"/api/sessions/", "/api/workflows/"} {
-			if id, ok := strings.CutPrefix(path, prefix); ok && !strings.ContainsAny(id, "/%.") {
-				return true
-			}
+		if id, ok := strings.CutPrefix(path, "/api/sessions/"); ok {
+			return protocol.ValidSessionID(id)
+		}
+		if id, ok := strings.CutPrefix(path, "/api/workflows/"); ok {
+			id = strings.TrimSuffix(id, "/wait")
+			return protocol.ValidJobID(id)
 		}
 		return false
 	}

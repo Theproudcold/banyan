@@ -316,3 +316,50 @@ func TestJobWaitEndpoint(t *testing.T) {
 	}
 	awaitWaiters(0)
 }
+
+func TestJobStoreActiveIndexAndBatchedPrune(t *testing.T) {
+	store, err := OpenJobStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	activeID := fmt.Sprintf("%032x", 999)
+	if err := store.Save(protocol.JobRecord{
+		JobResult: protocol.JobResult{JobID: activeID, Status: protocol.Running},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	totalTerminal := maxPruneBatch*2 + 5
+	for i := range totalTerminal {
+		if err := store.Save(protocol.JobRecord{
+			JobResult: protocol.JobResult{
+				JobID: fmt.Sprintf("%032x", i+1), Status: protocol.Succeeded, RawBytes: 10,
+			},
+			CreatedAt: now.Add(-time.Duration(i+1) * time.Minute),
+			UpdatedAt: now.Add(-time.Duration(i+1) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	active := store.Active()
+	if len(active) != 1 || active[0].JobID != activeID {
+		t.Fatalf("Active() = %+v, want only %s", active, activeID)
+	}
+	if _, _, _, err := store.Update(activeID, func(job protocol.JobRecord) (protocol.JobRecord, bool) {
+		job.Status = protocol.Succeeded
+		return job, true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Active(); len(got) != 0 {
+		t.Fatalf("Active() after terminal transition = %+v, want empty", got)
+	}
+	removed, err := store.Prune(now, 0, 1)
+	if err != nil || removed != totalTerminal {
+		t.Fatalf("batched Prune = (%d, %v), want (%d, nil)", removed, err, totalTerminal)
+	}
+	if want := uint64(totalTerminal * 10); store.Stats().TotalRawBytes != want {
+		t.Fatalf("archived stats lost during batched prune: got %d want %d", store.Stats().TotalRawBytes, want)
+	}
+}

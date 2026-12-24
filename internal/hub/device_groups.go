@@ -244,6 +244,8 @@ func (h *Hub) serveDeviceGroup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "invalid device group request")
 		return
 	}
+	h.tokensMu.Lock()
+	defer h.tokensMu.Unlock()
 	h.mu.Lock()
 	_, groups := h.groupDevicesLocked(h.statusNodesLocked())
 	current, other := groups[req.NodeID], groups[req.OtherID]
@@ -277,14 +279,14 @@ func (h *Hub) serveDeviceGroup(w http.ResponseWriter, r *http.Request) {
 			set(n.NodeID)
 		}
 	}
-	err := h.tokens.save(issued)
-	if err == nil {
-		h.publishEventLocked(protocol.ClusterEvent{Type: "node.group", NodeID: req.NodeID})
-	}
 	h.mu.Unlock()
-	if err != nil {
+	if err := h.tokens.writeFile(issued); err != nil {
 		writeError(w, 500, "could not save device grouping")
 		return
 	}
+	h.mu.Lock()
+	h.tokens.issued = issued
+	h.publishEventLocked(protocol.ClusterEvent{Type: "node.group", NodeID: req.NodeID})
+	h.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -338,7 +338,10 @@ func TestJobStreamTailsRunningWorkerCommand(t *testing.T) {
 		t.Fatalf("missing stream response: %v", missing)
 	}
 	cfg.HubURL = server.URL
-	client, err := worker.New(cfg)
+	client, err := worker.New(cfg, worker.WithCapabilityProbes(
+		func(context.Context, string, []string, map[string]string) (string, error) { return "test", nil },
+		func(context.Context) protocol.DeviceCapabilities { return protocol.DeviceCapabilities{} },
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -847,7 +850,10 @@ func TestServeArtifactRawFromWorker(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(workerCfg.DataDir, "artifacts", "directory.png"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	client, err := worker.New(workerCfg)
+	client, err := worker.New(workerCfg, worker.WithCapabilityProbes(
+		func(context.Context, string, []string, map[string]string) (string, error) { return "test", nil },
+		func(context.Context) protocol.DeviceCapabilities { return protocol.DeviceCapabilities{} },
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -935,7 +941,10 @@ func TestWorkerReconnectPersistsCommandAndResult(t *testing.T) {
 	apiRequest(t, server, cfg.Token, http.MethodGet, "/api/status", nil, http.StatusOK, &status)
 	workerCfg := cfg
 	workerCfg.HubURL, workerCfg.NodeID, workerCfg.HeartbeatIntervalMS = server.URL, "reconnecting-worker", 50
-	client, err := worker.New(workerCfg)
+	client, err := worker.New(workerCfg, worker.WithCapabilityProbes(
+		func(context.Context, string, []string, map[string]string) (string, error) { return "test", nil },
+		func(context.Context) protocol.DeviceCapabilities { return protocol.DeviceCapabilities{} },
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1187,5 +1196,133 @@ func apiRequest(t *testing.T, server *httptest.Server, token, method, path strin
 		if err := json.NewDecoder(response.Body).Decode(output); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestAuthAttemptsIdleExpiryAndCap(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Token, cfg.DataDir = "auth-cap-secret", t.TempDir()
+	mesh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mesh.Close)
+	base := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	now := base
+	mesh.now = func() time.Time { return now }
+
+	var wrong [32]byte
+	wrong[0] = 0xff
+	now = base.Add(-time.Second)
+	mesh.checkAuth("old-ip", wrong, false)
+	now = base
+	mesh.mu.Lock()
+	for i := 1; i < maxAuthAttempts; i++ {
+		mesh.authAttempts[fmt.Sprintf("ip-%d", i)] = authAttempt{failures: 1, lastFailure: now}
+	}
+	mesh.mu.Unlock()
+	now = base.Add(time.Second)
+	mesh.checkAuth("new-ip", wrong, false)
+	mesh.mu.Lock()
+	size := len(mesh.authAttempts)
+	_, oldPresent := mesh.authAttempts["old-ip"]
+	mesh.mu.Unlock()
+	if size != maxAuthAttempts || oldPresent {
+		t.Fatalf("authAttempts cap failed: size=%d oldPresent=%v", size, oldPresent)
+	}
+
+	now = base.Add(authAttemptTTL + time.Minute)
+	mesh.checkAuth("after-ttl", wrong, false)
+	mesh.mu.Lock()
+	size = len(mesh.authAttempts)
+	_, freshPresent := mesh.authAttempts["after-ttl"]
+	mesh.mu.Unlock()
+	if size != 1 || !freshPresent {
+		t.Fatalf("idle authAttempts were not pruned: size=%d freshPresent=%v", size, freshPresent)
+	}
+}
+
+func TestWaitForJobLogSeparatesStreamsAndCapsFragment(t *testing.T) {
+	mesh, _ := newJobsTestHub(t)
+	id := requestID()
+	if err := mesh.store.Save(protocol.JobRecord{
+		JobResult: protocol.JobResult{JobID: id, Status: protocol.Running},
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mesh.mu.Lock()
+	stream := mesh.jobLogLocked(id)
+	// Interleave partial stdout/stderr lines and overshoot maxJobLogBytes on stdout.
+	stream.append(protocol.JobLogPayload{JobID: id, Stream: "stdout", Seq: 1, Chunk: "READ"})
+	stream.append(protocol.JobLogPayload{JobID: id, Stream: "stderr", Seq: 2, Chunk: "err-"})
+	stream.append(protocol.JobLogPayload{JobID: id, Stream: "stdout", Seq: 3, Chunk: "Y_OK\n"})
+	mesh.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	got, ok := mesh.waitForJobLog(ctx, id, "READY_OK")
+	if !ok || got.Ready == nil || !*got.Ready || got.MatchedLine != "READY_OK" {
+		t.Fatalf("expected interleaved stdout line match, got ok=%v ready=%v line=%q", ok, got.Ready, got.MatchedLine)
+	}
+
+	// Ensure terminal stderr trailing fragment matches independently of stdout.
+	id2 := requestID()
+	if err := mesh.store.Save(protocol.JobRecord{
+		JobResult: protocol.JobResult{JobID: id2, Status: protocol.Succeeded},
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mesh.mu.Lock()
+	stream2 := mesh.jobLogLocked(id2)
+	stream2.append(protocol.JobLogPayload{JobID: id2, Stream: "stderr", Seq: 1, Chunk: "tail-ready"})
+	stream2.append(protocol.JobLogPayload{JobID: id2, Stream: "stdout", Seq: 2, Chunk: "other"})
+	mesh.closeJobLogLocked(id2, nil)
+	mesh.mu.Unlock()
+	got2, ok := mesh.waitForJobLog(ctx, id2, "tail-ready")
+	if !ok || got2.Ready == nil || !*got2.Ready || got2.MatchedLine != "tail-ready" {
+		t.Fatalf("expected terminal stderr fragment match, got ok=%v ready=%v line=%q", ok, got2.Ready, got2.MatchedLine)
+	}
+
+	// Ensure oversized unterminated stdout fragment stays capped at maxJobLogBytes.
+	id3 := requestID()
+	if err := mesh.store.Save(protocol.JobRecord{
+		JobResult: protocol.JobResult{JobID: id3, Status: protocol.Running},
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	type waitRes struct {
+		job protocol.JobRecord
+		ok  bool
+	}
+	done := make(chan waitRes, 1)
+	go func() {
+		job, ok := mesh.waitForJobLog(ctx, id3, "beyond")
+		done <- waitRes{job, ok}
+	}()
+	waitUntil(t, "subscriber attached", func() bool {
+		mesh.mu.Lock()
+		defer mesh.mu.Unlock()
+		s := mesh.logStreams[id3]
+		return s != nil && len(s.subscribers) == 1
+	})
+	mesh.mu.Lock()
+	stream3 := mesh.jobLogLocked(id3)
+	part := strings.Repeat("x", 16<<10)
+	for seq := uint64(1); seq <= 4; seq++ {
+		stream3.append(protocol.JobLogPayload{JobID: id3, Stream: "stdout", Seq: seq, Chunk: part})
+	}
+	stream3.append(protocol.JobLogPayload{JobID: id3, Stream: "stdout", Seq: 5, Chunk: "beyond\n"})
+	terminal := protocol.JobRecord{
+		JobResult: protocol.JobResult{JobID: id3, Status: protocol.Succeeded},
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	mesh.closeJobLogLocked(id3, &terminal)
+	mesh.mu.Unlock()
+	res := <-done
+	if !res.ok || (res.job.Ready != nil && *res.job.Ready) {
+		t.Fatalf("expected oversized stdout fragment to be capped, got ok=%v ready=%v line=%q", res.ok, res.job.Ready, res.job.MatchedLine)
 	}
 }
