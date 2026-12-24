@@ -26,7 +26,15 @@ $portable = Join-Path $bin 'Banyan-Portable.exe'
 if ((Resolve-Path -LiteralPath $DesktopBinary).Path -ne $portable) {
     Copy-Item -LiteralPath $DesktopBinary -Destination $portable -Force
 }
-$options = @("/DAppVersion=$Version", "/O$bin")
+$numericVersion = '0.0.0.0'
+if ($Version -match '^v?(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?') {
+    $major = [int]$Matches[1]
+    $minor = [int]$Matches[2]
+    $patch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+    $build = if ($Matches[4]) { [int]$Matches[4] } else { 0 }
+    $numericVersion = "$major.$minor.$patch.$build"
+}
+$options = @("/DAppVersion=$Version", "/DAppNumericVersion=$numericVersion", "/O$bin")
 if ($SmokeTest) { $options += '/DSmokeTest' }
 & $Compiler /Q @options "$PSScriptRoot\windows\Banyan.iss"
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }

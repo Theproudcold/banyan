@@ -46,7 +46,7 @@ Banyan 把 Windows、Linux 和 macOS 设备组成任务集群，分发构建、�
 - `GET /api/jobs/{id}/stream` 以 SSE 推送实时日志和状态。面板支持单任务取消，详情包含摘要、错误高亮、执行步骤和 Diff。
 - 文本产物支持分页与 Grep。超过内联限制的图片可取回原图并预览，单个原始产物上限 16 MiB。
 - `GET /api/jobs` 支持分页和筛选。Web 面板通过 `GET /api/events` 接收节点、能力和任务状态变更。选择「设备」按状态筛选、搜索能力，或切换到列表对照负载。点击运行中的任务名直接看日志。点击设备名管理单台设备。
-- 「添加设备」可生成副机或控制端配对码，也可添加 SSH 云主机。控制端拥有完整管理权限，请勿向普通副机分发控制端配对码。「集群管理」提供节点令牌和全局暂停，暂停接单后普通构建可以继续运行。
+- Web 面板聚焦实时监控、设备筛选与详情、告警处理及全局暂停/维护/急停；「添加设备」、节点令牌、SSH 云主机与 MCP 接入通过桌面端或 CLI 管理。暂停接单后普通构建可以继续运行。
 
 ### 跨平台与安全运维（Phase 3）
 
@@ -138,7 +138,7 @@ bash scripts/build-desktop.sh darwin
 bash scripts/build-desktop.sh linux
 ```
 
-两个脚本都接受 `all`、`windows`、`darwin`、`linux` 或具体架构。输出到 `bin/`，支持 Windows amd64、Linux amd64 和 macOS amd64/arm64。详见 [桌面客户端构建与验收](docs/client-design.md#8-构建与验收)。
+两个脚本都接受 `all`、`windows`、`darwin`、`linux` 或具体架构。输出到 `bin/`，支持 Windows amd64、Linux amd64/arm64 和 macOS amd64/arm64。详见 [桌面客户端构建与验收](docs/client-design.md#8-构建与验收)。
 
 在 Windows 上安装 Inno Setup 6.3 或更新的 6.x 版本后，可用 PowerShell 7 一次生成 `bin\Banyan-Setup.exe` 和 `bin\Banyan-Portable.exe`。可通过 `-Compiler` 指定 `ISCC.exe` 路径。发布工作流使用 `-DesktopBinary` 复用已编译的 Windows 桌面程序。
 
@@ -187,12 +187,12 @@ bash scripts/build-desktop.sh linux
 
 ### 接入 SSH 云主机
 
-在桌面端打开「设备 → 添加设备 → SSH 云主机」，或在 Web 面板选择「添加 SSH 云主机」。Hub 通过 SSH 探测远端环境并部署 Banyan Worker。先测试连接，首次遇到未知主机密钥时，请从可信渠道核对 SHA-256 指纹，再确认信任。
+在桌面端打开「设备 → 添加设备 → SSH 云主机」，或使用 `banyan ssh` CLI。Hub 通过 SSH 探测远端环境并部署 Banyan Worker。先测试连接，首次遇到未知主机密钥时，请从可信渠道核对 SHA-256 指纹，再确认信任。
 
 - **SSH 穿透（`stdio`，默认）**：Hub 通过 SSH 会话的标准输入输出与 Worker 通信，远端无需访问 Hub 的 HTTP 端口。
 - **直连 Hub（`direct`）**：Hub 通过 SSH 部署 Worker 并签发节点 Token。远端 Worker 主动连接可从远端访问的 `direct_hub_url`，可指定 Hub 本机的 `direct_tls_ca` PEM 路径。支持 systemd 用户服务时使用该服务，否则使用后台进程。
 - **认证与跳板**：支持 SSH Agent、私钥文件（可带口令）和账号密码。SSH Agent、私钥和 `~/.ssh/config` 均由运行 Hub 的账号访问。可导入 Host 别名并使用 `ProxyJump`。保存的密码和口令由 Hub 的 SecretStore 管理，配置中只保存引用。桌面端可查看当前凭据后端。
-- **下载镜像**：Hub 下载并校验远端平台对应的 `banyan`，镜像需在二进制同目录提供 `SHA256SUMS.txt`。配置优先级为单机 `binary_mirror_url`、桌面端或 Web 面板保存的全局覆盖、Hub `banyan.json` 中的 `ssh_binary_mirror_url`、内置 GitHub Releases。镜像接受基础 URL 或含 `{version}`、`{os}`、`{arch}` 的 URL 模板。恢复默认会清除全局覆盖。
+- **下载镜像**：Hub 下载并校验远端平台对应的 `banyan`，镜像需在二进制同目录提供 `SHA256SUMS.txt`。配置优先级为单机 `binary_mirror_url`、桌面端或 `banyan ssh settings` 保存的全局覆盖、Hub `banyan.json` 中的 `ssh_binary_mirror_url`、内置 GitHub Releases。镜像接受基础 URL 或含 `{version}`、`{os}`、`{arch}` 的 URL 模板。恢复默认会清除全局覆盖。
 - **声明式配置**：在 Hub 的 `banyan.json` 中设置 `ssh_hosts`，例如 `{"ssh_hosts":[{"id":"cloud-build","ssh_config_alias":"cloud-build","auth_type":"agent","mode":"stdio","auto_connect":true}]}`。此类主机从配置文件维护，可在界面中连接、断开和查看状态。密码与私钥口令可通过 `password_env`、`passphrase_env` 或 `secret_ref` 引用。
 
 CLI 使用 Hub Admin Token，可通过 `--hub-url`、`--token` 或相应的 `BANYAN_HUB_URL`、`BANYAN_TOKEN` 环境变量连接 Hub。
@@ -229,7 +229,7 @@ CLI 的 `worker`、`status`、`mcp`、`doctor` 连接配置优先级为 **命令
 
 ### MCP 客户端配置
 
-桌面端「插件与接入」可一键备份并写入配置。Web 面板的「添加设备 → 接入 MCP 客户端 / 命令行」可复制对应的配置片段。
+桌面端「插件与接入」可一键备份并写入配置，也可复制对应的配置片段或手动合并到客户端配置。
 
 | 客户端 | 用户配置路径 |
 | --- | --- |

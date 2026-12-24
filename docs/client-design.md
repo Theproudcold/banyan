@@ -2,7 +2,7 @@
 
 ## 1. 架构总览与模块边界
 
-根模块声明 `module banyan` 和 `go 1.26`，仅使用 Go 标准库，提供 Hub、Worker、HTTP 控制台与 MCP stdio。独立的 `banyan/desktop` 子模块通过 `replace banyan => ..` 直接导入 `banyan/internal/{hub,worker,config,protocol,mcp}`。依赖方向从桌面端指向内核。参见 [根模块](../go.mod) 和 [CLI 入口](../cmd/banyan/main.go)。
+根模块声明 `module banyan` 和 `go 1.26.0`，以 `CGO_ENABLED=0` 静态构建（仅含少量纯 Go 依赖：`gozxing` 与 `golang.org/x/{crypto,sys,term}`），提供 Hub、Worker、HTTP 控制台与 MCP stdio。独立的 `banyan/desktop` 子模块通过 `replace banyan => ..` 直接导入 `banyan/internal/{hub,worker,config,protocol,mcp}`。依赖方向从桌面端指向内核。参见 [根模块](../go.mod) 和 [CLI 入口](../cmd/banyan/main.go)。
 
 ```go
 module banyan/desktop
@@ -272,7 +272,7 @@ HTTP 请求按操作设置超时。常规状态、任务列表、详情、取消
 | `POST /api/pair/create` | Admin Token，可传 `{"ttl_sec":180,"scope":"worker"}`。API 省略 `scope` 时为 `admin`，桌面默认发 `worker` 码 | `200` 返回 `code`、`expires_at` 和 `scope`。有效期默认 180 秒，传 `0` 也使用默认值，允许 30–600 秒。新码替换当前活动码 |
 | `POST /api/pair/claim` | 可仅凭配对码调用，传 `code` 及所需的 `scope`，可为 `worker` 指定 `node_id`。携带 `Authorization` 时同时校验 Admin Token | `200` 返回 `token`、`hub_name`、`version` 和有效 `scope`，Worker Token 另返回绑定的 `node_id`。副机码请求 `admin` 返回 `403`，静态令牌节点签发冲突返回 `409` |
 
-Worker 配对成功时签发单节点动态 Worker Token，省略 `node_id` 时由 Hub 分配。管理员码也可以按 `worker` 兑换，控制端按 `admin` 兑换 Hub 现有 Admin Token。副机使用绑定节点权限访问 `/ws/worker` 和 `GET /api/worker/self`，后者可在注册前验证凭据。动态令牌以 SHA-256 哈希随元数据落盘，轮换或吊销后持旧令牌的设备立即断开。参见 [配对实现](../internal/hub/pair.go) 和 [节点令牌](../internal/hub/tokens.go)。
+Worker 配对成功时签发单节点动态 Worker Token，省略 `node_id` 时由 Hub 分配。管理员码也可以按 `worker` 兑换；控制端按 `admin` 兑换时会签发可独立撤销的 `admin-<id>` 凭据（以 SHA-256 哈希落盘于 `tokens.json`，而非下发 Hub 的静态 Admin Token）。副机使用绑定节点权限访问 `/ws/worker` 和 `GET /api/worker/self`，后者可在注册前验证凭据。动态令牌以 SHA-256 哈希随元数据落盘，轮换或吊销后持旧令牌的设备立即断开。参见 [配对实现](../internal/hub/pair.go) 和 [节点令牌](../internal/hub/tokens.go)。
 
 Hub 使用 `crypto/rand` 生成单个六位活动码并以恒定时间比较。错误、过期或已用的配对码返回 `401`。核销成功立即作废当前码。每来源 IP 第 5 次错误会锁定 60 秒并返回 `429`，全局累计第 10 次错误作废当前码。已有 IP 锁定持续到期，新发码和成功核销重置失败计数。反向代理部署需考虑多名客户端共享同一来源 IP。配对响应设置 `Cache-Control: no-store`。Hub 显示名称依次取 `node_name`、`node_id`、系统主机名和 `Banyan Hub`。
 
@@ -341,7 +341,7 @@ type DesktopConfig struct {
 
 ```text
 .
-├── go.mod                         # 根模块 banyan，零外部依赖
+├── go.mod                         # 根模块 banyan（CGO_ENABLED=0，少量纯 Go 依赖）
 ├── cmd/banyan/main.go             # CLI、Hub UDP 应答器生命周期
 ├── docs/
 │   ├── brand-guidelines.md
@@ -407,7 +407,7 @@ type DesktopConfig struct {
 
 | 阶段 | 已实现范围 | 回归验收 |
 | --- | --- | --- |
-| Phase 1 · 前半 | 设计落盘；根内核配对、UDP/IPv4 发现及测试 | 根 `go test ./...` 通过、根模块零外部依赖，UDP 端口占用不影响 HTTP，Token 不进入状态或发现报文 |
+| Phase 1 · 前半 | 设计落盘；根内核配对、UDP/IPv4 发现及测试 | 根 `go test ./...` 通过、`CGO_ENABLED=0` 可静态构建，UDP 端口占用不影响 HTTP，Token 不进入状态或发现报文 |
 | Phase 1 · 后半 | 独立 MyGo 子模块；Windows 引导三角色、节点首页、添加设备、托盘、用户态自启和 `--mcp`、单实例 | 两台设备可完成发现、核销、注册、暂停与恢复；手动地址可用；登录自启、托盘和 MCP 可并行，共享内核行为 |
 | Phase 2 | 任务详情与产物、创建任务抽屉、插件体检和接入配置、执行设置 | 三类任务可发起及追踪，Diff、完整日志和截图原图可读，插件体检及两种 MCP 配置均可验证 |
 | Phase 3 | 窗口边界持久化、换屏保护、托盘降频、凭据失效快捷重连、脱敏诊断、macOS/Linux 用户态登录自启、跨平台构建脚本 | 单测覆盖窗口边界、轮询切换、鉴权失败、脱敏及启动项生成、替换和移除。四个构建目标见下节 |
@@ -425,7 +425,8 @@ type DesktopConfig struct {
 | `darwin/arm64` | `bin/banyan-desktop-darwin-arm64` | `-s -w` |
 | `darwin/amd64` | `bin/banyan-desktop-darwin-amd64` | `-s -w` |
 | `linux/amd64` | `bin/banyan-desktop-linux-amd64` | `-s -w` |
+| `linux/arm64` | `bin/banyan-desktop-linux-arm64` | `-s -w` |
 
-已在 Windows 上用 Go 1.27.4 验证表中四个 `CGO_ENABLED=0 go build` 目标，全部编译通过，产物保留在 `bin/`。
+已在 Windows 上用 Go 1.27.4 验证表中五个 `CGO_ENABLED=0 go build` 目标（发布管道覆盖全部五个目标）。
 
 回归命令为在仓库根目录与 `desktop/` 各运行一次 `go test -count=1 ./...`。其中登录启动项的文件格式及读写测试可在 Windows 上运行。发布前在对应系统验证启动、托盘恢复、拔掉副屏、登录自启、保存诊断、中文输入和渲染。Linux 分别检查 X11 和 Wayland 会话的窗口与托盘行为。

@@ -1,6 +1,9 @@
 ﻿#ifndef AppVersion
   #define AppVersion "dev"
 #endif
+#ifndef AppNumericVersion
+  #define AppNumericVersion "0.0.0.0"
+#endif
 #ifdef SmokeTest
   #define Profile "Banyan.SetupTest"
 #else
@@ -13,6 +16,7 @@ AppName={#Profile}
 AppVersion={#AppVersion}
 AppPublisher=Banyan
 AppPublisherURL=https://github.com/Theproudcold/banyan
+VersionInfoVersion={#AppNumericVersion}
 VersionInfoTextVersion={#AppVersion}
 VersionInfoProductTextVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\{#Profile}

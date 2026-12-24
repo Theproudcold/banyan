@@ -12,5 +12,5 @@ COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certifica
 COPY --from=build /out/banyan /banyan
 COPY --from=build --chown=65532:65532 /out/certs /data
 USER 65532:65532
-EXPOSE 8443 9443
+EXPOSE 8443
 ENTRYPOINT ["/banyan","bridge","--listen=:8443","--cert-cache=/data"]

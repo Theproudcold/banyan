@@ -56,6 +56,7 @@ jobs:
             desktop/go.sum
       - run: go vet ./...
       - run: go test -count=1 ./...
+      - run: CGO_ENABLED=1 go test -race -count=1 ./internal/client ./internal/host ./internal/state ./internal/update
 
   build-core:
     needs: [verify-core, verify-desktop]
@@ -244,7 +245,11 @@ jobs:
               return res.stdout.strip() if res.returncode == 0 else ""
 
           tag_msg = git("tag", "-l", "--format=%(contents)", tag)
-          tags = [t for t in git("tag", "--list", "v*", "--sort=-v:refname").splitlines() if t and t != tag]
+          tags = [
+              t
+              for t in git("-c", "versionsort.suffix=-", "tag", "--merged", "HEAD^", "--list", "v*", "--sort=-v:refname").splitlines()
+              if t and t != tag
+          ]
           prev_tag = tags[0] if tags else ""
           rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
           raw_commits = [line for line in git("log", "--no-merges", "--pretty=format:%s (%h)", rev_range).splitlines() if line.strip()]
