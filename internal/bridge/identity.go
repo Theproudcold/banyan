@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -20,6 +21,17 @@ type Identity struct {
 	cert tls.Certificate
 	Pin  string
 }
+
+type cachedIdentity struct {
+	modTime  time.Time
+	size     int64
+	identity *Identity
+}
+
+var (
+	identityMu    sync.Mutex
+	identityCache = make(map[string]cachedIdentity)
+)
 
 func fingerprint(key ed25519.PublicKey) string {
 	sum := sha256.Sum256(key)
@@ -35,25 +47,61 @@ func LoadIdentity(dir string) (*Identity, error) {
 	if dir == "" {
 		return nil, errors.New("device identity requires data_dir")
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
-	path := filepath.Join(dir, "device.ed25519")
-	seed, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		seed = make([]byte, ed25519.SeedSize)
-		rand.Read(seed)
-		f, e := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if e != nil {
-			return nil, e
-		}
-		_, err = f.Write(seed)
-		err = errors.Join(err, f.Sync(), f.Close())
-	}
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
+	if err := os.MkdirAll(absDir, 0700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(absDir, "device.ed25519")
+	identityMu.Lock()
+	defer identityMu.Unlock()
+	if info, err := os.Stat(path); err == nil {
+		if entry, ok := identityCache[absDir]; ok && entry.size == info.Size() && entry.modTime.Equal(info.ModTime()) {
+			return entry.identity, nil
+		}
+	}
+	seed, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		seed = make([]byte, ed25519.SeedSize)
+		if _, err = rand.Read(seed); err != nil {
+			return nil, err
+		}
+		tmp, e := os.CreateTemp(absDir, ".device.ed25519-*")
+		if e != nil {
+			clear(seed)
+			return nil, e
+		}
+		tmpName := tmp.Name()
+		defer os.Remove(tmpName)
+		_, err = tmp.Write(seed)
+		err = errors.Join(err, tmp.Sync(), tmp.Close())
+		if err != nil {
+			clear(seed)
+			return nil, err
+		}
+		if linkErr := os.Link(tmpName, path); linkErr != nil {
+			if errors.Is(linkErr, os.ErrExist) {
+				clear(seed)
+				seed, err = os.ReadFile(path)
+			} else if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+				if renameErr := os.Rename(tmpName, path); renameErr != nil {
+					clear(seed)
+					return nil, renameErr
+				}
+			} else {
+				clear(seed)
+				seed, err = os.ReadFile(path)
+			}
+		}
+	}
+	if err != nil {
+		clear(seed)
+		return nil, err
+	}
 	if len(seed) != ed25519.SeedSize {
+		clear(seed)
 		return nil, errors.New("invalid device identity, restore device.ed25519 from backup")
 	}
 	key := ed25519.NewKeyFromSeed(seed)
@@ -65,7 +113,11 @@ func LoadIdentity(dir string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Identity{cert: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, Pin: fingerprint(pub)}, nil
+	id := &Identity{cert: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, Pin: fingerprint(pub)}
+	if info, err := os.Stat(path); err == nil {
+		identityCache[absDir] = cachedIdentity{modTime: info.ModTime(), size: info.Size(), identity: id}
+	}
+	return id, nil
 }
 
 func PeerPin(state *tls.ConnectionState) string {

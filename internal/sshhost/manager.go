@@ -32,12 +32,21 @@ type Manager struct {
 
 	ctx           context.Context
 	cancel        context.CancelFunc
-	ops           sync.Mutex // Serializes config writes and lifecycle operations.
-	mu            sync.Mutex // Protects host snapshots and the mirror setting.
+	lifecycleMu   sync.RWMutex // RLock for per-host ops; Lock for Start/Close/UpdateSettings.
+	hostOps       sync.Map     // host ID -> *sync.Mutex
+	mu            sync.Mutex   // Protects host snapshots, hosts.json writes, and the mirror setting.
 	hosts         map[string]*managedHost
 	defaultMirror string
 	started       bool
 	wg            sync.WaitGroup
+}
+
+func (m *Manager) hostLock(id string) *sync.Mutex {
+	if lock, ok := m.hostOps.Load(id); ok {
+		return lock.(*sync.Mutex)
+	}
+	lock, _ := m.hostOps.LoadOrStore(id, new(sync.Mutex))
+	return lock.(*sync.Mutex)
 }
 
 type managedHost struct {
@@ -79,7 +88,19 @@ func New(cfg config.Config, bridge HubBridge, opts ...Option) (*Manager, error) 
 		dataDir: dataDir, configMirror: strings.TrimSpace(cfg.SSHBinaryMirrorURL),
 		defaultMirror: strings.TrimSpace(store.DefaultBinaryMirrorURL), version: version.Version,
 		hosts: make(map[string]*managedHost), bridge: bridge,
-		dialer: sshconn.Dial, httpClient: &http.Client{Timeout: 90 * time.Second},
+		dialer: sshconn.Dial,
+		httpClient: &http.Client{
+			Timeout: 90 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return errors.New("too many mirror redirects")
+				}
+				if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+					return errors.New("refusing HTTPS to HTTP mirror redirect")
+				}
+				return nil
+			},
+		},
 	}
 	for _, entry := range []struct {
 		source string
@@ -112,8 +133,8 @@ func New(cfg config.Config, bridge HubBridge, opts ...Option) (*Manager, error) 
 }
 
 func (m *Manager) Start() {
-	m.ops.Lock()
-	defer m.ops.Unlock()
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	if m.started || m.ctx.Err() != nil {
 		return
 	}
@@ -129,8 +150,8 @@ func (m *Manager) Start() {
 
 func (m *Manager) Close() {
 	m.cancel()
-	m.ops.Lock()
-	defer m.ops.Unlock()
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	m.wg.Wait()
 }
 
@@ -145,8 +166,8 @@ func (m *Manager) settingsLocked() Settings {
 }
 
 func (m *Manager) UpdateSettings(defaultMirrorURL string) (Settings, error) {
-	m.ops.Lock()
-	defer m.ops.Unlock()
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	if m.ctx.Err() != nil {
 		return Settings{}, ErrClosed
 	}
@@ -277,8 +298,14 @@ func (m *Manager) Test(ctx context.Context, req TestRequest) TestResult {
 			return TestResult{Error: ErrNotFound.Error()}
 		}
 		host = view.Config
-	} else if err := validateEndpoint(host); err != nil {
-		return TestResult{Error: err.Error()}
+	} else {
+		if host.SecretRef != "" || host.PasswordEnv != "" || host.PassphraseEnv != "" ||
+			host.LocalBinaryPath != "" || host.DirectTLSCA != "" {
+			return TestResult{Error: "ad-hoc SSH tests cannot reference Hub secrets, environment variables, or local files"}
+		}
+		if err := validateEndpoint(host); err != nil {
+			return TestResult{Error: err.Error()}
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -333,8 +360,11 @@ func (m *Manager) Update(ctx context.Context, id string, req HostMutationRequest
 }
 
 func (m *Manager) mutate(ctx context.Context, id string, req HostMutationRequest, update bool) (HostView, error) {
-	m.ops.Lock()
-	defer m.ops.Unlock()
+	m.lifecycleMu.RLock()
+	defer m.lifecycleMu.RUnlock()
+	lock := m.hostLock(id)
+	lock.Lock()
+	defer lock.Unlock()
 	if m.ctx.Err() != nil {
 		return HostView{}, ErrClosed
 	}
@@ -417,9 +447,14 @@ func (m *Manager) mutate(ctx context.Context, id string, req HostMutationRequest
 		}()
 	}
 	// Keep credentials available until any previous direct worker has stopped.
-	stoppedDirect := old != nil && previous.Mode == "direct" && m.bridge != nil && m.bridge.IsNodeOnline(id)
-	if stoppedDirect {
-		if err := m.disconnect(ctx, old, true, false); err != nil {
+	stoppedDirect := false
+	if old != nil && previous.Mode == "direct" && m.bridge != nil {
+		if m.bridge.IsNodeOnline(id) {
+			stoppedDirect = true
+			if err := m.disconnect(ctx, old, true, false); err != nil {
+				return HostView{}, err
+			}
+		} else if err := m.bridge.RevokeWorkerToken(id); err != nil {
 			return HostView{}, err
 		}
 	}
@@ -472,8 +507,11 @@ func (m *Manager) removeUnusedSecret(ref string) error {
 }
 
 func (m *Manager) Delete(ctx context.Context, id string, cleanupRemote bool) error {
-	m.ops.Lock()
-	defer m.ops.Unlock()
+	m.lifecycleMu.RLock()
+	defer m.lifecycleMu.RUnlock()
+	lock := m.hostLock(id)
+	lock.Lock()
+	defer lock.Unlock()
 	host, err := m.host(id)
 	if err != nil {
 		return err

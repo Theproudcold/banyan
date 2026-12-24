@@ -122,6 +122,55 @@ func fingerprintMismatch(host, expected string, actual ssh.PublicKey) *HostKeyMi
 	return &HostKeyMismatchError{host, expected, ssh.FingerprintSHA256(actual), actual.Type(), authorizedHostKey(actual)}
 }
 
+func loadKnownHosts(system, local string) (ssh.HostKeyCallback, error) {
+	var paths []string
+	if system != "" {
+		paths = append(paths, system)
+	}
+	if local != "" {
+		paths = append(paths, local)
+	}
+	check, err := knownhosts.New(paths...)
+	if err == nil || system == "" {
+		return check, err
+	}
+	// Isolate malformed lines in the user's ~/.ssh/known_hosts while keeping
+	// Banyan's own known_hosts file strictly validated.
+	raw, readErr := os.ReadFile(system)
+	if readErr != nil {
+		return nil, err
+	}
+	filtered, tmpErr := os.CreateTemp("", "banyan-known-hosts-*")
+	if tmpErr != nil {
+		return nil, err
+	}
+	defer os.Remove(filtered.Name())
+	var kept strings.Builder
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if _, _, _, _, _, parseErr := ssh.ParseKnownHosts([]byte(trimmed)); parseErr != nil {
+			continue
+		}
+		kept.WriteString(trimmed)
+		kept.WriteByte('\n')
+	}
+	if _, writeErr := filtered.WriteString(kept.String()); writeErr != nil {
+		_ = filtered.Close()
+		return nil, writeErr
+	}
+	if closeErr := filtered.Close(); closeErr != nil {
+		return nil, closeErr
+	}
+	paths = []string{filtered.Name()}
+	if local != "" {
+		paths = append(paths, local)
+	}
+	return knownhosts.New(paths...)
+}
+
 func authorizedHostKey(key ssh.PublicKey) string {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
 }
@@ -137,22 +186,22 @@ func HostKeyCallback(dataDir, trustedFingerprint string, onPresented func(key ss
 		}
 		knownHostsMu.Lock()
 		defer knownHostsMu.Unlock()
-		var paths []string
+		var system, local string
 		if home, err := os.UserHomeDir(); err == nil {
-			system := filepath.Join(home, ".ssh", "known_hosts")
-			file, err := os.Open(system)
+			candidate := filepath.Join(home, ".ssh", "known_hosts")
+			file, err := os.Open(candidate)
 			if err == nil {
 				file.Close()
-				paths = append(paths, system)
+				system = candidate
 			}
 		}
-		local := KnownHostsPath(dataDir)
-		if _, err := os.Stat(local); err == nil {
-			paths = append(paths, local)
+		candidateLocal := KnownHostsPath(dataDir)
+		if _, err := os.Stat(candidateLocal); err == nil {
+			local = candidateLocal
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		check, err := knownhosts.New(paths...)
+		check, err := loadKnownHosts(system, local)
 		if err != nil {
 			return err
 		}

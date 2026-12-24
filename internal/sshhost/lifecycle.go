@@ -25,8 +25,11 @@ const (
 )
 
 func (m *Manager) Connect(id string) error {
-	m.ops.Lock()
-	defer m.ops.Unlock()
+	m.lifecycleMu.RLock()
+	defer m.lifecycleMu.RUnlock()
+	lock := m.hostLock(id)
+	lock.Lock()
+	defer lock.Unlock()
 	host, err := m.host(id)
 	if err != nil {
 		return err
@@ -40,8 +43,11 @@ func (m *Manager) Connect(id string) error {
 }
 
 func (m *Manager) Disconnect(ctx context.Context, id string) error {
-	m.ops.Lock()
-	defer m.ops.Unlock()
+	m.lifecycleMu.RLock()
+	defer m.lifecycleMu.RUnlock()
+	lock := m.hostLock(id)
+	lock.Lock()
+	defer lock.Unlock()
 	host, err := m.host(id)
 	if err != nil {
 		return err
@@ -50,8 +56,11 @@ func (m *Manager) Disconnect(ctx context.Context, id string) error {
 }
 
 func (m *Manager) Redeploy(ctx context.Context, id string) error {
-	m.ops.Lock()
-	defer m.ops.Unlock()
+	m.lifecycleMu.RLock()
+	defer m.lifecycleMu.RUnlock()
+	lock := m.hostLock(id)
+	lock.Lock()
+	defer lock.Unlock()
 	host, err := m.host(id)
 	if err != nil {
 		return err
@@ -396,15 +405,32 @@ func (m *Manager) startDirect(ctx context.Context, client *sshconn.Client, host 
 }
 
 func stopDirect(ctx context.Context, client *sshconn.Client, paths remotePaths, id string) error {
-	script := "if [ -f " + shellQuote(paths.unit) + " ]; then " + shellQuote(paths.binary) +
-		" service uninstall --name " + shellQuote(serviceName(id)) + ` || exit 1; fi
+	svc := shellQuote(serviceName(id))
+	bin := shellQuote(paths.binary)
+	script := "if [ -f " + shellQuote(paths.unit) + " ]; then if [ -x " + bin + " ]; then " + bin +
+		" service uninstall --name " + svc + " || exit 1; else command -v systemctl >/dev/null 2>&1 && systemctl --user disable --now " +
+		svc + " 2>/dev/null || true; rm -f " + shellQuote(paths.unit) + `; fi; fi
 pidfile=` + shellQuote(paths.pid) + `
 if [ -f "$pidfile" ]; then
   pid=$(cat "$pidfile") || exit 1
   case "$pid" in
     ''|0|1|*[!0-9]*) ;;
-    *) case "$(ps -p "$pid" -o args= 2>/dev/null)" in
-         *` + shellQuote(paths.config) + `*) kill "$pid" || exit 1;;
+    *) args=$(ps -p "$pid" -o args= 2>/dev/null)
+       if [ -z "$args" ] && [ -r "/proc/$pid/cmdline" ]; then
+         args=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+       fi
+       case "$args" in
+         *` + shellQuote(paths.config) + `*)
+           kill "$pid" 2>/dev/null || true
+           i=0
+           while [ "$i" -lt 50 ] && kill -0 "$pid" 2>/dev/null; do
+             sleep 0.1
+             i=$((i + 1))
+           done
+           if kill -0 "$pid" 2>/dev/null; then
+             kill -9 "$pid" 2>/dev/null || true
+             sleep 0.1
+           fi;;
        esac;;
   esac
   rm -f "$pidfile"

@@ -24,6 +24,7 @@ import (
 	"banyan/internal/hub"
 	"banyan/internal/protocol"
 	"banyan/internal/secretstore"
+	"banyan/internal/sshconn"
 	"banyan/internal/sshhost"
 	"banyan/internal/transport"
 	"banyan/internal/version"
@@ -544,4 +545,104 @@ func await(t *testing.T, desc string, check func() bool) {
 		}
 	}
 	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestAdHocTestRejectsServerSecretsAndOfflineDirectRevokesToken(t *testing.T) {
+	cfg := config.Config{DataDir: t.TempDir()}
+	bridge := &directBridge{}
+	manager, err := sshhost.New(cfg, bridge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	for _, tc := range []struct {
+		name string
+		host config.SSHHostConfig
+	}{
+		{"password_env", config.SSHHostConfig{Host: "example.com", PasswordEnv: "BANYAN_TOKEN"}},
+		{"passphrase_env", config.SSHHostConfig{Host: "example.com", PassphraseEnv: "SECRET_KEY"}},
+		{"secret_ref", config.SSHHostConfig{Host: "example.com", SecretRef: "banyan-ssh-123"}},
+		{"local_binary", config.SSHHostConfig{Host: "example.com", LocalBinaryPath: "/bin/sh"}},
+		{"direct_tls_ca", config.SSHHostConfig{Host: "example.com", DirectTLSCA: "/etc/ssl/cert.pem"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := manager.Test(t.Context(), sshhost.TestRequest{SSHHostConfig: tc.host})
+			if res.Error == "" || !strings.Contains(res.Error, "ad-hoc SSH tests") {
+				t.Fatalf("expected rejection for %s, got %+v", tc.name, res)
+			}
+		})
+	}
+
+	// Offline direct host mutation must still revoke its bearer token.
+	host := config.SSHHostConfig{
+		ID: "offline-direct", Host: "192.0.2.1", Port: 22, User: "root",
+		AuthType: "agent", Mode: "direct", DirectHubURL: "https://hub.example",
+		HostKeyFingerprint: "SHA256:test",
+	}
+	if _, err := manager.Create(t.Context(), sshhost.HostMutationRequest{
+		SSHHostConfig: host, SkipConnect: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	updated := host
+	updated.Mode, updated.DirectHubURL = "stdio", ""
+	if _, err := manager.Update(t.Context(), host.ID, sshhost.HostMutationRequest{
+		SSHHostConfig: updated, SkipConnect: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bridge.mu.Lock()
+	revoked := bridge.revoked
+	bridge.mu.Unlock()
+	if revoked != 1 {
+		t.Fatalf("expected token revocation on offline direct host update, got %d", revoked)
+	}
+}
+
+func TestPerHostOperationsDoNotBlockOtherHosts(t *testing.T) {
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	dial := func(ctx context.Context, opts sshconn.DialOptions) (*sshconn.Client, error) {
+		if opts.Host == "slow.example" {
+			close(firstStarted)
+			select {
+			case <-releaseFirst:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("slow host done")
+		}
+		return nil, errors.New("fast host reached")
+	}
+	manager, err := sshhost.New(config.Config{DataDir: t.TempDir()}, &directBridge{}, sshhost.WithDialer(dial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	for _, spec := range []config.SSHHostConfig{
+		{ID: "slow", Host: "slow.example", Port: 22, User: "root", AuthType: "agent", Mode: "stdio", HostKeyFingerprint: "SHA256:a"},
+		{ID: "fast", Host: "fast.example", Port: 22, User: "root", AuthType: "agent", Mode: "stdio", HostKeyFingerprint: "SHA256:b"},
+	} {
+		if _, err := manager.Create(t.Context(), sshhost.HostMutationRequest{SSHHostConfig: spec, SkipConnect: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- manager.Delete(t.Context(), "slow", true)
+	}()
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow host cleanup did not start")
+	}
+	start := time.Now()
+	if err := manager.Connect("fast"); err != nil {
+		t.Fatalf("fast host connect blocked by slow host: %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("fast host connect waited %v on slow host", time.Since(start))
+	}
+	close(releaseFirst)
+	<-done
 }

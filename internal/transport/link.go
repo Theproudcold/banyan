@@ -147,11 +147,7 @@ func (l *Link) text(msg protocol.Envelope) error {
 	if err != nil {
 		return err
 	}
-	timeout := writeTimeout
-	if msg.Type == protocol.JobLogChunk {
-		timeout = 2 * time.Second
-	}
-	return l.write(buf, false, timeout)
+	return l.write(buf, false, writeTimeout)
 }
 
 // WriteLoop is the only writer after registration. Replay is lazy and precedes

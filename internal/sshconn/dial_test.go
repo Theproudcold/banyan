@@ -320,8 +320,17 @@ func TestQuickDestinationAndProxyJump(t *testing.T) {
 }
 
 func TestProxyJump(t *testing.T) {
-	first := startSSHServer(t, "password", "", nil)
-	second := startSSHServer(t, "password", "", nil)
+	jumpPrivate, jumpSigner := newTestKey(t)
+	jumpKeyFile := filepath.Join(t.TempDir(), "jump_ed25519")
+	block, err := ssh.MarshalPrivateKey(jumpPrivate, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jumpKeyFile, pem.EncodeToMemory(block), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first := startSSHServer(t, "publickey", "", jumpSigner.PublicKey())
+	second := startSSHServer(t, "publickey", "", jumpSigner.PublicKey())
 	target := startSSHServer(t, "password", "", nil)
 	opts := target.options(t)
 	opts.SSHConfigPath = filepath.Join(t.TempDir(), "config")
@@ -332,23 +341,38 @@ func TestProxyJump(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	entry := func(alias string, server *testSSHServer) string {
+	entry := func(alias string, server *testSSHServer, withKey bool) string {
 		host, port, _ := net.SplitHostPort(server.listener.Addr().String())
-		return fmt.Sprintf("Host %s\n    HostName %s\n    Port %s\n", alias, host, port)
+		cfg := fmt.Sprintf("Host %s\n    HostName %s\n    Port %s\n", alias, host, port)
+		if withKey {
+			cfg += fmt.Sprintf("    IdentityFile %q\n    IdentitiesOnly yes\n", jumpKeyFile)
+		}
+		return cfg
 	}
-	config := entry("target", target) + "    ProxyJump jump2\n" + entry("jump1", first) +
-		entry("jump2", second) + "    ProxyJump jump1\n"
+	config := entry("target", target, false) + "    ProxyJump jump2\n" + entry("jump1", first, true) +
+		entry("jump2", second, true) + "    ProxyJump jump1\n"
 	writeConfig(t, opts.SSHConfigPath, config)
 	assertCommand(t, opts)
 	if first.forwarded.Load() != 1 || second.forwarded.Load() != 1 {
 		t.Fatal("command did not reach the target through both jump hosts")
 	}
 
-	writeConfig(t, opts.SSHConfigPath, entry("jump1", first)+entry("jump2", second)+entry("target", target))
+	writeConfig(t, opts.SSHConfigPath, entry("jump1", first, true)+entry("jump2", second, true)+entry("target", target, false))
 	opts.ProxyJump = "jump1,jump2"
 	assertCommand(t, opts)
 	if first.forwarded.Load() != 2 || second.forwarded.Load() != 2 {
 		t.Fatal("explicit ProxyJump list did not use both hops")
+	}
+	// Jump host configured for password auth must never receive the target password.
+	pwdJump := startSSHServer(t, "password", "", nil)
+	if err := TrustHostKey(opts.DataDir, pwdJump.listener.Addr().String(), authorizedHostKey((*pwdJump.signer.Load()).PublicKey())); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, opts.SSHConfigPath, entry("pwdjump", pwdJump, false)+entry("target", target, false))
+	opts.ProxyJump = "pwdjump"
+	if client, err := Dial(t.Context(), opts); err == nil {
+		client.Close()
+		t.Fatal("target password was sent to jump host")
 	}
 	opts.ProxyJump = ""
 	writeConfig(t, opts.SSHConfigPath, config+"Host jump1\n    ProxyJump jump2\n")
@@ -419,6 +443,11 @@ func TestSystemKnownHosts(t *testing.T) {
 		if err := check(addr, nil, key); err != nil {
 			t.Fatalf("matching key in one of the files was rejected: %v", err)
 		}
+	}
+	// A malformed line in ~/.ssh/known_hosts must not break valid entries.
+	writeConfig(t, filepath.Join(home, ".ssh", "known_hosts"), "not a valid known_hosts line\n"+line+"\n")
+	if err := check(addr, nil, system.PublicKey()); err != nil {
+		t.Fatalf("malformed system known_hosts line broke valid entry: %v", err)
 	}
 }
 
