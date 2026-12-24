@@ -134,10 +134,16 @@ func nodeFromInfo(node protocol.NodeInfo) Node {
 }
 
 type AppSnapshot struct {
-	Update       UpdateStatus
-	Regions      []bridge.RegionStatus
-	RegionConfig string
-	BridgeReady  bool
+	Diagnostic           bridge.Diagnostic
+	DiagnosedAt          time.Time
+	Network              NetworkSettings
+	NetworkProbe         NetworkProbe
+	ConnectionPath       string
+	PinnedHub            bool
+	Update               UpdateStatus
+	Regions              []bridge.RegionStatus
+	RegionConfig         string
+	BridgeReady          bool
 	Access                                         hub.Access
 	GlobalDrain, Drained                           bool
 	HubPin, BridgeAddr, BridgeCA                   string
@@ -183,6 +189,7 @@ type AppSnapshot struct {
 	Settings                                       host.CoreSettings
 	RuntimeConfigRevision                          uint64
 	HubTest                                        Notice
+	HubTestMS                                      int64
 	Discovering                                    bool
 	Discovered                                     []hub.DiscoveredHub
 	DiscoveryError                                 string
@@ -765,6 +772,8 @@ func (s *AppStore) publish(core config.Config, prefs host.DesktopConfig, runtime
 		TaskViewMode:          s.snap.TaskViewMode, SessionFilter: client.SessionFilter{Limit: SessionsPerPage},
 	}
 	snap.BridgeAddr, snap.BridgeCA, snap.HubPin = core.BridgeAddr, core.BridgeCA, core.HubPin
+	snap.Network = networkSettings(core)
+	snap.PinnedHub = bridge.ValidPin(core.HubPin)
 	if prefs.Mode == host.Host {
 		snap.RegionConfig = config.FormatRegions(core.BridgeRegions)
 	}
@@ -1542,6 +1551,7 @@ func (s *AppStore) applyStatusLocked(status hub.Status, err error, health host.L
 	s.snap.Paused, s.snap.SavedBytes = status.GlobalPaused, status.Stats.TotalSavedBytes
 	s.snap.Access, s.snap.GlobalDrain, s.snap.Drained = status.Access, status.GlobalDrain, status.Drained
 	s.snap.BridgeReady = status.BridgeReady
+	s.snap.ConnectionPath = status.ConnectionPath
 	s.snap.Regions = status.BridgeRegions
 	if status.HubPin != "" {
 		s.snap.HubPin = status.HubPin

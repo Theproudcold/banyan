@@ -60,6 +60,9 @@ type TransportStats struct {
 }
 
 type NetworkMetrics struct {
+	AutoRetry       bool    `json:"auto_retry,omitempty"`
+	Promoted        bool    `json:"promoted,omitempty"`
+	PunchFailure    string  `json:"punch_failure,omitempty"`
 	Region          string  `json:"region,omitempty"`
 	ExecutionMS     float64 `json:"-"`
 	EstimatedOutput uint64  `json:"-"`

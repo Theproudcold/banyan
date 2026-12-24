@@ -33,6 +33,7 @@ type Config struct {
 	TLSKey             string            `json:"tls_key,omitempty"`
 	TLSCA              string            `json:"tls_ca,omitempty"`
 	BridgeAddr         string            `json:"bridge_addr,omitempty"`
+	DisablePunch       bool              `json:"disable_punch,omitempty"`
 	BridgeRegions      []BridgeRegion    `json:"bridge_regions,omitempty"`
 	BridgeCA           string            `json:"bridge_ca,omitempty"`
 	HubPin             string            `json:"hub_pin,omitempty"`

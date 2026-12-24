@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"banyan/desktop/internal/client"
 	"banyan/desktop/internal/host"
@@ -351,7 +352,9 @@ func (s *AppStore) TestHubConnection() {
 	s.run(func() error {
 		s.mu.Lock()
 		s.snap.HubTest = Notice{}
+		s.snap.HubTestMS = 0
 		s.mu.Unlock()
+		start := time.Now()
 		var err error
 		if s.api == nil {
 			err = errors.New("请先连接主机")
@@ -365,6 +368,9 @@ func (s *AppStore) TestHubConnection() {
 		}
 		s.mu.Lock()
 		s.snap.HubTest = result
+		if err == nil {
+			s.snap.HubTestMS = max(1, time.Since(start).Milliseconds())
+		}
 		if authFailed(err) {
 			s.snap.Connection, s.snap.ConnectionError = Disconnected, err.Error()
 			s.snap.AuthFailed = true

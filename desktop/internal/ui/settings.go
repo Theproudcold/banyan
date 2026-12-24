@@ -19,6 +19,7 @@ import (
 )
 
 type settingsForm struct {
+	network                                                     *networkForm
 	updatesOpen                                                 bool
 	name, workspace, concurrency, cpu, memory, codex, codexArgs string
 	saving, advanced, testing                                   bool
@@ -163,6 +164,10 @@ func (a *App) settingsPage(c *native.Context, snap state.AppSnapshot) {
 	}
 	native.Row(c).FillWidth().AlignItems(native.Center).Gap(theme.Space2).Children(func() {
 		heading(c, "设置").Grow(1)
+		if ghostAction(c, string(networkPage)) {
+			a.navigate(networkPage, snap)
+			c.Invalidate()
+		}
 		if snap.Update.Available != "" {
 			badge(c, snap.Update.Available+" 可用", good)
 		}

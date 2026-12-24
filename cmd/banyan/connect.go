@@ -23,6 +23,7 @@ import (
 
 func runBridge(ctx context.Context, f *flag.FlagSet, args []string) error {
 	addr := f.String("listen", ":443", "TLS listen address")
+	punch := f.Bool("punch", true, "enable automatic NAT traversal on the same UDP port")
 	domain := f.String("domain", "", "public DNS name for ACME TLS-ALPN")
 	cert := f.String("tls-cert", "", "TLS certificate chain")
 	key := f.String("tls-key", "", "TLS private key")
@@ -61,7 +62,19 @@ func runBridge(ctx context.Context, f *flag.FlagSet, args []string) error {
 		return err
 	}
 	fmt.Fprintln(os.Stderr, "bridge listening on", ln.Addr())
+	enablePunch(relay, ln, *punch)
 	return relay.Serve(ctx, ln, tc)
+}
+
+func enablePunch(relay *bridge.Relay, ln net.Listener, enabled bool) {
+	if !enabled {
+		return
+	}
+	if err := relay.EnablePunch(ln); err != nil {
+		fmt.Fprintln(os.Stderr, "UDP unavailable, continuing with TCP relay only:", err)
+		return
+	}
+	fmt.Fprintln(os.Stderr, "NAT traversal listening on UDP", ln.Addr())
 }
 
 func runJoin(ctx context.Context, f *flag.FlagSet, args []string) error {

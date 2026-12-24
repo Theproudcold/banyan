@@ -20,7 +20,12 @@ import (
 
 const UpgradePath = "/api/link"
 
-func dialRelay(ctx context.Context, addr, ca string, id *Identity, pin string, onReady func() func()) (net.Conn, error) {
+// The inner protocol stays HTTP/1.1. Updated endpoints recognize this
+// additional ClientHello capability; older Hubs keep their inline probe.
+const backgroundHint = "banyan-worker-paths/1"
+const addressHint = "banyan-addresses/1"
+
+func dialOuter(ctx context.Context, addr, ca string, punch bool) (*tls.Conn, error) {
 	outer, err := tlsutil.ClientConfig(ca)
 	if err != nil {
 		return nil, err
@@ -29,6 +34,10 @@ func dialRelay(ctx context.Context, addr, ca string, id *Identity, pin string, o
 		outer = &tls.Config{}
 	}
 	outer.MinVersion = tls.VersionTLS13
+	if punch {
+		// Older autocert relays advertise HTTP ALPN but still expect H/J.
+		outer.NextProtos = []string{punchProtocol, "http/1.1"}
+	}
 	// Keep the persistent registration cancellable, but bound each new
 	// connection even if a region accepts TCP and stalls during outer TLS.
 	handshake, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -37,8 +46,26 @@ func dialRelay(ctx context.Context, addr, ca string, id *Identity, pin string, o
 	if err != nil {
 		return nil, err
 	}
-	conn := socket.(*tls.Conn)
-	stop := context.AfterFunc(ctx, func() { socket.Close() })
+	return socket.(*tls.Conn), nil
+}
+
+// Probe checks the TLS endpoint without registering a Hub or claiming a slot.
+// ALPN indicates support, not whether UDP will reach a particular peer.
+func Probe(ctx context.Context, addr, ca string) (bool, error) {
+	conn, err := dialOuter(ctx, addr, ca, true)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	return supportsPunch(conn), nil
+}
+
+func dialRelay(ctx context.Context, addr, ca string, id *Identity, pin string, onReady func() func(), punch bool) (net.Conn, error) {
+	conn, err := dialOuter(ctx, addr, ca, punch)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 	var hello []byte
@@ -73,6 +100,15 @@ func dialRelay(ctx context.Context, addr, ca string, id *Identity, pin string, o
 		if status[0] == ready {
 			break
 		}
+		if status[0] == punchReady && supportsPunch(conn) {
+			p := &punchRoute{Conn: conn}
+			if _, err = io.ReadFull(conn, p.key[:]); err != nil {
+				conn.Close()
+				return nil, err
+			}
+			_ = conn.SetDeadline(time.Time{})
+			return p, nil
+		}
 		if id == nil || status[0] != waiting {
 			conn.Close()
 			return nil, errors.New("invalid bridge response")
@@ -88,6 +124,10 @@ func dialRelay(ctx context.Context, addr, ca string, id *Identity, pin string, o
 }
 
 func direct(ctx context.Context, cfg config.Config) (net.Conn, error) {
+	return directAt(ctx, cfg, "")
+}
+
+func directAt(ctx context.Context, cfg config.Config, target string) (net.Conn, error) {
 	u, err := url.Parse(cfg.HubURL)
 	if err != nil || u.Hostname() == "" || u.User != nil {
 		return nil, errors.New("invalid Hub address")
@@ -101,12 +141,19 @@ func direct(ctx context.Context, cfg config.Config) (net.Conn, error) {
 		}
 	}
 	addr := net.JoinHostPort(u.Hostname(), port)
+	if target != "" {
+		addr = target
+	}
 	var socket net.Conn
 	if secure {
 		tc, e := tlsutil.ClientConfig(cfg.TLSCA)
 		if e != nil {
 			return nil, e
 		}
+		if tc == nil {
+			tc = &tls.Config{}
+		}
+		tc.ServerName = u.Hostname()
 		socket, err = (&tls.Dialer{Config: tc}).DialContext(ctx, "tcp", addr)
 	} else {
 		socket, err = (&net.Dialer{}).DialContext(ctx, "tcp", addr)
@@ -133,6 +180,14 @@ func direct(ctx context.Context, cfg config.Config) (net.Conn, error) {
 // Dial never sends the device bearer token on either outer connection.
 // Retry a failed direct path via the configured relay, always with the same pin.
 func Dial(ctx context.Context, cfg config.Config) (net.Conn, error) {
+	return dial(ctx, cfg, false)
+}
+
+func DialWorker(ctx context.Context, cfg config.Config) (net.Conn, error) {
+	return dial(ctx, cfg, true)
+}
+
+func dial(ctx context.Context, cfg config.Config, worker bool) (net.Conn, error) {
 	if !ValidPin(cfg.HubPin) {
 		return nil, errors.New("invalid Hub fingerprint")
 	}
@@ -148,21 +203,22 @@ func Dial(ctx context.Context, cfg config.Config) (net.Conn, error) {
 		var raw net.Conn
 		var err error
 		if addr != "" {
-			raw, err = dialRelay(ctx, addr, cfg.BridgeCA, nil, cfg.HubPin, nil)
+			raw, err = dialRelay(ctx, addr, cfg.BridgeCA, nil, cfg.HubPin, nil, !cfg.DisablePunch)
 		} else {
 			raw, err = direct(ctx, cfg)
 		}
 		if err != nil {
 			return nil, err
 		}
-		_ = raw.SetDeadline(time.Now().Add(8 * time.Second))
-		inner := tls.Client(raw, id.clientTLS(cfg.HubPin))
-		if err = inner.HandshakeContext(ctx); err != nil {
-			raw.Close()
+		hint := addressHint
+		if worker {
+			hint = backgroundHint
+		}
+		c, err := authenticate(ctx, cfg, id, raw, hint)
+		if err != nil {
 			return nil, err
 		}
-		_ = raw.SetDeadline(time.Time{})
-		return inner, nil
+		return c, nil
 	}
 	if len(regions) == 0 {
 		return connect(ctx, "")
@@ -235,6 +291,37 @@ func dialWithFallback(ctx context.Context, regions []config.BridgeRegion, connec
 		return nil, relayErr
 	}
 	return nil, directErr
+}
+
+func authenticate(ctx context.Context, cfg config.Config, id *Identity, raw net.Conn, hint string) (*tls.Conn, error) {
+	var err error
+	_ = raw.SetDeadline(time.Now().Add(8 * time.Second))
+	tc := id.clientTLS(cfg.HubPin)
+	p, punch := raw.(*punchRoute)
+	if punch {
+		tc.NextProtos = []string{"http/1.1"}
+		if hint != "" {
+			tc.NextProtos = append(tc.NextProtos, hint)
+		}
+	}
+	inner := tls.Client(raw, tc)
+	if err = inner.HandshakeContext(ctx); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	if punch {
+		better, err := p.clientUpgrade(ctx, inner, id, cfg, hint == addressHint)
+		if err != nil {
+			raw.Close()
+			return nil, err
+		}
+		if better != nil {
+			raw.Close()
+			return better, nil
+		}
+	}
+	_ = raw.SetDeadline(time.Time{})
+	return inner, nil
 }
 
 // Only race the transport handshake. A request, including an invitation

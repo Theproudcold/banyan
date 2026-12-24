@@ -11,6 +11,17 @@ import (
 // slices, maps, or pointers with background pollers and stream handlers.
 func (snap AppSnapshot) Clone() AppSnapshot {
 	snap.Regions = copySlice(snap.Regions)
+	snap.Network.Regions = copySlice(snap.Network.Regions)
+	snap.NetworkProbe.Results = copySlice(snap.NetworkProbe.Results)
+	snap.Diagnostic.STUN = copySlice(snap.Diagnostic.STUN)
+	if snap.Diagnostic.Trace != nil {
+		t := *snap.Diagnostic.Trace
+		snap.Diagnostic.Trace = &t
+	}
+	if snap.Diagnostic.PeerTrace != nil {
+		t := *snap.Diagnostic.PeerTrace
+		snap.Diagnostic.PeerTrace = &t
+	}
 	snap.Runtime.Addresses = copySlice(snap.Runtime.Addresses)
 	snap.Nodes = copySlice(snap.Nodes)
 	for i, node := range snap.Nodes {

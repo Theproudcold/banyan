@@ -20,7 +20,7 @@ Banyan 把 Windows、Linux 和 macOS 设备组成任务集群，分发构建、�
 
 ### 跨区域中继连接
 
-- Hub 可同时连接最多六个中继区域。Worker、桌面和 CLI 优先直连，同优先级的区域并行握手，优先区域速度慢或故障时自动尝试其他区域。原有 `bridge_addr` 可继续使用。
+- Hub 可同时连接最多六个中继区域。已配对的 Worker 首先尝试已有直连地址，失败后先用 Bridge 接收任务，再在后台尝试各网卡的同网段地址、IPv6 直连和 QUIC 打洞。中转期间约每 30 秒重试一次，成功后沿用当前任务会话切到直连。详见[路径选择与切换](docs/bridge.md#路径选择与切换)。
 
 ### 调度与容错（Phase 1）
 
@@ -184,6 +184,7 @@ bash scripts/build-desktop.sh linux
 - 探测到 GPU 后会发布 `gpu` 能力，也可在 `capabilities` 中显式配置。任务可用 `require_caps` 定向调度。
 - 用 `workspace_root` 把持久仓库和构建缓存放到数据盘。请在 Worker 安装并配置需要的 Agent CLI，可在桌面端「设置 → 高级执行设置 → 多 Agent 配置」指定路径和默认参数。
 - 跨网段可用 Tailscale 或自建 Headscale 控制面组网，再使用 Hub 的组网地址。
+- 桌面端点击左侧「网络设置」（Windows 可按 `Ctrl+5`），可配置 Bridge、多区域优先级和 NAT 自动打洞，查看连接方式及延迟。「运行诊断」可检查出口网卡、NAT 回环、双向 UDP 探测和 QUIC 握手。可选的公共 STUN 检测用于比较不同目标的映射。使用自托管 Bridge 时，升级 Bridge、Hub 和设备，在服务器放行同一端口的 TCP 和 UDP。详见[网络诊断](docs/bridge.md#网络诊断)。
 
 ### 接入 SSH 云主机
 

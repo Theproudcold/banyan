@@ -20,10 +20,11 @@ const (
 )
 
 type route struct {
-	clients chan net.Conn
+	clients chan *pairedConn
 	slots   chan struct{}
 }
 type Relay struct {
+	punch                 *rendezvous
 	routes                map[string]*route
 	mu                    sync.Mutex
 	ips                   map[string]int
@@ -39,7 +40,7 @@ func NewRelay(pins []string, maximum, perIP, perHub int) (*Relay, error) {
 		if !ValidPin(pin) {
 			return nil, errors.New("expected Hub fingerprint in --allow-hub")
 		}
-		r.routes[pin] = &route{clients: make(chan net.Conn), slots: make(chan struct{}, perHub)}
+		r.routes[pin] = &route{clients: make(chan *pairedConn), slots: make(chan struct{}, perHub)}
 	}
 	return r, nil
 }
@@ -65,6 +66,13 @@ func (r *Relay) release(ip string) {
 }
 
 func (r *Relay) Serve(ctx context.Context, ln net.Listener, cfg *tls.Config) error {
+	if r.punch != nil {
+		cfg = cfg.Clone()
+		cfg.NextProtos = append([]string{punchProtocol}, cfg.NextProtos...)
+		done := make(chan struct{})
+		go func() { defer close(done); r.punch.serve() }()
+		defer func() { r.punch.socket.Close(); <-done }()
+	}
 	return r.accept(ctx, ln, func(ctx context.Context, raw net.Conn) {
 		c := tls.Server(raw, cfg)
 		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
@@ -142,10 +150,16 @@ func (r *Relay) handle(ctx context.Context, c *tls.Conn) {
 				continue
 			case client := <-rt.clients:
 				defer client.Close()
-				if _, err := c.Write([]byte{ready}); err != nil {
+				hostReply, clientReply := []byte{ready}, []byte{ready}
+				if r.punch != nil && hello[0] == hostMode && supportsPunch(c) && supportsPunch(client.Conn) {
+					var release func()
+					hostReply, clientReply, release = r.punch.pair(c.RemoteAddr(), client.RemoteAddr())
+					defer release()
+				}
+				if _, err := c.Write(hostReply); err != nil {
 					return
 				}
-				if _, err := client.Write([]byte{ready}); err != nil {
+				if _, err := client.Write(clientReply); err != nil {
 					return
 				}
 				_ = c.SetDeadline(time.Time{})
@@ -167,7 +181,7 @@ func (r *Relay) handle(ctx context.Context, c *tls.Conn) {
 	}
 }
 
-func (r *Relay) join(ctx context.Context, c net.Conn, rt *route, clients chan net.Conn) {
+func (r *Relay) join(ctx context.Context, c net.Conn, rt *route, clients chan *pairedConn) {
 	select {
 	case rt.slots <- struct{}{}:
 	default:

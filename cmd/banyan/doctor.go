@@ -38,11 +38,50 @@ func runDoctor(ctx context.Context, flags *flag.FlagSet, args []string, out io.W
 	token := flags.String("token", "", "hub bearer token")
 	tlsCA := flags.String("tls-ca", "", "custom TLS CA PEM path")
 	asJSON := flags.Bool("json", false, "print checks as JSON")
+	network := flags.Bool("network", false, "only diagnose the saved Bridge route, including UDP mapping addresses")
+	publicSTUN := flags.Bool("stun", false, "with --network, compare mappings via "+bridge.STUNCloudflare+" and "+bridge.STUNGoogle)
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
 
+	if *publicSTUN && !*network {
+		return errors.New("--stun requires --network")
+	}
 	cfg, err := config.Load(*path)
+	if *network {
+		if err != nil {
+			return err
+		}
+		d := bridge.DiagnoseNetwork(ctx, cfg, *publicSTUN)
+		if *asJSON {
+			return json.NewEncoder(out).Encode(struct {
+				bridge.Diagnostic
+				Mapping string
+				Hairpin string
+			}{d, d.MappingKind(), d.HairpinResult()})
+		}
+		_, err := fmt.Fprintf(out, "Bridge %s  TLS %d ms  UDP %t (%d ms)  Hub self-test %t\nLocal %v  Mapped %v  NAT %s\nPunch %s  Peer %s\n", d.Address, d.TLSMillis, d.UDP, d.UDPMillis, d.HubSelf, d.Local, d.Mapped, d.MappingKind(), cmp.Or(d.Failure, "ok"), cmp.Or(d.PeerFailure, "-"))
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "Interface %q tunnel=%t virtual_range=%t other_tunnel=%t  Hairpin %s\n", d.Route.Interface, d.Route.Tunnel, d.Route.BenchmarkAddress, d.Route.OtherTunnel, d.HairpinResult())
+		if err != nil {
+			return err
+		}
+		for _, r := range d.STUN {
+			if _, err = fmt.Fprintf(out, "STUN %s  %v  %d ms  %s\n", r.Server, r.Mapped, r.Millis, cmp.Or(r.Failure, "ok")); err != nil {
+				return err
+			}
+		}
+		for i, t := range []*bridge.PunchTrace{d.Trace, d.PeerTrace} {
+			if t != nil {
+				if _, err = fmt.Fprintf(out, "%s: discovery sent=%d mapped=%t %dms, UDP sent=%d received=%d %dms, QUIC ok=%t %dms\n", []string{"Local", "Peer"}[i], t.DiscoverySent, t.MappingOK, t.DiscoveryMS, t.Sent, t.Received, t.ProbeMS, t.QUICOK, t.QUICMS); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
 	secrets := []string{*token, os.Getenv("BANYAN_TOKEN"), cfg.Token,
 		cfg.Router.GitHubWebhookSecret, cfg.Router.IMWebhookSecret, os.Getenv(strings.TrimSpace(cfg.Router.LLMAPIKeyEnv))}
 	secrets = append(secrets, slices.Collect(maps.Values(cfg.WorkerTokens))...)

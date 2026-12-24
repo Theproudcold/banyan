@@ -7,6 +7,7 @@ func lineIcon(shapes string) *native.SVG {
 }
 
 var (
+	iconNetwork  = lineIcon(`<rect x="5.5" y="1.5" width="5" height="4" rx="1"/><rect x="1" y="10.5" width="5" height="4" rx="1"/><rect x="10" y="10.5" width="5" height="4" rx="1"/><path d="M8 5.5V8m-4.5 2.5V8h9v2.5"/>`)
 	iconDevice   = lineIcon(`<rect x="2" y="2" width="12" height="5" rx="1.5"/><rect x="2" y="9" width="12" height="5" rx="1.5"/><path d="M4.5 4.5h.1m-.1 7h.1"/>`)
 	iconTask     = lineIcon(`<rect x="3" y="2.5" width="10" height="12" rx="1.5"/><path d="M5.5 6h5m-5 3h5m-5 3h3"/>`)
 	iconPlugin   = lineIcon(`<path d="M6 1.5v3m4-3v3M4 5h8v2a4 4 0 0 1-8 0V5zm4 6v3.5"/>`)

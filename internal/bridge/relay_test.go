@@ -79,7 +79,7 @@ func TestRelayRejectsWrongHostKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c, err := dialRelay(ctx, ln.Addr().String(), ca, other, "", nil); err == nil {
+	if c, err := dialRelay(ctx, ln.Addr().String(), ca, other, "", nil, true); err == nil {
 		c.Close()
 		t.Fatal("unlisted identity accepted")
 	}

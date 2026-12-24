@@ -356,7 +356,7 @@
       if (devices?.adb_authorized > 0) labels.append(badge('ADB · ' + devices.adb_authorized + ' 台', 'ok'));
     }
     deviceInfo.append(labels);
-    const pathNames = {lan: '局域网直连', direct: '直连', bridge: '加密中继', ssh: 'SSH 穿透'};
+    const pathNames = {lan: '局域网直连', ipv6: 'IPv6 直连', p2p: '打洞直连', direct: '直连', bridge: '加密中继', ssh: 'SSH 穿透'};
     const net = node.network;
     if (net?.path) deviceInfo.append(make('p', [pathNames[net.path] || net.path, net.region, net.rtt_ms ? '延迟 ' + net.rtt_ms.toFixed(1) + ' ms' : '',
       net.to_worker_bps ? '下行 ' + size(net.to_worker_bps) + '/s' : '', net.to_hub_bps ? '上行 ' + size(net.to_hub_bps) + '/s' : '',
